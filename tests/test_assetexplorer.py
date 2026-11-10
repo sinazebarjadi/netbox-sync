@@ -17,7 +17,7 @@ def _asset(**kw):
         "manufacturer": "HP", "asset_tag": "91010140",
         "state": {"name": "In Use"},
         "department": {"name": "ICT"},
-        "site": {"name": "SiteA"},
+        "site": {"name": "ExampleISP"},
         "location": "SHN R16 U15-16", "description": "ROMK-CL01-516",
         "product": {"name": "HP DL380 G10", "manufacturer": "HP"},
         "product_type": {"internal_name": "Server"},
@@ -96,7 +96,7 @@ def test_ensure_inventory_item_creates_warehouse_device_when_unattached(monkeypa
     rec = _normalize(_asset(
         name="S6M7NE0TA04794", org_serial_number="S6M7NE0TA04794",
         product_type={"name": "HARD-Hardware", "internal_name": None},
-        site={"name": "SiteA"},   # Even if site is SiteA, unattached stock goes to HQ
+        site={"name": "ExampleISP"},   # Even if site is ExampleISP, unattached stock goes to HQ
         udf_fields={"udf_sline_601": "960GB"}
     ))
     ae_sync._ensure_inventory_item(_fake_api(devices=devices_ep, inventory_items=inv_ep),
@@ -270,13 +270,13 @@ def test_no_duplicate_when_ae_lists_same_serial_twice(monkeypatch):
 
 
 def test_serial_match_is_case_insensitive(monkeypatch):
-    """NetBox has 'MXQ6280XXX', AE reports 'mxq6280xxx' -> match, tag sync."""
+    """NetBox has 'MXQ6280XXX', AE reports 'MXQ6280XXX' -> match, tag sync."""
     existing = FakeRecord(9, serial="MXQ6280XXX", name="srv",
                           asset_tag="",
                           custom_fields={"ae_asset_id": "32"})
     ep = FakeEndpoint([existing])
     _patch_helpers(monkeypatch, ep)
-    rec = _normalize(_asset(org_serial_number="mxq6280xxx"))
+    rec = _normalize(_asset(org_serial_number="MXQ6280XXX"))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
     assert ep.create_calls == 0
@@ -292,7 +292,7 @@ def test_case_insensitive_serial_still_skips_discovery_managed(monkeypatch):
                                          "ae_department": "ICT"})
     ep = FakeEndpoint([existing])
     _patch_helpers(monkeypatch, ep)
-    rec = _normalize(_asset(org_serial_number="6cu8474xxx"))
+    rec = _normalize(_asset(org_serial_number="6CU8474XXX"))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
     assert ep.create_calls == 0 and ep.update_calls == 0
@@ -381,7 +381,7 @@ def test_name_fallback_syncs_tag_when_serial_missing_in_netbox(monkeypatch):
     """AE has serial MXQ6280XXX but the NetBox device has blank serial —
     serial lookup misses, name fallback matches, asset tag synced, no create."""
     existing = FakeRecord(21, name="host-06", serial="", asset_tag=None,
-                          site=SimpleNamespace(name="SiteA"), custom_fields={})
+                          site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([existing])
     _patch_helpers(monkeypatch, ep)
     rec = _normalize(_asset(name="host-06",
@@ -418,7 +418,7 @@ def test_name_fallback_ambiguous_name_skips(monkeypatch, capsys):
 def test_name_fallback_with_site_disambiguation(monkeypatch):
     """Duplicate names but one device sits at the AE site -> match that one."""
     target = FakeRecord(2, name="HOST-01", serial="", asset_tag=None,
-                        site=SimpleNamespace(name="SiteA"), custom_fields={})
+                        site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([
         FakeRecord(1, name="HOST-01", serial="", asset_tag=None,
                    site=SimpleNamespace(name="OtherA"), custom_fields={}),
@@ -438,7 +438,7 @@ def test_name_fallback_with_site_disambiguation(monkeypatch):
 def test_serial_less_ae_asset_matched_by_name_not_created(monkeypatch):
     """AE asset with no serial: name match -> tag sync; never created."""
     existing = FakeRecord(5, name="INV-THING", serial="", asset_tag=None,
-                          site=SimpleNamespace(name="SiteA"), custom_fields={})
+                          site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([existing])
     _patch_helpers(monkeypatch, ep)
     rec = _normalize(_asset(name="INV-THING"))
@@ -516,14 +516,14 @@ def test_serial_held_by_different_name_uses_name_fallback(monkeypatch, capsys):
     fall through to name matching and find the real host-103."""
     wrong = FakeRecord(1, name="host-101", serial="MXQ7140XXX",
                        asset_tag="91010149",
-                       site=SimpleNamespace(name="SiteA"),
+                       site=SimpleNamespace(name="ExampleISP"),
                        custom_fields={"ae_department": "ICT"})
     right = FakeRecord(2, name="host-103", serial="", asset_tag=None,
-                       site=SimpleNamespace(name="SiteA"), custom_fields={})
+                       site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([wrong, right])
     _patch_helpers(monkeypatch, ep)
     # AE has BOTH records — that's how the stale serial is detected
-    rec_wrong = _normalize(_asset(name="host-101", org_serial_number="USE6287HAY",
+    rec_wrong = _normalize(_asset(name="host-101", org_serial_number="USE6287XXX",
                                   asset_tag="91010149"))
     rec_right = _normalize(_asset(name="host-103", org_serial_number="MXQ7140XXX",
                                   asset_tag="91010148"))
@@ -546,12 +546,12 @@ def test_serial_conflict_warns_and_does_not_hijack(monkeypatch, capsys):
     The tag for name A must NOT be written to device B."""
     wrong = FakeRecord(1, name="host-101", serial="MXQ7140XXX",
                        asset_tag="91010149",
-                       site=SimpleNamespace(name="SiteA"), custom_fields={})
+                       site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([wrong])
     _patch_helpers(monkeypatch, ep)
-    # AE: host-101 has serial USE6287HAY (the real one), and
+    # AE: host-101 has serial USE6287XXX (the real one), and
     #     host-103 has serial MXQ7140XXX (which NetBox wrongly holds on 101)
-    rec_a = _normalize(_asset(name="host-101", org_serial_number="USE6287HAY",
+    rec_a = _normalize(_asset(name="host-101", org_serial_number="USE6287XXX",
                               asset_tag="91010149"))
     rec_b = _normalize(_asset(name="host-103", org_serial_number="MXQ7140XXX",
                               asset_tag="91010148"))

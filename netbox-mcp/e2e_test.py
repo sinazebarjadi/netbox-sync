@@ -37,7 +37,7 @@ async def main():
                       f"name={dev.get('name')!r} serial={dev.get('serial')!r} "
                       f"rack={dev.get('rack')!r} U={dev.get('position')}")
 
-            r = await session.call_tool("netbox_rack_inventory", {"rack_name": "R16", "site": "SiteA"})
+            r = await session.call_tool("netbox_rack_inventory", {"rack_name": "R16", "site": "ExampleISP"})
             d = json.loads(r.content[0].text)
             print(f"rack_inventory(R16): found={d.get('found')} devices={len(d.get('devices', []))}")
 
