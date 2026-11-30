@@ -52,6 +52,65 @@ class RedfishSession:
         try: self.s.delete(url, headers={"X-Auth-Token": self.token},
                            verify=False, timeout=10)
         except Exception: pass
+class Ilo4JsonSession:
+    def __init__(self, host):
+        self.base = f"https://{host}"
+        self.s = requests.Session()
+        self.s.verify = False
+
+    def login(self):
+        r = self.s.post(f"{self.base}/json/login_session",
+                        json={"method": "login", "user_login": REDFISH_USER,
+                              "password": REDFISH_PASS},
+                        timeout=30)
+        r.raise_for_status()
+        return r.json().get("session_key")
+
+    def get(self, path, params=None):
+        r = self.s.get(f"{self.base}{path}", params=params, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def logout(self):
+        pass
+def _collect_gen9_memory(host, add_item):
+    try:
+        js = Ilo4JsonSession(host)
+        js.login()
+        mem = js.get("/json/mem_info", params={"detail": "true"})
+        total_mib = 0
+        for mod in mem.get("mem_modules", []):
+            size_mb = _to_int(mod.get("mem_mod_size")) or 0
+            if size_mb == 0:
+                continue
+            total_mib += size_mb
+            cpu = mod.get("mem_cpu_num", "?")
+            slot = mod.get("mem_mod_num", "?")
+            size_gb = size_mb // 1024
+            speed = mod.get("mem_mod_frequency", 0)
+            part = mod.get("mem_mod_part_num", "")
+            mtype = (mod.get("mem_mod_type") or "").replace("MEM_DIMM_", "")
+            tech = (mod.get("mem_mod_tech") or "").replace("MEM_", "")
+            ranks = mod.get("mem_mod_ranks", "?")
+            volt = (mod.get("mem_mod_min_volt") or 0) / 1000.0
+            status = (mod.get("mem_mod_status") or "").replace("MEM_", "")
+            unique_key = f"gen9-dimm-{cpu}-{slot}-{part}"
+            add_item(
+                name=f"RAM {size_gb}GB {speed}MHz - CPU {cpu}, Slot {slot}",
+                manufacturer="HPE SmartMemory",
+                part_number=part,
+                serial=unique_key,
+                description=(f"Type={mtype} {tech} Ranks={ranks} Volt={volt}V "
+                             f"Status={status} Location=CPU {cpu} Slot {slot}"),
+                role_id=get_or_create_inventory_role("Memory"))
+        js.logout()
+        return int(round(total_mib / 1024)) if total_mib else None
+    except Exception:
+        return None
+
+
+
+
 
 def _resolve_server_name(rf, sys_data):
     serial = (sys_data.get("SerialNumber") or "").strip()
@@ -245,6 +304,11 @@ def rf_collect_inventory(host):
                     role_id=get_or_create_inventory_role("Memory"))
             if ram_gib is None and total_mib:
                 ram_gib = int(round(total_mib / 1024))
+        else:
+            # Gen9 : iLO 4 lacks Redfish Memory link - use JSON API
+            gen9_gib = _collect_gen9_memory(host, add_item)
+            if gen9_gib is not None:
+                ram_gib = gen9_gib
 
         # Storage (Redfish)
         disk_total_bytes = 0
