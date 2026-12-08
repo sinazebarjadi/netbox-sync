@@ -1,0 +1,125 @@
+{% extends 'base/layout.html' %}
+{% load static %}
+
+{% block title %}AI Settings{% endblock %}
+
+{% block content %}
+<div class="container mt-4">
+    <div class="row justify-content-center">
+        <div class="col-md-8">
+            <div class="card">
+                <div class="card-header">
+                    <h3 class="card-title">
+                        <i class="mdi mdi-robot"></i> AI Settings
+                    </h3>
+                </div>
+                <div class="card-body">
+                    {% if messages %}
+                        {% for message in messages %}
+                            <div class="alert alert-{{ message.tags }}">{{ message }}</div>
+                        {% endfor %}
+                    {% endif %}
+                    
+                    <form method="post">
+                        {% csrf_token %}
+                        
+                        <div class="mb-3">
+                            <label for="api_key" class="form-label">Snapp AI API Key</label>
+                            <div class="input-group">
+                                <input type="password" 
+                                       class="form-control" 
+                                       id="api_key" 
+                                       name="api_key" 
+                                       value="{{ config.api_key|default:'' }}"
+                                       placeholder="sk-...">
+                                <button class="btn btn-outline-secondary" type="button" id="toggleKey">
+                                    <i class="mdi mdi-eye"></i>
+                                </button>
+                            </div>
+                            <div class="form-text">
+                                Get your API key from <a href="https://ai.snapp.tech" target="_blank">ai.snapp.tech</a>
+                            </div>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label for="model" class="form-label">AI Model</label>
+                            <select class="form-select" id="model" name="model">
+                                {% for value, label in models %}
+                                    <option value="{{ value }}" {% if config.model == value %}selected{% endif %}>
+                                        {{ label }}
+                                    </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        
+                        <div class="d-flex gap-2">
+                            <button type="submit" class="btn btn-primary">
+                                <i class="mdi mdi-content-save"></i> Save Settings
+                            </button>
+                            <button type="button" class="btn btn-outline-info" id="testConnection">
+                                <i class="mdi mdi-wifi"></i> Test Connection
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+            
+            <div class="card mt-4">
+                <div class="card-header">
+                    <h4 class="card-title">Connection Status</h4>
+                </div>
+                <div class="card-body">
+                    <div id="connectionStatus">
+                        {% if config.has_api_key %}
+                            <span class="badge bg-success">API Key Configured</span>
+                        {% else %}
+                            <span class="badge bg-warning">No API Key Set</span>
+                        {% endif %}
+                    </div>
+                    <div id="testResult" class="mt-2"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+document.getElementById('toggleKey').addEventListener('click', function() {
+    const input = document.getElementById('api_key');
+    const icon = this.querySelector('i');
+    if (input.type === 'password') {
+        input.type = 'text';
+        icon.classList.remove('mdi-eye');
+        icon.classList.add('mdi-eye-off');
+    } else {
+        input.type = 'password';
+        icon.classList.remove('mdi-eye-off');
+        icon.classList.add('mdi-eye');
+    }
+});
+
+document.getElementById('testConnection').addEventListener('click', async function() {
+    const resultDiv = document.getElementById('testResult');
+
+    resultDiv.innerHTML = '<div class="alert alert-info">Testing connection (server-side)...</div>';
+
+    try {
+        const response = await fetch('{% url "plugins:netbox_chat:test_connection" %}', {
+            method: 'POST',
+            headers: {
+                'X-CSRFToken': '{{ csrf_token }}',
+            }
+        });
+        const data = await response.json();
+
+        if (data.ok) {
+            resultDiv.innerHTML = '<div class="alert alert-success">✓ Connection successful! Models: ' + (data.models || []).join(', ') + '</div>';
+        } else {
+            resultDiv.innerHTML = '<div class="alert alert-danger">✗ ' + (data.error || 'Unknown error') + '</div>';
+        }
+    } catch (error) {
+        resultDiv.innerHTML = '<div class="alert alert-danger">✗ Error: ' + error.message + '</div>';
+    }
+});
+</script>
+{% endblock %}
