@@ -211,14 +211,129 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_device_by_role",
-            "description": "List devices filtered by role name",
+            "description": "List devices filtered by role slug (lowercase-with-hyphens, e.g. server, camera, access-point)",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "role": {"type": "string", "description": "Role slug like server, switch, firewall"},
+                    "role": {"type": "string", "description": "Role slug like server, camera, access-point"},
                     "site": {"type": "string", "description": "Optional site filter"}
                 },
                 "required": ["role"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_device_full",
+            "description": "Get complete device context in one call: identity, interfaces, cables, and power",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "identifier": {"type": "string", "description": "Device name, serial, asset tag, or IP"}
+                },
+                "required": ["identifier"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_rack_full",
+            "description": "Get complete rack context in one call: devices, power feeds, and cables",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rack": {"type": "string", "description": "Rack name"},
+                    "site": {"type": "string", "description": "Site name to disambiguate racks with the same name"}
+                },
+                "required": ["rack"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_ip_full",
+            "description": "Get complete IP context in one call: device, interface, prefix, VLAN, and VRF",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ip": {"type": "string", "description": "IP address like 10.0.1.5"}
+                },
+                "required": ["ip"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_list_cables",
+            "description": "List cables, optionally filtered by rack, device, or site",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rack": {"type": "string"},
+                    "device": {"type": "string"},
+                    "site": {"type": "string"},
+                    "limit": {"type": "integer", "default": 50}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_trace_cable",
+            "description": "Trace the cable from a device interface to the connected remote device/interface",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device": {"type": "string"},
+                    "interface": {"type": "string"}
+                },
+                "required": ["device", "interface"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_device_power",
+            "description": "Get power draw of a device (PSUs, allocated/max watts)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device": {"type": "string"}
+                },
+                "required": ["device"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_vrf_list",
+            "description": "List VRFs (Virtual Routing and Forwarding instances)",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_ipam_prefixes",
+            "description": "List IPAM prefixes, optionally filtered by site, VRF, or VLAN",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "site": {"type": "string"},
+                    "vrf": {"type": "string"},
+                    "vlan": {"type": "integer"},
+                    "limit": {"type": "integer", "default": 50}
+                }
             }
         }
     },
@@ -504,6 +619,247 @@ class NetBoxChatAPI:
         return {"count": qs.count(), "devices": [
             {"name": d.name, "site": str(d.site), "status": d.get_status_display()}
             for d in qs[:100]
+        ]}
+
+    # ------------------------------------------------------------------
+    # Composite tools
+    # ------------------------------------------------------------------
+    def _resolve_device(self, identifier):
+        """Find a device by name/serial/asset_tag/IP. Returns Device or None."""
+        from dcim.models import Device
+        qs = self._qs(Device).select_related('site', 'role', 'device_type', 'device_type__manufacturer')
+        device = qs.filter(name__iexact=identifier).first() \
+            or qs.filter(serial__iexact=identifier).first() \
+            or qs.filter(asset_tag__iexact=identifier).first() \
+            or qs.filter(name__icontains=identifier).first() \
+            or qs.filter(serial__icontains=identifier).first() \
+            or qs.filter(asset_tag__icontains=identifier).first()
+        if not device:
+            from ipam.models import IPAddress
+            ip = self._qs(IPAddress).filter(address__istartswith=identifier).first()
+            if ip and ip.assigned_object:
+                device = getattr(ip.assigned_object, 'device', None)
+        return device
+
+    def _device_card(self, device):
+        return {
+            "name": device.name,
+            "site": str(device.site),
+            "role": str(device.role) if device.role else None,
+            "device_type": str(device.device_type),
+            "manufacturer": str(device.device_type.manufacturer),
+            "serial": device.serial,
+            "asset_tag": device.asset_tag,
+            "status": device.get_status_display(),
+            "position": device.position,
+            "rack": str(device.rack) if device.rack else None,
+            "primary_ip4": str(device.primary_ip4) if device.primary_ip4 else None,
+            "primary_ip6": str(device.primary_ip6) if device.primary_ip6 else None,
+            "comments": device.comments[:500] if device.comments else None,
+        }
+
+    def _device_interfaces(self, device):
+        from dcim.models import Interface
+        ifaces = self._qs(Interface).filter(device=device)
+        out = []
+        for i in ifaces:
+            ips = [str(ip.address) for ip in i.ip_addresses.all()]
+            out.append({
+                "name": i.name,
+                "type": i.type,
+                "enabled": i.enabled,
+                "mac": str(i.mac_address) if i.mac_address else None,
+                "ips": ips,
+                "description": (i.description or '')[:100],
+            })
+        return out
+
+    def _cable_end_label(self, term):
+        """Human label for one CableTermination: 'Device:iface' or fallback."""
+        dev = getattr(term, '_device', None)
+        if dev is not None:
+            return f"{dev.name}:{getattr(term.termination, 'name', '?') if term.termination else '?'}"
+        return str(term.termination) if term.termination else "?"
+
+    def _device_cables(self, device):
+        from dcim.models.cables import CableTermination
+        terms = self._qs(CableTermination).filter(_device=device).select_related('cable')[:50]
+        out = []
+        seen = set()
+        for t in terms:
+            c = t.cable
+            if c.pk in seen:
+                continue
+            seen.add(c.pk)
+            ends = [self._cable_end_label(x) for x in c.terminations.all()]
+            out.append({
+                "id": c.pk,
+                "a_end": ends[0] if ends else "?",
+                "b_end": ends[1] if len(ends) > 1 else "?",
+                "type": c.get_type_display() if c.type else None,
+                "status": c.get_status_display(),
+            })
+        return out
+
+    def _device_power_ports(self, device):
+        from dcim.models import PowerPort
+        ports = self._qs(PowerPort).filter(device=device)
+        out = []
+        for p in ports:
+            out.append({
+                "name": p.name,
+                "allocated_watts": p.allocated_draw,
+                "max_watts": p.maximum_draw,
+            })
+        return out
+
+    def _tool_netbox_device_full(self, identifier, **kw):
+        device = self._resolve_device(identifier)
+        if not device:
+            return {"error": f"Device not found: {identifier}"}
+        result = self._device_card(device)
+        result["interfaces"] = self._device_interfaces(device)
+        result["cables"] = self._device_cables(device)
+        result["power"] = self._device_power_ports(device)
+        return result
+
+    def _tool_netbox_rack_full(self, rack, site=None, **kw):
+        from dcim.models import Rack, PowerFeed
+        qs = self._qs(Rack).select_related('site').filter(name__iexact=rack)
+        if site:
+            qs = qs.filter(site__name__icontains=site)
+        r = qs.first() or qs.filter(name__icontains=rack).first()
+        if not r:
+            return {"error": f"Rack not found: {rack}"}
+        devices = self._qs(r.devices.model).filter(rack=r).select_related('role', 'device_type').order_by('-position')
+        feeds = self._qs(PowerFeed).filter(rack=r)
+        return {
+            "name": r.name,
+            "site": str(r.site),
+            "status": r.get_status_display(),
+            "u_height": r.u_height,
+            "devices": [
+                {"u": d.position, "name": d.name, "type": str(d.device_type),
+                 "role": str(d.role) if d.role else None, "status": d.get_status_display()}
+                for d in devices
+            ],
+            "power_feeds": [
+                {"name": f.name, "supply": f.get_supply_display(), "voltage": f.voltage,
+                 "amperage": f.amperage, "max_utilization": f.max_utilization}
+                for f in feeds
+            ],
+        }
+
+    def _tool_netbox_ip_full(self, ip, **kw):
+        from ipam.models import IPAddress, Prefix
+        addr = self._qs(IPAddress).filter(address__istartswith=ip).select_related('vrf').first()
+        if not addr:
+            return {"error": f"IP not found: {ip}"}
+        result = {
+            "address": str(addr.address),
+            "status": addr.get_status_display(),
+            "dns_name": addr.dns_name,
+            "description": (addr.description or '')[:200],
+            "vrf": str(addr.vrf) if addr.vrf else None,
+        }
+        assigned = addr.assigned_object
+        if assigned is not None:
+            device = getattr(assigned, 'device', None)
+            result["interface"] = getattr(assigned, 'name', None)
+            if device:
+                result["device"] = {"name": device.name, "site": str(device.site),
+                                    "model": str(device.device_type)}
+        prefix = self._qs(Prefix).filter(prefix__net_contains_or_equals=str(addr.address.ip)).order_by('-prefix__prefix_length').first()
+        if prefix:
+            result["prefix"] = str(prefix.prefix)
+            result["site"] = str(prefix.site) if prefix.site else None
+            if prefix.vlan:
+                result["vlan"] = {"vid": prefix.vlan.vid, "name": prefix.vlan.name}
+        return result
+
+    def _tool_netbox_list_cables(self, rack=None, device=None, site=None, limit=50, **kw):
+        from dcim.models.cables import CableTermination
+        terms = self._qs(CableTermination).select_related('cable', '_device')
+        if device:
+            terms = terms.filter(_device__name__icontains=device)
+        if rack:
+            terms = terms.filter(_device__rack__name__iexact=rack)
+        if site:
+            terms = terms.filter(_device__site__name__icontains=site)
+        out = []
+        seen = set()
+        for t in terms[:int(limit) * 2]:
+            c = t.cable
+            if c.pk in seen:
+                continue
+            seen.add(c.pk)
+            ends = [self._cable_end_label(x) for x in c.terminations.all()]
+            out.append({
+                "id": c.pk,
+                "a_end": ends[0] if ends else "?",
+                "b_end": ends[1] if len(ends) > 1 else "?",
+                "type": c.get_type_display() if c.type else None,
+                "status": c.get_status_display(),
+            })
+            if len(out) >= int(limit):
+                break
+        return {"count": len(out), "cables": out}
+
+    def _tool_netbox_trace_cable(self, device, interface, **kw):
+        from dcim.models import Interface
+        iface = self._qs(Interface).filter(device__name__iexact=device, name__iexact=interface).first()
+        if not iface:
+            return {"error": f"Interface not found: {device}:{interface}"}
+        path = iface.trace()
+        if not path:
+            return {"device": device, "interface": interface, "cable": None,
+                    "remote": None, "note": "No cable connected"}
+        hops = []
+        remote = None
+        for segment in path:
+            for item in segment:
+                if hasattr(item, 'pk') and item.__class__.__name__ == 'Cable':
+                    hops.append({"cable_id": item.pk, "status": item.get_status_display()})
+                elif hasattr(item, 'device') and item.device is not None:
+                    d = item.device
+                    if not (d.name.lower() == device.lower() and item.name.lower() == interface.lower()):
+                        remote = {"device": d.name, "interface": item.name, "site": str(d.site)}
+        return {"device": device, "interface": interface, "path": hops, "remote": remote}
+
+    def _tool_netbox_device_power(self, device, **kw):
+        d = self._resolve_device(device)
+        if not d:
+            return {"error": f"Device not found: {device}"}
+        power = self._device_power_ports(d)
+        if not power:
+            return {"device": d.name, "power": [], "note": "No power information for this device"}
+        return {"device": d.name, "rack": str(d.rack) if d.rack else None, "power": power}
+
+    def _tool_netbox_vrf_list(self, **kw):
+        from ipam.models import VRF
+        vrfs = self._qs(VRF).all()
+        return {"count": vrfs.count(), "vrfs": [
+            {"name": v.name, "rd": v.rd, "description": (v.description or '')[:100]}
+            for v in vrfs
+        ]}
+
+    def _tool_netbox_ipam_prefixes(self, site=None, vrf=None, vlan=None, limit=50, **kw):
+        from ipam.models import Prefix
+        qs = self._qs(Prefix).select_related('vrf', 'vlan', '_site')
+        if site:
+            qs = qs.filter(_site__name__icontains=site)
+        if vrf:
+            qs = qs.filter(vrf__name__icontains=vrf)
+        if vlan:
+            qs = qs.filter(vlan__vid=int(vlan))
+        prefixes = list(qs[:int(limit)])
+        return {"count": len(prefixes), "prefixes": [
+            {"prefix": str(p.prefix), "site": str(p.site) if p.site else None,
+             "vrf": str(p.vrf) if p.vrf else None,
+             "vlan": p.vlan.vid if p.vlan else None,
+             "status": p.get_status_display(),
+             "description": (p.description or '')[:100]}
+            for p in prefixes
         ]}
     
     def _save_message(self, role, content, tool_calls=None, session=None):
