@@ -506,44 +506,60 @@ class NetBoxChatAPI:
             for d in qs[:100]
         ]}
     
-    def _save_message(self, role, content, tool_calls=None):
-        """Save a chat message to history."""
+    def _save_message(self, role, content, tool_calls=None, session=None):
+        """Save a chat message to history, attached to a session."""
         from .models import ChatMessage
-        ChatMessage.objects.create(
+        msg = ChatMessage.objects.create(
             user=self.user,
             role=role,
             content=content,
-            tool_calls=tool_calls
+            tool_calls=tool_calls,
+            session=session
         )
+        if session is not None:
+            # Touch session so it floats to the top of the list
+            session.save(update_fields=['updated_at'])
+        return msg
 
-    def _get_history(self, limit=20):
-        """Get recent chat history for context."""
+    def _get_history(self, session=None, limit=20):
+        """Get recent chat history for context, scoped to a session."""
         from .models import ChatMessage
-        messages = ChatMessage.objects.filter(user=self.user).order_by('-created_at')[:limit]
+        qs = ChatMessage.objects.filter(user=self.user)
+        if session is not None:
+            qs = qs.filter(session=session)
+        messages = qs.order_by('-created_at')[:limit]
         return [
             {"role": m.role, "content": m.content}
             for m in reversed(messages)
         ]
 
-    def chat(self, message, history=None):
+    def chat(self, message, session=None, history=None):
         """Send chat message to Snapp AI with tool calling and history."""
         if not self.config.has_api_key:
             return {"error": "API key not configured"}
 
-        logger.info(f"Chat request from {self.user.username}: {message[:100]}")
+        logger.info(f"Chat request from {self.user.username} (session={getattr(session, 'id', None)}): {message[:100]}")
+
+        # Auto-create a session if none was given
+        if session is None:
+            from .models import ChatSession
+            session = ChatSession.objects.create(
+                user=self.user,
+                title=message[:60]
+            )
 
         # Build messages with history
         messages = [{"role": "system", "content": get_system_prompt()}]
 
         # Use provided history or load from DB
         if history is None:
-            history = self._get_history(limit=20)
+            history = self._get_history(session=session, limit=20)
         messages.extend(history)
 
         messages.append({"role": "user", "content": message})
 
         # Save user message
-        self._save_message("user", message)
+        self._save_message("user", message, session=session)
 
         try:
             logger.info("Sending request to Snapp AI...")
@@ -638,17 +654,17 @@ class NetBoxChatAPI:
                             final_content = "نتایج:\n" + "\n---\n".join(tool_outputs)
 
                     # Save assistant response
-                    self._save_message("assistant", final_content, tool_calls=assistant_message.get("tool_calls"))
+                    self._save_message("assistant", final_content, tool_calls=assistant_message.get("tool_calls"), session=session)
 
-                    return {"response": final_content}
+                    return {"response": final_content, "session_id": session.id, "session_title": session.title}
                 else:
                     logger.error(f"Final response error: {response2.status_code} - {response2.text[:200]}")
                     return {"error": f"Failed to get final response: {response2.status_code}"}
             else:
                 # Save direct response
-                self._save_message("assistant", assistant_message["content"])
+                self._save_message("assistant", assistant_message["content"], session=session)
                 logger.info(f"Direct response: {assistant_message['content'][:200]}")
-                return {"response": assistant_message["content"]}
+                return {"response": assistant_message["content"], "session_id": session.id, "session_title": session.title}
 
         except requests.exceptions.Timeout:
             logger.error("Request to Snapp AI timed out")
@@ -669,12 +685,22 @@ def chat_api(request):
     try:
         data = json.loads(request.body)
         message = data.get("message", "").strip()
+        session_id = data.get("session_id")
 
         if not message:
             return JsonResponse({"error": "Message is required"}, status=400)
 
+        # Resolve session (must belong to this user)
+        session = None
+        if session_id:
+            from .models import ChatSession
+            try:
+                session = ChatSession.objects.get(id=session_id, user=request.user)
+            except ChatSession.DoesNotExist:
+                return JsonResponse({"error": "Session not found"}, status=404)
+
         api = NetBoxChatAPI(request.user)
-        result = api.chat(message)
+        result = api.chat(message, session=session)
 
         if "error" in result:
             return JsonResponse(result, status=400)
@@ -685,6 +711,82 @@ def chat_api(request):
         return JsonResponse({"error": "Invalid JSON"}, status=400)
     except Exception as e:
         return JsonResponse({"error": str(e)}, status=500)
+
+
+# ---------- Session management APIs ----------
+
+def _session_dict(s):
+    last_msg = s.messages.order_by('-created_at').first()
+    return {
+        "id": s.id,
+        "title": s.title,
+        "created_at": s.created_at.isoformat(),
+        "updated_at": s.updated_at.isoformat(),
+        "message_count": s.messages.count(),
+        "last_message": (last_msg.content[:80] if last_msg else ""),
+    }
+
+
+@login_required
+@require_http_methods(["GET"])
+def sessions_api(request):
+    """List all chat sessions for the current user."""
+    from .models import ChatSession
+    sessions = ChatSession.objects.filter(user=request.user).prefetch_related('messages')
+    return JsonResponse({"sessions": [_session_dict(s) for s in sessions]})
+
+
+@login_required
+@require_http_methods(["GET"])
+def session_messages_api(request, session_id):
+    """Get all messages of a session (must belong to the user)."""
+    from .models import ChatSession
+    try:
+        session = ChatSession.objects.get(id=session_id, user=request.user)
+    except ChatSession.DoesNotExist:
+        return JsonResponse({"error": "Session not found"}, status=404)
+    messages = session.messages.order_by('created_at')
+    return JsonResponse({
+        "session": _session_dict(session),
+        "messages": [
+            {"role": m.role, "content": m.content, "created_at": m.created_at.isoformat()}
+            for m in messages
+        ]
+    })
+
+
+@login_required
+@require_http_methods(["POST"])
+def session_rename_api(request, session_id):
+    """Rename a session."""
+    from .models import ChatSession
+    try:
+        session = ChatSession.objects.get(id=session_id, user=request.user)
+    except ChatSession.DoesNotExist:
+        return JsonResponse({"error": "Session not found"}, status=404)
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+    title = (data.get("title") or "").strip()[:200]
+    if not title:
+        return JsonResponse({"error": "Title is required"}, status=400)
+    session.title = title
+    session.save(update_fields=['title', 'updated_at'])
+    return JsonResponse({"ok": True, "session": _session_dict(session)})
+
+
+@login_required
+@require_http_methods(["POST"])
+def session_delete_api(request, session_id):
+    """Delete a session and its messages."""
+    from .models import ChatSession
+    try:
+        session = ChatSession.objects.get(id=session_id, user=request.user)
+    except ChatSession.DoesNotExist:
+        return JsonResponse({"error": "Session not found"}, status=404)
+    session.delete()
+    return JsonResponse({"ok": True})
 
 
 @login_required

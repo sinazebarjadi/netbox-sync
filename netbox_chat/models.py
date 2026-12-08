@@ -3,8 +3,29 @@ from django.db import models
 from .fields import EncryptedCharField
 
 
+class ChatSession(models.Model):
+    """A named chat conversation per user (like a ChatGPT chat)."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='chat_sessions'
+    )
+    title = models.CharField(max_length=200, default='New chat')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Chat Session'
+        verbose_name_plural = 'Chat Sessions'
+        ordering = ['-updated_at']
+
+    def __str__(self):
+        return f"{self.user.username}: {self.title}"
+
+
 class ChatMessage(models.Model):
-    """Store chat history per user."""
+    """Store chat history per user, grouped by session."""
     ROLE_CHOICES = [
         ('user', 'User'),
         ('assistant', 'Assistant'),
@@ -15,6 +36,13 @@ class ChatMessage(models.Model):
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
         related_name='chat_messages'
+    )
+    session = models.ForeignKey(
+        ChatSession,
+        on_delete=models.CASCADE,
+        related_name='messages',
+        null=True,
+        blank=True,
     )
     role = models.CharField(max_length=20, choices=ROLE_CHOICES)
     content = models.TextField()

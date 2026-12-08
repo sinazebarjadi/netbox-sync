@@ -5,55 +5,77 @@
 
 {% block content %}
 <div class="container-fluid mt-4">
+    {% if not has_api_key %}
     <div class="row">
         <div class="col-md-8 offset-md-2">
             <div class="card">
-                <div class="card-header d-flex justify-content-between align-items-center">
-                    <h3 class="card-title mb-0">
-                        <i class="mdi mdi-robot"></i> NetBox AI Chat
-                    </h3>
-                    <span class="badge bg-primary">{{ model }}</span>
-                </div>
-                
-                {% if not has_api_key %}
                 <div class="card-body">
-                    <div class="alert alert-warning">
+                    <div class="alert alert-warning mb-0">
                         <i class="mdi mdi-alert"></i>
                         Please configure your API key first.
                         <a href="{% url 'plugins:netbox_chat:ai_settings' %}" class="alert-link">Go to AI Settings</a>
                     </div>
                 </div>
-                {% else %}
-                <div class="card-body" style="height: 500px; overflow-y: auto;" id="chatContainer">
-                    <div id="messages">
-                        <div class="message ai-message mb-3">
-                            <div class="d-flex">
-                                <div class="flex-shrink-0">
-                                    <i class="mdi mdi-robot mdi-24px text-primary"></i>
-                                </div>
-                                <div class="flex-grow-1 ms-3">
-                                    <div class="chat-bubble-ai chat-bubble p-3 rounded" dir="auto">
-                                        <div style="direction: rtl; text-align: right;">
-                                            سلام! من دستیار هوش مصنوعی NetBox هستم.
-                                            می‌تونید ازم درباره deviceها، rackها، IPها، VLANها و هر چیز دیگه‌ای توی NetBox بپرسید.
-                                        </div>
-                                        <hr class="my-2" style="opacity: 0.3;">
-                                        <small style="direction: ltr; text-align: left; display: block;" class="text-muted">
-                                            Hello! I'm the NetBox AI assistant. Ask me about devices, racks, IPs, VLANs, or anything in NetBox.
-                                        </small>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
+            </div>
+        </div>
+    </div>
+    {% else %}
+    <div class="row g-3">
+        <!-- Sessions sidebar -->
+        <div class="col-md-3">
+            <div class="card chat-sidebar-card">
+                <div class="card-header d-flex justify-content-between align-items-center py-2">
+                    <strong><i class="mdi mdi-forum"></i> Chats</strong>
+                    <button class="btn btn-sm btn-primary" id="newChatBtn" title="New chat / چت جدید">
+                        <i class="mdi mdi-plus"></i> New
+                    </button>
+                </div>
+                <div class="list-group list-group-flush session-list" id="sessionList">
+                    <div class="text-muted small p-3" id="sessionEmpty">No chats yet</div>
+                </div>
+            </div>
+
+            <div class="card mt-3">
+                <div class="card-header py-2">
+                    <strong>Quick Actions</strong>
+                </div>
+                <div class="card-body py-2">
+                    <div class="d-flex flex-wrap gap-2">
+                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="List all devices in rack R16">Rack R16 Devices</button>
+                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Find free IPs in 10.0.1.0/24">Find Free IPs</button>
+                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Show all VLANs">Show VLANs</button>
+                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="List all sites">List Sites</button>
+                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Show device sw-core">Show sw-core</button>
                     </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Chat area -->
+        <div class="col-md-9">
+            <div class="card">
+                <div class="card-header d-flex justify-content-between align-items-center">
+                    <h3 class="card-title mb-0" id="chatTitle">
+                        <i class="mdi mdi-robot"></i> NetBox AI Chat
+                    </h3>
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-primary">{{ model }}</span>
+                        <button class="btn btn-sm btn-outline-secondary" id="renameSessionBtn" title="Rename chat" style="display:none;">
+                            <i class="mdi mdi-pencil"></i>
+                        </button>
+                        <button class="btn btn-sm btn-outline-danger" id="deleteSessionBtn" title="Delete chat" style="display:none;">
+                            <i class="mdi mdi-delete"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="card-body" style="height: 500px; overflow-y: auto;" id="chatContainer">
+                    <div id="messages"></div>
                 </div>
 
                 <div class="card-footer">
                     <div class="d-flex justify-content-between align-items-center mb-2">
                         <small class="text-muted" id="historyInfo"></small>
-                        <button type="button" class="btn btn-sm btn-outline-danger" id="clearHistoryBtn" title="Clear chat history">
-                            <i class="mdi mdi-delete-sweep"></i> Clear History
-                        </button>
                     </div>
                     <form id="chatForm" class="d-flex gap-2">
                         <input type="text"
@@ -66,35 +88,10 @@
                         </button>
                     </form>
                 </div>
-                {% endif %}
-            </div>
-            
-            <div class="card mt-3">
-                <div class="card-header">
-                    <h5 class="card-title mb-0">Quick Actions</h5>
-                </div>
-                <div class="card-body">
-                    <div class="d-flex flex-wrap gap-2">
-                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="List all devices in rack R16">
-                            Rack R16 Devices
-                        </button>
-                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Find free IPs in 10.0.1.0/24">
-                            Find Free IPs
-                        </button>
-                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Show all VLANs">
-                            Show VLANs
-                        </button>
-                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="List all sites">
-                            List Sites
-                        </button>
-                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Show device sw-core">
-                            Show sw-core
-                        </button>
-                    </div>
-                </div>
             </div>
         </div>
     </div>
+    {% endif %}
 </div>
 
 <script>
@@ -103,8 +100,159 @@ const chatContainer = document.getElementById('chatContainer');
 const messagesDiv = document.getElementById('messages');
 const chatForm = document.getElementById('chatForm');
 const userInput = document.getElementById('userInput');
+const sessionList = document.getElementById('sessionList');
+const renameBtn = document.getElementById('renameSessionBtn');
+const deleteBtn = document.getElementById('deleteSessionBtn');
 
-// Quick action buttons
+let currentSessionId = null;
+let sessions = [];
+
+const WELCOME_HTML = `
+    <div class="message ai-message mb-3">
+        <div class="d-flex">
+            <div class="flex-shrink-0">
+                <i class="mdi mdi-robot mdi-24px text-primary"></i>
+            </div>
+            <div class="flex-grow-1 ms-3">
+                <div class="chat-bubble-ai chat-bubble p-3 rounded" dir="auto">
+                    <div style="direction: rtl; text-align: right;">
+                        سلام! من دستیار هوش مصنوعی NetBox هستم.
+                        می‌تونید ازم درباره deviceها، rackها، IPها، VLANها و هر چیز دیگه‌ای توی NetBox بپرسید.
+                    </div>
+                    <hr class="my-2" style="opacity: 0.3;">
+                    <small style="direction: ltr; text-align: left; display: block;" class="text-muted">
+                        Hello! I'm the NetBox AI assistant. Ask me about devices, racks, IPs, VLANs, or anything in NetBox.
+                    </small>
+                </div>
+            </div>
+        </div>
+    </div>
+`;
+
+function showWelcome() {
+    messagesDiv.innerHTML = WELCOME_HTML;
+    document.getElementById('historyInfo').textContent = '';
+}
+
+// ---------- Session list ----------
+
+async function loadSessions(selectId) {
+    try {
+        const resp = await fetch('{% url "plugins:netbox_chat:sessions_api" %}');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        sessions = data.sessions || [];
+        renderSessionList();
+        if (selectId && sessions.some(s => s.id === selectId)) {
+            selectSession(selectId);
+        } else if (sessions.length > 0 && !currentSessionId) {
+            selectSession(sessions[0].id);
+        }
+    } catch (e) {
+        console.error('Failed to load sessions:', e);
+    }
+}
+
+function renderSessionList() {
+    if (sessions.length === 0) {
+        sessionList.innerHTML = '<div class="text-muted small p-3">No chats yet — send a message to start!</div>';
+        return;
+    }
+    sessionList.innerHTML = '';
+    sessions.forEach(s => {
+        const item = document.createElement('a');
+        item.href = '#';
+        item.className = 'list-group-item list-group-item-action session-item' +
+            (s.id === currentSessionId ? ' active' : '');
+        item.innerHTML = `
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="session-title text-truncate" dir="${detectDirection(s.title)}">${escapeHtml(s.title)}</span>
+                <small class="text-muted ms-2">${s.message_count}</small>
+            </div>
+            ${s.last_message ? `<small class="text-muted d-block text-truncate" dir="auto">${escapeHtml(s.last_message)}</small>` : ''}
+        `;
+        item.addEventListener('click', (e) => {
+            e.preventDefault();
+            selectSession(s.id);
+        });
+        sessionList.appendChild(item);
+    });
+}
+
+async function selectSession(id) {
+    currentSessionId = id;
+    renderSessionList();
+    renameBtn.style.display = '';
+    deleteBtn.style.display = '';
+
+    try {
+        const resp = await fetch(`/plugins/ai-chat/api/sessions/${id}/messages/`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        messagesDiv.innerHTML = '';
+        if (data.messages && data.messages.length > 0) {
+            data.messages.forEach(m => addMessage(m.role === 'user' ? 'user' : 'ai', m.content));
+            document.getElementById('historyInfo').textContent = `${data.messages.length} messages`;
+        } else {
+            showWelcome();
+        }
+        document.getElementById('chatTitle').innerHTML =
+            `<i class="mdi mdi-robot"></i> ${escapeHtml(data.session.title)}`;
+    } catch (e) {
+        console.error('Failed to load session messages:', e);
+    }
+}
+
+function startNewChat() {
+    currentSessionId = null;
+    renderSessionList();
+    showWelcome();
+    renameBtn.style.display = 'none';
+    deleteBtn.style.display = 'none';
+    document.getElementById('chatTitle').innerHTML = '<i class="mdi mdi-robot"></i> NetBox AI Chat';
+    userInput.focus();
+}
+
+document.getElementById('newChatBtn').addEventListener('click', startNewChat);
+
+// ---------- Rename / Delete ----------
+
+renameBtn.addEventListener('click', async function() {
+    if (!currentSessionId) return;
+    const s = sessions.find(x => x.id === currentSessionId);
+    const newTitle = prompt('New chat title / عنوان جدید چت:', s ? s.title : '');
+    if (!newTitle || !newTitle.trim()) return;
+    try {
+        const resp = await fetch(`/plugins/ai-chat/api/sessions/${currentSessionId}/rename/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify({ title: newTitle.trim() })
+        });
+        if (resp.ok) {
+            document.getElementById('chatTitle').innerHTML =
+                `<i class="mdi mdi-robot"></i> ${escapeHtml(newTitle.trim())}`;
+            await loadSessions();
+        }
+    } catch (e) { console.error('Rename failed:', e); }
+});
+
+deleteBtn.addEventListener('click', async function() {
+    if (!currentSessionId) return;
+    if (!confirm('Delete this chat? / این چت حذف بشه؟')) return;
+    try {
+        const resp = await fetch(`/plugins/ai-chat/api/sessions/${currentSessionId}/delete/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') }
+        });
+        if (resp.ok) {
+            startNewChat();
+            await loadSessions();
+        }
+    } catch (e) { console.error('Delete failed:', e); }
+});
+
+// ---------- Quick actions ----------
+
 document.querySelectorAll('.quick-action').forEach(btn => {
     btn.addEventListener('click', function() {
         userInput.value = this.dataset.query;
@@ -112,81 +260,46 @@ document.querySelectorAll('.quick-action').forEach(btn => {
     });
 });
 
-// Clear history button
-document.getElementById('clearHistoryBtn')?.addEventListener('click', async function() {
-    if (!confirm('Clear all chat history? / پاک کردن همه تاریخچه چت؟')) return;
-
-    try {
-        const response = await fetch('{% url "plugins:netbox_chat:clear_history_api" %}', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-CSRFToken': getCookie('csrftoken')
-            }
-        });
-        if (response.ok) {
-            // Keep only welcome message
-            messagesDiv.innerHTML = messagesDiv.querySelector('.ai-message').outerHTML;
-            document.getElementById('historyInfo').textContent = '';
-        }
-    } catch (e) {
-        console.error('Failed to clear history:', e);
-    }
-});
-
-// Load history on page load
-async function loadHistory() {
-    try {
-        const response = await fetch('{% url "plugins:netbox_chat:history_api" %}');
-        if (response.ok) {
-            const data = await response.json();
-            if (data.messages && data.messages.length > 0) {
-                // Remove welcome message
-                messagesDiv.innerHTML = '';
-                // Add history messages
-                data.messages.forEach(msg => {
-                    addMessage(msg.role === 'user' ? 'user' : 'ai', msg.content);
-                });
-                document.getElementById('historyInfo').textContent =
-                    `${data.messages.length} messages in history`;
-            }
-        }
-    } catch (e) {
-        console.error('Failed to load history:', e);
-    }
-}
-
-// Load history when page loads
-document.addEventListener('DOMContentLoaded', loadHistory);
+// ---------- Send message ----------
 
 chatForm.addEventListener('submit', async function(e) {
     e.preventDefault();
-    
+
     const query = userInput.value.trim();
     if (!query) return;
-    
-    // Add user message
+
     addMessage('user', query);
     userInput.value = '';
-    
-    // Show typing indicator
+
     const typingId = addTypingIndicator();
-    
+
     try {
+        const body = { message: query };
+        if (currentSessionId) body.session_id = currentSessionId;
+
         const response = await fetch('{% url "plugins:netbox_chat:chat_api" %}', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
                 'X-CSRFToken': getCookie('csrftoken')
             },
-            body: JSON.stringify({ message: query })
+            body: JSON.stringify(body)
         });
-        
+
         removeTypingIndicator(typingId);
-        
+
         if (response.ok) {
             const data = await response.json();
             addMessage('ai', data.response);
+            // A new session may have been auto-created server-side
+            if (data.session_id && data.session_id !== currentSessionId) {
+                currentSessionId = data.session_id;
+                renameBtn.style.display = '';
+                deleteBtn.style.display = '';
+                document.getElementById('chatTitle').innerHTML =
+                    `<i class="mdi mdi-robot"></i> ${escapeHtml(data.session_title || query.substring(0, 60))}`;
+            }
+            loadSessions();  // refresh sidebar (counts, order)
         } else {
             const error = await response.json();
             addMessage('error', error.error || 'An error occurred');
@@ -196,6 +309,14 @@ chatForm.addEventListener('submit', async function(e) {
         addMessage('error', 'Connection error: ' + error.message);
     }
 });
+
+// ---------- Rendering helpers ----------
+
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text || '';
+    return div.innerHTML;
+}
 
 function formatMessage(content) {
     // Escape HTML first to prevent XSS
@@ -228,13 +349,13 @@ function formatMessage(content) {
 
 function detectDirection(text) {
     // Simple heuristic: if text contains Persian/Arabic chars, use RTL
-    return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(text) ? 'rtl' : 'ltr';
+    return /[؀-ۿݐ-ݿࢠ-ࣿﭐ-﷿ﹰ-﻿]/.test(text) ? 'rtl' : 'ltr';
 }
 
 function addMessage(type, content) {
     const msgDiv = document.createElement('div');
     msgDiv.className = `message ${type}-message mb-3`;
-    
+
     let icon, bgClass;
     if (type === 'user') {
         icon = 'mdi-account';
@@ -246,7 +367,7 @@ function addMessage(type, content) {
         icon = 'mdi-alert';
         bgClass = 'bg-danger text-white';
     }
-    
+
     msgDiv.innerHTML = `
         <div class="d-flex ${type === 'user' ? 'flex-row-reverse' : ''}">
             <div class="flex-shrink-0">
@@ -259,7 +380,7 @@ function addMessage(type, content) {
             </div>
         </div>
     `;
-    
+
     messagesDiv.appendChild(msgDiv);
     chatContainer.scrollTop = chatContainer.scrollHeight;
 }
@@ -307,6 +428,13 @@ function getCookie(name) {
     }
     return cookieValue;
 }
+
+// ---------- Init ----------
+
+document.addEventListener('DOMContentLoaded', function() {
+    showWelcome();
+    loadSessions();
+});
 {% endif %}
 </script>
 
@@ -359,5 +487,25 @@ function getCookie(name) {
     0%, 60%, 100% { transform: translateY(0); }
     30% { transform: translateY(-10px); }
 }
+
+/* Session sidebar */
+.chat-sidebar-card .card-header strong { font-size: 0.95rem; }
+.session-list {
+    max-height: 430px;
+    overflow-y: auto;
+}
+.session-item {
+    border-left: 3px solid transparent;
+    padding: 0.6rem 0.75rem;
+}
+.session-item.active {
+    border-left-color: var(--tblr-primary);
+    background: var(--tblr-bg-surface-secondary);
+    color: var(--tblr-body-color);
+}
+.session-item:hover {
+    background: var(--tblr-bg-surface-secondary);
+}
+.session-item .session-title { max-width: 170px; font-weight: 500; }
 </style>
 {% endblock %}
