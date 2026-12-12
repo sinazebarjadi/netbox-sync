@@ -65,16 +65,26 @@ def _cable_iface_ids(cable):
 
 def _resolve_host_device(api, host_name):
     """Match a vCenter host (fqdn or short) to a NetBox device by name."""
+    dev_by_name = {}
+    for d in api.dcim.devices.filter():
+        dev_by_name.setdefault((getattr(d, "name", "") or "").lower(), d)
+    return _resolve_host_device_cached(dev_by_name, host_name)
+
+
+def _resolve_host_device_cached(dev_by_name, host_name):
+    """As _resolve_host_device but against a prefetched name->device map."""
     if not host_name:
         return None
-    short = host_name.split(".")[0]
-    for cand in (host_name, short):
-        for dev in api.dcim.devices.filter():
-            if (getattr(dev, "name", "") or "").lower() == cand.lower():
-                return dev
+    short = host_name.split(".")[0].lower()
+    devs = list(dev_by_name.values())
+    # exact (fqdn or short) case-insensitive first
+    for dev in devs:
+        dn = (getattr(dev, "name", "") or "").lower()
+        if dn == host_name.lower() or dn == short:
+            return dev
     # last resort: case-insensitive substring on the short name
-    for dev in api.dcim.devices.filter():
-        if short.lower() in (getattr(dev, "name", "") or "").lower():
+    for dev in devs:
+        if short in (getattr(dev, "name", "") or "").lower():
             return dev
     return None
 
@@ -163,21 +173,30 @@ def _sync_eth_cable(api, host_dev, host_iface_id, mac, mac_map, switch_by_ip):
                             ETH_CABLE_MARKER, label)
 
 
+def _build_wwn_index(api):
+    """Build {wwn_nocolons_lower: iface} from SAN-switch interface descriptions.
+
+    Descriptions look like '... F-Port 50:01:43:80:23:1e:12:7c' or carry
+    'WWNs=a,b'. Built once per run so FC matching is O(1) per HBA."""
+    import re
+    idx = {}
+    for iface in api.dcim.interfaces.filter():
+        desc = (getattr(iface, "description", "") or "")
+        for m in re.findall(r"(?:[0-9a-fA-F]{2}[:-]){7}[0-9a-fA-F]{2}", desc):
+            idx[m.replace(":", "").replace("-", "").lower()] = iface
+        # also catch continuous 16-hex runs
+        for m in re.findall(r"\b[0-9a-fA-F]{16}\b", desc):
+            idx[m.lower()] = iface
+    return idx
+
+
 def _find_san_iface_by_wwn(api, wwn):
     """Return the SAN-switch interface whose description carries this WWN."""
     target = _norm_wwn(wwn)
     if not target:
         return None
-    for iface in api.dcim.interfaces.filter():
-        desc = (getattr(iface, "description", "") or "")
-        # descriptions look like: "... F-Port 50:01:43:80:23:1e:12:7c"
-        if target in desc.replace(" ", ""):
-            return iface
-        # tolerate "WWNs=a,b" and spaced forms
-        flat = desc.replace(":", "").replace(" ", "").lower()
-        if target.replace(":", "") in flat:
-            return iface
-    return None
+    idx = _build_wwn_index(api)
+    return idx.get(target.replace(":", ""))
 
 
 def _sync_fc_cable(api, host_dev, host_iface_id, wwn):
@@ -185,7 +204,16 @@ def _sync_fc_cable(api, host_dev, host_iface_id, wwn):
     wwn = _norm_wwn(wwn)
     if not wwn:
         return False
-    san_iface = _find_san_iface_by_wwn(api, wwn)
+    idx = _build_wwn_index(api)
+    return _sync_fc_cable_cached(api, host_dev, host_iface_id, wwn, idx)
+
+
+def _sync_fc_cable_cached(api, host_dev, host_iface_id, wwn, wwn_to_iface):
+    """Cable host HBA -> SAN switch FC port using a prefetched WWN index."""
+    wwn = _norm_wwn(wwn)
+    if not wwn:
+        return False
+    san_iface = (wwn_to_iface or {}).get(wwn.replace(":", ""))
     if not san_iface:
         log("DEBUG", f"  host {host_dev.name}: WWN {wwn} not on any SAN interface")
         return False
@@ -206,9 +234,17 @@ def sync_host_cabling(host_adapters, mac_map=None, switch_by_ip=None):
     """
     api = get_netbox()
     summary = {"hosts": 0, "eth_cables": 0, "fc_cables": 0, "skipped": 0}
+
+    # Cache lookups once per run: name->device, wwn->SAN interface. Without
+    # these, each host/HBA triggers a full device/interface scan (very slow).
+    dev_by_name = {}
+    for d in api.dcim.devices.filter():
+        dev_by_name.setdefault((getattr(d, "name", "") or "").lower(), d)
+    wwn_to_iface = _build_wwn_index(api)
+
     for ha in host_adapters or []:
         host_name = ha.get("host_name")
-        dev = _resolve_host_device(api, host_name)
+        dev = _resolve_host_device_cached(dev_by_name, host_name)
         if not dev:
             log("WARN", f"  host cabling: no NetBox device for {host_name} — skip")
             summary["skipped"] += 1
@@ -233,7 +269,8 @@ def sync_host_cabling(host_adapters, mac_map=None, switch_by_ip=None):
                 iid = _ensure_host_interface(api, dev.id, hba["name"],
                                              wwn=hba.get("port_wwn"), kind="fc",
                                              speed_mb=hba.get("speed"))
-                if _sync_fc_cable(api, dev, iid, hba.get("port_wwn")):
+                if _sync_fc_cable_cached(api, dev, iid, hba.get("port_wwn"),
+                                         wwn_to_iface):
                     summary["fc_cables"] += 1
             except Exception as e:
                 log("WARN", f"  host {dev.name} {hba.get('name')} fc cabling failed: {e}")
