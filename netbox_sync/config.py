@@ -269,6 +269,11 @@ def _parse_vcenters(val):
 VCENTERS = _parse_vcenters(os.getenv("VCENTERS"))
 VCENTER_SYNC_ENABLED = _env_bool("VCENTER_SYNC_ENABLED", True) and bool(VCENTERS) and bool(VCENTER_USER)
 
+# Cable physical hosts to their ToR switch (Ethernet, via MAC table) and SAN
+# switch (FC, via port-WWN) using vCenter host adapter data. Runs only when
+# vCenter sync is enabled. Set HOST_CABLING_ENABLED=false to opt out.
+HOST_CABLING_ENABLED = _env_bool("HOST_CABLING_ENABLED", True) and VCENTER_SYNC_ENABLED
+
 def power_watts_for_model(model):
     """Typical draw (watts) for a device model. Longest keyword match wins so
     'c9300x' beats 'c9300'; falls back to POWER_DEFAULT_WATTS."""
