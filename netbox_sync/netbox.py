@@ -937,6 +937,8 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
         pass
     if cam.get("mac"):
         cf["cam_mac"] = cam["mac"]
+    if cam.get("firmware"):
+        cf["cam_firmware"] = cam["firmware"]
     payload = {"name": name, "status": "active", "site": site_id,
                "device_type": dtype_id, "role": role_id,
                "custom_fields": cf,
@@ -1093,6 +1095,7 @@ CUSTOM_FIELDS = [
     ("cam_channel",               "integer", "NVR channel number"),
     ("cam_model",                 "text",    "Model"),
     ("cam_serial",                "text",    "Camera serial"),
+    ("cam_firmware",              "text",    "Camera firmware"),
     # UniFi OS consoles
     ("unifi_ip",                  "text",    "UniFi console IP"),
     ("unifi_enabled",             "boolean", "UniFi enabled"),
