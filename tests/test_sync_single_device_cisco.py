@@ -59,3 +59,38 @@ def test_cisco_single_device_no_stack(monkeypatch):
     assert rc == 0
     assert len(calls) == 1
     assert calls[0]["stack"] is None
+
+
+def test_cisco_single_device_syncs_interfaces(monkeypatch):
+    """The single-device path must sync switchports (like the nightly Pass 2),
+    not just create the device. A switch synced alone must get its interfaces."""
+    ports = [
+        {"port": "GigabitEthernet1/0/1", "status": "connected", "vlan": "10",
+         "duplex": "full", "speed": "1000", "type": "10/100/1000BaseTX", "name": "uplink"},
+        {"port": "GigabitEthernet1/0/2", "status": "notconnect", "vlan": "20",
+         "duplex": "auto", "speed": "auto", "type": "10/100/1000BaseTX", "name": ""},
+    ]
+    data = {"inventory": {}, "ports": ports, "vlans": {}, "trunks": [],
+            "ip_brief": {}, "neighbors": []}
+    calls = []
+    synced = {}
+
+    # ssd imported the name directly; patch it there. Also stub the pieces
+    # that touch the network (VLAN group, SVI/primary, IPAM) — only the
+    # interface sync matters for this regression.
+    monkeypatch.setattr(ssd, "sync_cisco_interfaces",
+                        lambda dev_id, p: synced.__setitem__("ifaces", (dev_id, list(p))))
+    monkeypatch.setattr(ssd, "sync_interface_vlans", lambda *a, **k: None)
+    monkeypatch.setattr(ssd, "ensure_svi_interface", lambda *a, **k: None)
+    monkeypatch.setattr(ssd, "ensure_host_ip", lambda *a, **k: None)
+    monkeypatch.setattr(ssd, "sweep_stale_host_ips", lambda *a, **k: None)
+    monkeypatch.setattr(ssd, "_containing_prefix", lambda addr: None)
+    monkeypatch.setattr(ssd, "ensure_vlan_group", lambda *a, **k: 1)
+    monkeypatch.setattr(ssd, "sync_cisco_vlans", lambda *a, **k: {})
+
+    rc = _run_main(monkeypatch, None, data, calls)
+    assert rc == 0
+    assert synced.get("ifaces") is not None, "sync_cisco_interfaces was never called"
+    dev_id, got_ports = synced["ifaces"]
+    assert dev_id == 999
+    assert [p["port"] for p in got_ports] == ["GigabitEthernet1/0/1", "GigabitEthernet1/0/2"]
