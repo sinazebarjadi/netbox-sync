@@ -202,7 +202,10 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
         ip_rec = (global_recs or existing)[0]
     else:
         payload = {
-            "address": f"{ip}/{_mgmt_prefixlen(ip)}",
+            # Store as a host route /32 (single IP). The BMC scan range
+            # (e.g. 10.168.19.32/27) is only for *discovery*, not the
+            # recorded address mask.
+            "address": f"{ip}/32",
             "status": "active",
             "description": "netbox-sync: mgmt",
         }
@@ -317,7 +320,7 @@ def ensure_shared_primary_ip(dev_id, ip, hostname=None):
                 break
     if mine is None:
         iface = _get_or_create_mgmt_iface(api, dev_id)
-        payload = {"address": f"{bare}/{_mgmt_prefixlen(bare)}",
+        payload = {"address": f"{bare}/32",   # host route — scan range is discovery-only
                    "status": "active", "role": "vrrp", "vrf": vrf_id,
                    "description": "netbox-sync: ha shared mgmt IP",
                    "assigned_object_type": "dcim.interface",
