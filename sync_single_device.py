@@ -153,7 +153,13 @@ def main():
                 log("INFO", f"  [OK] FMC {ip} — {synced} FTDs synced")
                 return 0
 
-            dev_id = ensure_fn(probe)
+            if fam == "cisco":
+                # A stack -> one device PER member. The collector gathers the
+                # membership (show switch); it must be forwarded just like the
+                # nightly pipeline does, otherwise only the active unit syncs.
+                dev_id = ensure_fn(probe, stack=data.get("stack"))
+            else:
+                dev_id = ensure_fn(probe)
             ensure_primary_ip(dev_id, ip, probe.get("hostname"))
             if fam in ("hikvision", "dahua", "unv"):
                 # NVR path: process cameras

@@ -1,0 +1,61 @@
+"""sync_single_device must pass collected stack data to ensure_cisco_device.
+
+Regression: the single-device path called ensure_fn(probe) without the
+collector's `stack`, so a 2-member stack synced as ONE device instead of one
+device per chassis member. The nightly path passes stack=data.get("stack").
+"""
+import sync_single_device as ssd
+
+
+def _run_main(monkeypatch, argv, collect_data, ensure_calls):
+    """Drive ssd.main() with faked probe/collect/ensure for the cisco family."""
+    monkeypatch.setattr(ssd, "_validate_config", lambda: None)
+    monkeypatch.setattr(ssd, "get_netbox", lambda: object())
+    monkeypatch.setattr(ssd, "ensure_custom_fields", lambda: None)
+    monkeypatch.setattr(ssd, "ensure_primary_ip", lambda *a, **k: None)
+    monkeypatch.setattr(ssd, "apply_summary_cf", lambda *a, **k: None)
+    monkeypatch.setattr(ssd, "sync_inventory", lambda *a, **k: None)
+
+    probe = {"ip": "1.2.3.4", "serial": "ACTIVE-SERIAL", "hostname": "sw-1",
+             "model": "WS-C3850-24XS"}
+
+    def fake_probe(ip):
+        return probe
+
+    def fake_collect(host):
+        return collect_data
+
+    def fake_ensure(probe_arg, stack=None):
+        ensure_calls.append({"probe": probe_arg, "stack": stack})
+        return 999
+
+    # cisco family entry: (probe, collect, ensure)
+    monkeypatch.setitem(ssd.FAMILIES, "cisco", (fake_probe, fake_collect, fake_ensure))
+
+    monkeypatch.setattr("sys.argv", ["sync_single_device.py", "1.2.3.4", "--type", "cisco"])
+    rc = ssd.main()
+    return rc
+
+
+def test_cisco_single_device_passes_stack(monkeypatch):
+    stack = [
+        {"member": 1, "serial": "ACTIVE-SERIAL", "role": "Active", "hostname": "sw-1"},
+        {"member": 2, "serial": "STANDBY-SERIAL", "role": "Standby", "hostname": "sw-1"},
+    ]
+    data = {"inventory": {}, "stack": stack}
+    calls = []
+    rc = _run_main(monkeypatch, None, data, calls)
+    assert rc == 0
+    assert len(calls) == 1
+    # stack MUST be forwarded so ensure_cisco_device creates one device/member
+    assert calls[0]["stack"] == stack
+
+
+def test_cisco_single_device_no_stack(monkeypatch):
+    """A non-stack switch: stack=None (or absent) is forwarded as-is."""
+    data = {"inventory": {}}  # no "stack" key
+    calls = []
+    rc = _run_main(monkeypatch, None, data, calls)
+    assert rc == 0
+    assert len(calls) == 1
+    assert calls[0]["stack"] is None
