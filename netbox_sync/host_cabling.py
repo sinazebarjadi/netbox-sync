@@ -16,12 +16,14 @@ from netbox_sync.netbox import get_netbox
 ETH_CABLE_MARKER = "netbox-sync: mac-table host"
 FC_CABLE_MARKER = "netbox-sync: fc host"
 
-# interface type codes by link speed (Mb) — best-effort mapping
+# interface type slugs by link speed — must match NetBox choices exactly.
 _ETH_TYPES = [(100000, "100gbase-x-qsfp28"), (40000, "40gbase-x-qsfpp"),
               (25000, "25gbase-x-sfp28"), (10000, "10gbase-x-sfpp"),
               (1000, "1000base-t")]
-_FC_TYPES = [(128, "128gfc-sfp28"), (64, "64gfc-sfp28"), (32, "32gfc-sfp28"),
-             (16, "16gfc-sfp"), (8, "8gfc-sfp"), (4, "4gfc-sfp")]
+# FC slugs: 8/16G use SFP+ ("-sfpp"); 32/128 use SFP28; 64 uses SFP-DD.
+_FC_TYPES = [(128, "128gfc-qsfp28"), (64, "64gfc-sfpdd"), (32, "32gfc-sfp28"),
+             (16, "16gfc-sfpp"), (8, "8gfc-sfpp"), (4, "4gfc-sfp"),
+             (2, "2gfc-sfp"), (1, "1gfc-sfp")]
 
 
 def _eth_type(speed_mb):
@@ -35,7 +37,7 @@ def _fc_type(speed_g):
     for floor, code in _FC_TYPES:
         if speed_g and speed_g >= floor:
             return code
-    return "8gfc-sfp"
+    return "8gfc-sfpp"
 
 
 def _norm_mac(mac):
@@ -119,30 +121,53 @@ def _ensure_host_interface(api, dev_id, name, mac=None, wwn=None,
 
 def _reconcile_cable(api, host_dev, host_iface_id, peer_iface_id, marker, label):
     """Create/move one marked cable between host iface and a peer iface.
-    Leaves manual cables and absent-evidence cables untouched. Returns bool."""
+
+    Marker-scoped, keep-on-absence, manual-cable-safe. A cable touching either
+    endpoint is respected: a marked peer cable is moved; a manual (unmarked)
+    cable on either endpoint blocks us. Returns bool."""
     desc = f"{marker} {label}"
     term_a = [{"object_type": "dcim.interface", "object_id": host_iface_id}]
     term_b = [{"object_type": "dcim.interface", "object_id": peer_iface_id}]
 
+    # Gather cables touching either endpoint (host device + the peer iface).
     cables = list(api.dcim.cables.filter(device_id=host_dev.id))
+    try:
+        peer_cables = list(api.dcim.cables.filter(interface_id=peer_iface_id))
+    except Exception:
+        peer_cables = []
+    by_id = {c.id: c for c in cables + peer_cables}
+    cables = list(by_id.values())
+
     marked = [c for c in cables if (getattr(c, "description", "") or "").startswith(marker)]
     unmarked = [c for c in cables if not (getattr(c, "description", "") or "").startswith(marker)]
-    mine = next((c for c in marked if host_iface_id in set(_cable_iface_ids(c))), None)
 
+    def touches(c, *ids):
+        return any(i in set(_cable_iface_ids(c)) for i in ids)
+
+    mine = next((c for c in marked if host_iface_id in set(_cable_iface_ids(c))), None)
     if mine:
         if set(_cable_iface_ids(mine)) == {host_iface_id, peer_iface_id}:
             api.dcim.cables.update([{"id": mine.id, "description": desc}])
             return True
-        if any(host_iface_id in set(_cable_iface_ids(c))
-               or peer_iface_id in set(_cable_iface_ids(c)) for c in unmarked):
+        if any(touches(c, host_iface_id, peer_iface_id) for c in unmarked):
             log("DEBUG", f"  host {host_dev.name}: manual cable blocks {label}")
             return False
         api.dcim.cables.update([{"id": mine.id, "a_terminations": term_a,
                                  "b_terminations": term_b, "description": desc}])
         return True
 
-    if any(host_iface_id in set(_cable_iface_ids(c))
-           or peer_iface_id in set(_cable_iface_ids(c)) for c in unmarked):
+    # No marked cable on the host iface yet. A marked cable already sitting on
+    # the peer (FC port reused across runs/hosts) must be moved, not duplicated.
+    peer_marked = next((c for c in marked if peer_iface_id in set(_cable_iface_ids(c))), None)
+    if peer_marked:
+        if any(touches(c, host_iface_id, peer_iface_id) for c in unmarked):
+            log("DEBUG", f"  host {host_dev.name}: manual cable blocks {label}")
+            return False
+        api.dcim.cables.update([{"id": peer_marked.id, "a_terminations": term_a,
+                                 "b_terminations": term_b, "description": desc}])
+        return True
+
+    if any(touches(c, host_iface_id, peer_iface_id) for c in unmarked):
         log("DEBUG", f"  host {host_dev.name}: manual cable present, skip {label}")
         return False
     api.dcim.cables.create({"a_terminations": term_a, "b_terminations": term_b,
@@ -177,10 +202,33 @@ def _build_wwn_index(api):
     """Build {wwn_nocolons_lower: iface} from SAN-switch interface descriptions.
 
     Descriptions look like '... F-Port 50:01:43:80:23:1e:12:7c' or carry
-    'WWNs=a,b'. Built once per run so FC matching is O(1) per HBA."""
+    'WWNs=a,b'. Only FC-typed interfaces are scanned (a full interface scan
+    times out on a large NetBox). Built once per run so FC matching is O(1)."""
     import re
     idx = {}
-    for iface in api.dcim.interfaces.filter():
+    # Scope to interfaces on SAN-switch devices only: a full interface scan
+    # times out on a large NetBox (cameras + switches). Find SAN-switch device
+    # ids by role, then pull only their interfaces.
+    san_dev_ids = set()
+    for d in api.dcim.devices.filter():
+        role = getattr(getattr(d, "role", None), "name", "") or getattr(d, "device_role", None)
+        rname = getattr(role, "name", role) or ""
+        if "san" in str(rname).lower() and "switch" in str(rname).lower():
+            san_dev_ids.add(d.id)
+    if san_dev_ids:
+        ifaces = []
+        for did in san_dev_ids:
+            try:
+                ifaces.extend(api.dcim.interfaces.filter(device_id=did))
+            except Exception:
+                pass
+    else:
+        # no SAN-switch role found (small env / tests): scan all interfaces
+        try:
+            ifaces = list(api.dcim.interfaces.filter())
+        except Exception:
+            ifaces = []
+    for iface in ifaces:
         desc = (getattr(iface, "description", "") or "")
         for m in re.findall(r"(?:[0-9a-fA-F]{2}[:-]){7}[0-9a-fA-F]{2}", desc):
             idx[m.replace(":", "").replace("-", "").lower()] = iface
@@ -263,15 +311,27 @@ def sync_host_cabling(host_adapters, mac_map=None, switch_by_ip=None):
             except Exception as e:
                 log("WARN", f"  host {dev.name} {nic.get('name')} eth cabling failed: {e}")
 
-        # FC HBAs
+        # FC HBAs. Some drivers expose the same physical HBA under two names
+        # (e.g. vmhba1 and vmhba64) with the identical port-WWN — cabling both
+        # to the same SAN port collides with 'Duplicate termination'. Track the
+        # WWNs already cabled for this host and skip the alias (still ensure
+        # its interface exists, for inventory).
+        seen_fc_wwn = set()
         for hba in ha.get("fc_hbas", []):
             try:
                 iid = _ensure_host_interface(api, dev.id, hba["name"],
                                              wwn=hba.get("port_wwn"), kind="fc",
                                              speed_mb=hba.get("speed"))
+                w = _norm_wwn(hba.get("port_wwn"))
+                if w and w in seen_fc_wwn:
+                    log("DEBUG", f"  host {dev.name} {hba.get('name')}: "
+                                 f"alias of an already-cabled HBA (wwn {w}) — skip cable")
+                    continue
                 if _sync_fc_cable_cached(api, dev, iid, hba.get("port_wwn"),
                                          wwn_to_iface):
                     summary["fc_cables"] += 1
+                    if w:
+                        seen_fc_wwn.add(w)
             except Exception as e:
                 log("WARN", f"  host {dev.name} {hba.get('name')} fc cabling failed: {e}")
 

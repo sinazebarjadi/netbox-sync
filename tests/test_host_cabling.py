@@ -226,3 +226,29 @@ def test_sync_host_cabling_skips_unknown_host(monkeypatch):
     summary = hc.sync_host_cabling(adapters, {}, {})
     assert summary["skipped"] == 1
     assert len(nb.dcim.cables.items) == 0
+
+
+def test_sync_host_cabling_dedupes_alias_hbas(monkeypatch):
+    """vmhba1 and vmhba64 share one port-WWN (driver alias) -> only one cable."""
+    nb = _patch_api(monkeypatch, FakeNB())
+    host = nb.dcim.devices.create({"name": "H1", "serial": "S"})
+    san = nb.dcim.devices.create({"name": "SAN-01", "serial": "SS"})
+    nb.dcim.interfaces.create({
+        "device": san.id, "name": "FC 11", "type": "16gfc-sfpp",
+        "description": "F-Port 50:01:43:80:23:1e:12:7c"})
+    wwn = "50:01:43:80:23:1e:12:7c"
+    adapters = [{
+        "host_name": "h1.example.com", "host_serial": "S", "vcenter": "hq",
+        "nics": [],
+        "fc_hbas": [
+            {"name": "vmhba1", "port_wwn": wwn, "node_wwn": None, "speed": 16},
+            {"name": "vmhba64", "port_wwn": wwn, "node_wwn": None, "speed": 16},
+        ],
+    }]
+    summary = hc.sync_host_cabling(adapters, {}, {})
+    # both interfaces exist (inventory), but only ONE cable to the FC port
+    assert len(nb.dcim.cables.items) == 1
+    assert summary["fc_cables"] == 1
+    names = {getattr(i, "name", "") for i in nb.dcim.interfaces.items.values()
+             if getattr(i, "device", None) == host.id}
+    assert {"vmhba1", "vmhba64"} <= names
