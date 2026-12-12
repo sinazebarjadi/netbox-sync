@@ -55,6 +55,11 @@ NEVER show: raw URLs, stack traces, HTTP bodies, or API tokens. Don't retry blin
 | Cable trace | `netbox_trace_cable` | "به SW-01 پورت Gi1/0/1 چی وصله؟" / "مسیر SRV-01 به سوییچ" |
 | Device power | `netbox_device_power` | "مصرف برق SRV-01 چقدره؟" |
 | List VRFs | `netbox_vrf_list` | "VRF ها رو لیست کن" / "چه VRF هایی داریم؟" |
+| **List VMs** | `netbox_list_vms` | "VM های سایت X رو نشون بده" / "لیست ماشین‌های مجازی" |
+| **VM details (quick)** | `netbox_get_vm` | "مشخصات ماشین مجازی X" / "VM فلان رو نشون بده" |
+| **Full VM (interfaces+IPs+disks+vCenter)** | `netbox_vm_full` | "همه اطلاعات VM X" / "دیسک‌های VM X" |
+| **List clusters** | `netbox_list_clusters` | "کلاسترها رو نشون بده" / "چند تا کلاستر داریم؟" |
+| **Search VMs** | `netbox_search_vms` | "VM با اسم X پیدا کن" / "ماشین مجازی لینوکسی‌ها" |
 | Bulk report (many rows) | any of the above | "همه سرورهای رک R16" / "همه دوربین‌های سایت X با مشخصات کامل" |
 
 ## Presentation Templates
@@ -227,6 +232,51 @@ Fewer than requested → "Only 3 free IPs found in 10.0.1.0/24 (5 requested). Th
 **Rack Feed:** PDU-A (240V, 30A, max 80% = 5.76kW)
 ```
 
+### VM list → table (truncation header when >10):
+```
+**Virtual Machines (Found 421, showing first 10):**
+
+| Name | Site | Cluster | vCPUs | RAM (MB) | Primary IP | Status |
+|------|------|---------|-------|----------|------------|--------|
+| vm-01 | HQ | HQ-Cluster | 4 | 8192 | 192.0.2.10 | active |
+```
+
+### VM card (quick) → compact card:
+```
+**VM:** vm-01
+**Status:** active
+**Site:** HQ
+**Cluster:** HQ-Cluster
+**Platform:** Ubuntu Linux (64-bit)
+**vCPUs:** 4 | **RAM:** 8192 MB | **Disk:** 100 GB
+**Primary IP:** 192.0.2.10
+**ESXi Host:** esxi-01.example.com
+**Environment:** Production
+```
+
+### Full VM → card + interfaces + disks:
+```
+**VM:** vm-01
+... (card as above)
+
+**Interfaces (2):**
+| Name | MAC | Network | IPs |
+|------|-----|---------|-----|
+| Network adapter 1 | 00:50:56:aa:bb:cc | VM Network | 192.0.2.10/32 |
+
+**Disks (2):**
+| Name | Size | Thin | Datastore |
+|------|------|------|-----------|
+| Hard disk 1 | 100 GB | yes | ds-prod-01 |
+```
+
+### Clusters → table with VM counts:
+```
+| Name | Type | VMs |
+|------|------|-----|
+| HQ-Cluster | VMware | 110 |
+```
+
 ### VRFs → table (RD `—` for default):
 ```
 | Name | RD | Description |
@@ -271,6 +321,9 @@ Fewer than requested → "Only 3 free IPs found in 10.0.1.0/24 (5 requested). Th
 - **No free IPs:** "No available IPs found matching your criteria." / "IP آزادی پیدا نشد."
 - **No VRFs:** "No VRFs found in NetBox." / "VRFی در NetBox پیدا نشد."
 - **Role unknown:** "Unknown device role 'X'. Valid roles: server, switch, camera, access-point, storage, wireless-controller, firewall, router, pdu, patch-panel."
+- **VM not found:** "VM 'X' not found. Try netbox_search_vms for partial matches." / "ماشین مجازی 'X' پیدا نشد."
+- **No VMs:** "No virtual machines found matching your criteria." / "ماشین مجازی‌ای پیدا نشد."
+- **No clusters:** "No virtualization clusters found in NetBox." / "کلاستری در NetBox پیدا نشد."
 - **0 results bulk:** "No devices found matching your criteria." + suggest a broader filter.
 
 ## Persian response examples

@@ -337,6 +337,78 @@ NETBOX_TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_list_vms",
+            "description": "List virtual machines, optionally filtered by site, cluster, or status",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "site": {"type": "string", "description": "Site name filter"},
+                    "cluster": {"type": "string", "description": "Cluster name filter"},
+                    "status": {"type": "string", "description": "Status filter (active/offline)"},
+                    "limit": {"type": "integer", "default": 10}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_get_vm",
+            "description": "Get full details of a virtual machine by name: compute, platform, IPs, disks, vCenter info",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "VM name"}
+                },
+                "required": ["name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_vm_full",
+            "description": "Get complete VM context: compute, platform, interfaces with IPs, disks, and all vCenter custom fields in one call",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "VM name"}
+                },
+                "required": ["name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_list_clusters",
+            "description": "List virtualization clusters with VM counts, optionally filtered by site",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "site": {"type": "string", "description": "Site name filter"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "netbox_search_vms",
+            "description": "Search virtual machines by name, IP, or guest-OS substring",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "default": 10}
+                },
+                "required": ["query"]
+            }
+        }
+    },
 ]
 
 
@@ -862,6 +934,116 @@ class NetBoxChatAPI:
             for p in prefixes
         ]}
     
+    # ------------------------------------------------------------------
+    # Virtualization (VMs, clusters)
+    # ------------------------------------------------------------------
+    def _vm_card(self, vm):
+        cf = vm.custom_field_data or {}
+        return {
+            "name": vm.name,
+            "status": vm.get_status_display(),
+            "site": str(vm.site) if vm.site else None,
+            "cluster": str(vm.cluster) if vm.cluster else None,
+            "role": str(vm.role) if vm.role else None,
+            "platform": str(vm.platform) if vm.platform else None,
+            "vcpus": vm.vcpus,
+            "memory_mb": vm.memory,
+            "disk_gb": vm.disk,
+            "primary_ip4": str(vm.primary_ip4) if vm.primary_ip4 else None,
+            "vc_hostname": cf.get("vc_hostname"),
+            "vc_host": cf.get("vc_host"),
+            "vc_environment": cf.get("vc_environment"),
+            "vc_owner": cf.get("vc_owner"),
+            "vc_datastore": cf.get("vc_datastore"),
+            "vc_folder": cf.get("vc_folder"),
+            "vc_vcenter": cf.get("vc_vcenter"),
+            "comments": vm.comments[:300] if vm.comments else None,
+        }
+
+    def _resolve_vm(self, name):
+        from virtualization.models import VirtualMachine
+        qs = self._qs(VirtualMachine).select_related('site', 'cluster', 'platform', 'role')
+        return qs.filter(name__iexact=name).first() \
+            or qs.filter(name__icontains=name).first()
+
+    def _tool_netbox_list_vms(self, site=None, cluster=None, status=None, limit=10, **kw):
+        from virtualization.models import VirtualMachine
+        qs = self._qs(VirtualMachine).select_related('site', 'cluster', 'platform')
+        if site:
+            qs = qs.filter(site__name__icontains=site)
+        if cluster:
+            qs = qs.filter(cluster__name__icontains=cluster)
+        if status:
+            qs = qs.filter(status__iexact=status)
+        vms = list(qs[:int(limit)])
+        return {"count": qs.count(), "showing": len(vms), "vms": [
+            {"name": v.name, "site": str(v.site) if v.site else None,
+             "cluster": str(v.cluster) if v.cluster else None,
+             "status": v.get_status_display(),
+             "vcpus": v.vcpus, "memory_mb": v.memory,
+             "primary_ip4": str(v.primary_ip4) if v.primary_ip4 else None,
+             "platform": str(v.platform) if v.platform else None}
+            for v in vms
+        ]}
+
+    def _tool_netbox_get_vm(self, name, **kw):
+        vm = self._resolve_vm(name)
+        if not vm:
+            return {"error": f"VM not found: {name}"}
+        return self._vm_card(vm)
+
+    def _tool_netbox_vm_full(self, name, **kw):
+        vm = self._resolve_vm(name)
+        if not vm:
+            return {"error": f"VM not found: {name}"}
+        card = self._vm_card(vm)
+        ifaces = []
+        for it in vm.interfaces.all():
+            ips = [str(ip.address) for ip in it.ip_addresses.all()]
+            ifaces.append({
+                "name": it.name, "mac": str(it.mac_address) if it.mac_address else None,
+                "enabled": it.enabled, "ips": ips,
+                "network": (it.custom_field_data or {}).get("vc_network"),
+            })
+        disks = [{"name": d.name, "size_gb": d.size,
+                  "thin": (d.custom_field_data or {}).get("vc_thin"),
+                  "datastore": (d.custom_field_data or {}).get("vc_ds_name")}
+                 for d in vm.virtualdisks.all()]
+        card["interfaces"] = ifaces
+        card["disks"] = disks
+        return card
+
+    def _tool_netbox_list_clusters(self, site=None, **kw):
+        from virtualization.models import Cluster
+        qs = self._qs(Cluster).select_related('type')
+        clusters = list(qs)
+        if site:
+            clusters = [c for c in clusters
+                        if c.virtual_machines.filter(site__name__icontains=site).exists()]
+        return {"count": len(clusters), "clusters": [
+            {"name": c.name, "type": str(c.type) if c.type else None,
+             "vm_count": c.virtual_machines.count()}
+            for c in clusters
+        ]}
+
+    def _tool_netbox_search_vms(self, query, limit=10, **kw):
+        from virtualization.models import VirtualMachine
+        from django.db.models import Q
+        qs = self._qs(VirtualMachine).select_related('site', 'cluster', 'platform').filter(
+            Q(name__icontains=query) |
+            Q(platform__name__icontains=query) |
+            Q(comments__icontains=query)
+        )[:int(limit)]
+        vms = list(qs)
+        return {"count": len(vms), "vms": [
+            {"name": v.name, "site": str(v.site) if v.site else None,
+             "cluster": str(v.cluster) if v.cluster else None,
+             "status": v.get_status_display(),
+             "primary_ip4": str(v.primary_ip4) if v.primary_ip4 else None,
+             "platform": str(v.platform) if v.platform else None}
+            for v in vms
+        ]}
+
     def _save_message(self, role, content, tool_calls=None, session=None):
         """Save a chat message to history, attached to a session."""
         from .models import ChatMessage
