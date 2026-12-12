@@ -167,3 +167,103 @@ def collect_all():
         finally:
             Disconnect(si)
     return result
+
+
+# ── Host adapters (physical NICs + FC HBAs) for host cabling ─────────────────
+
+def _fmt_wwn(value):
+    """Normalize a WWN (int or hex string) to colon-separated lowercase."""
+    if value is None:
+        return None
+    try:
+        hexstr = f"{int(value):016x}"
+    except (TypeError, ValueError):
+        hexstr = "".join(c for c in str(value) if c in "0123456789abcdefABCDEF").lower()
+    if len(hexstr) != 16:
+        return None
+    return ":".join(hexstr[i:i + 2] for i in range(0, 16, 2))
+
+
+def extract_host_adapters(host, vcenter):
+    """Extract one ESXi host's physical NICs and FC HBAs as plain dicts.
+
+    NIC:   {name, mac, driver, speed_mb}
+    FC:    {name, port_wwn, node_wwn, speed}   (WWN colon-separated lowercase)
+    """
+    nics, fc_hbas = [], []
+    cm = getattr(host, "configManager", None)
+
+    # Physical NICs
+    try:
+        net_info = cm.networkSystem.networkInfo
+        for pnic in (getattr(net_info, "pnic", None) or []):
+            if not isinstance(pnic, vim.host.PhysicalNic):
+                continue
+            link = getattr(pnic, "linkSpeed", None)
+            nics.append({
+                "name": getattr(pnic, "device", None),
+                "mac": (getattr(pnic, "mac", None) or "").lower() or None,
+                "driver": getattr(pnic, "driver", None),
+                "speed_mb": getattr(link, "speedMb", None) if link else None,
+            })
+    except Exception as e:
+        log("DEBUG", f"  host {getattr(host,'name','?')}: NIC read failed: {e}")
+
+    # FC HBAs only (skip iSCSI / block)
+    try:
+        sdi = cm.storageSystem.storageDeviceInfo
+        for hba in (getattr(sdi, "hostBusAdapter", None) or []):
+            if not isinstance(hba, vim.host.FibreChannelHba):
+                continue
+            fc_hbas.append({
+                "name": getattr(hba, "device", None),
+                "port_wwn": _fmt_wwn(getattr(hba, "portWorldWideName", None)),
+                "node_wwn": _fmt_wwn(getattr(hba, "nodeWorldWideName", None)),
+                "speed": getattr(hba, "speed", None),
+            })
+    except Exception as e:
+        log("DEBUG", f"  host {getattr(host,'name','?')}: HBA read failed: {e}")
+
+    return {
+        "host_name": getattr(host, "name", None),
+        "host_serial": _host_serial(host),
+        "vcenter": vcenter,
+        "nics": [n for n in nics if n["name"] and n["mac"]],
+        "fc_hbas": [h for h in fc_hbas if h["name"] and h["port_wwn"]],
+    }
+
+
+def _host_serial(host):
+    """Best-effort host hardware serial (for device-match fallback)."""
+    try:
+        for info in host.hardware.systemInfo.otherIdentifyingInfo:
+            if getattr(info, "identifierType", None) and \
+               "serial" in str(info.identifierType.key).lower():
+                return info.identifierValue
+    except Exception:
+        pass
+    return None
+
+
+def collect_host_adapters():
+    """Return [extract_host_adapters(...), ...] for every host in all vCenters."""
+    out = []
+    for name, host in VCENTERS:
+        try:
+            si = connect(host)
+        except Exception as e:
+            log("ERROR", f"vCenter {name} ({host}) connect failed: {e}")
+            continue
+        try:
+            content = si.RetrieveContent()
+            view = content.viewManager.CreateContainerView(
+                content.rootFolder, [vim.HostSystem], True)
+            try:
+                for h in view.view:
+                    out.append(extract_host_adapters(h, name))
+            finally:
+                view.Destroy()
+            log("INFO", f"vCenter {name}: collected adapters for hosts")
+        finally:
+            Disconnect(si)
+    return out
