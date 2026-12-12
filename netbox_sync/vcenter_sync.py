@@ -177,8 +177,8 @@ def _sync_interfaces(api, vm_id, v):
             iface_id = api.virtualization.interfaces.create(payload).id
         for ip in nic["ips"]:
             if _is_ipv4(ip):
-                _ensure_vm_ip(api, iface_id, ip)
-                if first_ipv4 is None:
+                # only an IP actually linked to THIS iface can become primary
+                if _ensure_vm_ip(api, iface_id, ip) and first_ipv4 is None:
                     first_ipv4 = ip
     if first_ipv4:
         _set_primary_ip(api, vm_id, first_ipv4)
@@ -189,19 +189,28 @@ def _is_ipv4(ip):
 
 
 def _ensure_vm_ip(api, iface_id, ip):
+    """Create/reuse the IP and attach it to the VM interface. If the IP is
+    already assigned to a DIFFERENT object (e.g. a physical device, or another
+    VM from a duplicate/stale record), leave it alone and warn — never steal an
+    IP from a live object. The VM still syncs; that one IP just isn't linked."""
     existing = api.ipam.ip_addresses.get(address=ip)
     if existing:
-        if getattr(existing, "assigned_object_id", None) != iface_id:
-            api.ipam.ip_addresses.update([{
-                "id": existing.id,
-                "assigned_object_type": "virtualization.vminterface",
-                "assigned_object_id": iface_id}])
+        owner = getattr(existing, "assigned_object_id", None)
+        if owner not in (None, iface_id):
+            log("WARN", f"  IP {ip} already assigned to another object "
+                        f"({getattr(existing, 'assigned_object_type', '?')} "
+                        f"id={owner}) — left unchanged")
+            return None  # not owned by this iface -> can't be this VM's primary
         return existing.id
-    return api.ipam.ip_addresses.create({
-        "address": f"{ip}/32", "status": "active",
-        "description": "netbox-sync: vCenter VM",
-        "assigned_object_type": "virtualization.vminterface",
-        "assigned_object_id": iface_id}).id
+    try:
+        return api.ipam.ip_addresses.create({
+            "address": f"{ip}/32", "status": "active",
+            "description": "netbox-sync: vCenter VM",
+            "assigned_object_type": "virtualization.vminterface",
+            "assigned_object_id": iface_id}).id
+    except Exception as e:
+        log("WARN", f"  create IP {ip} for iface {iface_id} failed: {e}")
+        return None
 
 
 def _set_primary_ip(api, vm_id, ip):
