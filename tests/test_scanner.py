@@ -188,7 +188,7 @@ def test_unique_nvr_name_generic_falls_back_to_qualified():
     # unconfigured Hikvision deviceName is "Network Video Recorder"
     assert sync_mod._unique_nvr_name("Network Video Recorder", None,
                                      "10.31.20.2", "Hikvision") \
-        == "hikvision-nvr-172-31-20-2"
+        == "hikvision-nvr-10-31-20-2"
     # unique names are kept
     assert sync_mod._unique_nvr_name("SiteF-NVR", None, "1.1.1.1",
                                      "Hikvision") == "SiteF-NVR"
@@ -240,7 +240,7 @@ def test_dahua_probe_tolerates_forbidden_machine_name(monkeypatch):
     monkeypatch.setattr(dahua, "is_port_open", lambda *a, **k: True)
     out = dahua.probe_dahua("10.168.252.2")
     assert out["serial"] == "SN1"
-    assert out["hostname"] == "dahua-192-168-252-2"
+    assert out["hostname"] == "dahua-10-168-252-2"
     assert out["firmware"] == "4.0"
 
 def test_get_or_create_site_falls_back_to_slug(monkeypatch):
@@ -270,4 +270,4 @@ def test_hikvision_probe_qualifies_generic_devicename(monkeypatch):
     monkeypatch.setattr(hk, "HikvisionSession", _FakeSession)
     monkeypatch.setattr(hk, "is_port_open", lambda *a, **k: True)
     out = hk.probe_hikvision("10.31.20.2")
-    assert out["hostname"] == "hikvision-172-31-20-2"
+    assert out["hostname"] == "hikvision-10-31-20-2"

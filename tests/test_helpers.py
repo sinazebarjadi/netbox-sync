@@ -96,8 +96,10 @@ def test_resolve_site_falls_back_to_keyword_then_unknown(monkeypatch):
     _site_map(monkeypatch, [("10.0.0.0/8", "Other")])
     monkeypatch.setattr(mod, "SITE_KEYWORD_MAP", [("dc1", "Datacenter1")])
     monkeypatch.setattr(mod, "SITE_UNKNOWN", "Default")
-    assert mod.resolve_site("srv-dc1-01", "10.31.1.55") == "Datacenter1"
-    assert mod.resolve_site("srv-01", "10.31.1.55") == "Default"
+    # use an IP outside the 10.0.0.0/8 site map so IP-match misses and the
+    # hostname-keyword / unknown fallbacks are exercised
+    assert mod.resolve_site("srv-dc1-01", "198.51.100.55") == "Datacenter1"
+    assert mod.resolve_site("srv-01", "198.51.100.55") == "Default"
 
 
 def test_resolve_site_tolerates_bad_ip(monkeypatch):
