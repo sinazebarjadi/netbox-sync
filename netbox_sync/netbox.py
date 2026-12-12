@@ -144,7 +144,7 @@ def get_or_create_site(name):
         site_id = existing.id
     else:
         # a site with a different name-casing but the same slug may already
-        # exist ("City-R" vs "City-R") — reuse it instead of
+        # exist (e.g. "Siteb" vs "SiteB") — reuse it instead of
         # failing the create on the unique slug
         by_slug = api.dcim.sites.get(slug=_safe_slug(name))
         if by_slug:

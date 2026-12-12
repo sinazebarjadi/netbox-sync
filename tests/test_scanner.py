@@ -244,15 +244,15 @@ def test_dahua_probe_tolerates_forbidden_machine_name(monkeypatch):
     assert out["firmware"] == "4.0"
 
 def test_get_or_create_site_falls_back_to_slug(monkeypatch):
-    """'City-R' requested while 'City-R' (same slug) exists -> reuse,
-    never a slug-collision create."""
-    existing = FakeRecord(19, name="City-R", slug="City-R")
+    """'SiteB' requested while 'siteb' (same slug, different case) exists ->
+    reuse, never a slug-collision create."""
+    existing = FakeRecord(19, name="Siteb", slug="siteb")
     sites_ep = FakeEndpoint([existing])
     monkeypatch.setattr(nbx, "get_netbox",
                         lambda: _fake_api(sites=sites_ep))
     nbx._SITE_CACHE.clear()
 
-    assert nbx.get_or_create_site("City-R") == 19
+    assert nbx.get_or_create_site("SiteB") == 19
     assert sites_ep.created == []
 
 
