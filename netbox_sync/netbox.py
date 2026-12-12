@@ -396,7 +396,21 @@ def _ensure_device(*, probe, manufacturer, role_name, role_color="9e9e9e",
     elif create_serial_empty_string:
         payload["serial"] = ""
     if dev:
-        api.dcim.devices.update([{"id": dev.id, **payload}])
+        try:
+            api.dcim.devices.update([{"id": dev.id, **payload}])
+        except Exception as e:
+            # A device being moved to another site may still carry its old
+            # rack/U position, and NetBox validates the OLD rack against the
+            # NEW site in the same PATCH ("Rack X does not belong to site Y").
+            # Retry once with rack/position/face cleared; the operator then
+            # re-racks the device in the new site.
+            if "does not belong to site" not in str(e):
+                raise
+            api.dcim.devices.update([{"id": dev.id, **payload,
+                                      "rack": None, "position": None,
+                                      "face": None}])
+            log("INFO", f"  {label} {name} moved to site {site_name} — "
+                        f"cleared stale rack/position")
         log("INFO", f"  {label} updated: {name} (id={dev.id})")
         return dev.id
     new = api.dcim.devices.create(payload)

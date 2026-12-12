@@ -34,6 +34,7 @@ from netbox_sync.collectors.dahua import probe_dahua, dahua_collect
 from netbox_sync.collectors.unv import probe_unv, unv_collect
 from netbox_sync.collectors.ftd import probe_ftd, ftd_collect
 from netbox_sync.sync import process_nvrs, sync_inventory, ensure_primary_ip
+from netbox_sync.summary_fields import apply_summary_cf
 
 FAMILIES = {
     "server":    (probe_redfish, rf_collect_inventory, ensure_server_device),
@@ -174,6 +175,10 @@ def main():
                 sync_inventory(dev_id, inv)
                 log("INFO", f"  [OK] SAN {ip} — {len(inv)} inventory items synced")
             else:
+                # Write the summary-level custom fields (cpu/ram/bios/port_count
+                # ...) exactly like the nightly pipeline — otherwise manual
+                # single-device runs leave those fields empty until a nightly.
+                apply_summary_cf(fam, dev_id, probe, data)
                 inv = data.get("inventory", {})
                 sync_inventory(dev_id, inv)
                 log("INFO", f"  [OK] {fam} {ip} synced (id={dev_id}, {len(inv)} items)")
