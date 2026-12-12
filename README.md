@@ -224,7 +224,8 @@ flowchart LR
 | Feature | Description |
 |---------|-------------|
 | **Multi-Protocol Discovery** | Redfish, XML API, SSH CLI, REST, ISAPI/CGI/LAPI |
-| **Device Families** | 10+ types: Servers, Storage, SAN/LAN Switches, Firewalls, Wireless, NVRs, Cameras |
+| **vCenter VM Sync** | Read-only pyVmomi pull of all VMs → NetBox `VirtualMachine`/`VMInterface`/`VirtualDisk` with full `vc_*` custom fields (UUID, host, datastore, port-group, snapshot owner/env) |
+| **Device Families** | 10+ types: Servers, Storage, SAN/LAN Switches, Firewalls, Wireless, NVRs, Cameras, Virtual Machines |
 | **Component Inventory** | CPUs, RAM, disks, PSUs, NICs, HBAs, SFPs, FC ports, NVR HDDs |
 | **Topology Mapping** | CDP/LLDP inter-switch cables, camera↔switch cables from MAC tables |
 | **IPAM Automation** | Prefixes, host IPs, NAT, services |

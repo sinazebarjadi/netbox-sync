@@ -41,7 +41,9 @@ from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                  RUCKUS_HA_MAP, HIKVISION_RANGES, UNIFI_RANGES,
                                  DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
                                  FMC_RANGES, POWER_SYNC_ENABLED,
+                                 VCENTER_SYNC_ENABLED,
                                  power_watts_for_model)
+from netbox_sync.vcenter_sync import sync_vcenter_all
 from netbox_sync.report import (classify_error, clear as clear_scan_report,
                                 print_summary, record_processing_failure)
 from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
@@ -1225,6 +1227,13 @@ def run_sync():
         _power_sync_pass()
     except Exception as e:
         log("ERROR", f"  power sync pass failed: {e}")
+
+    # ── vCenter VMs -> NetBox virtualization (read-only from vCenter) ─────────
+    if VCENTER_SYNC_ENABLED:
+        try:
+            sync_vcenter_all()
+        except Exception as e:
+            log("ERROR", f"  vCenter sync failed: {e}")
 
     log("INFO", "Unified sync complete")
     log("INFO", "=" * 60)

@@ -247,6 +247,28 @@ def _parse_power_watts(env_value):
 POWER_WATTS = _parse_power_watts(os.getenv("POWER_DEFAULT_WATTS_JSON"))
 POWER_DEFAULT_WATTS = int(os.getenv("POWER_DEFAULT_WATTS", "100"))
 
+# ── vCenter (VMware virtualization → NetBox VirtualMachine sync) ─────────────
+# Read-only. VCENTERS is a comma-separated list of "name=host" pairs, e.g.
+#   VCENTERS="hq=vcenter-hq.example.com,afra=vcenter-afra.example.com"
+# Leave VCENTERS unset/empty to disable vCenter sync entirely.
+VCENTER_USER = os.getenv("VCENTER_USER")
+VCENTER_PASS = os.getenv("VCENTER_PASS")
+
+def _parse_vcenters(val):
+    out = []
+    for part in (val or "").split(","):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, host = part.split("=", 1)
+        name, host = name.strip(), host.strip()
+        if name and host:
+            out.append((name, host))
+    return out
+
+VCENTERS = _parse_vcenters(os.getenv("VCENTERS"))
+VCENTER_SYNC_ENABLED = _env_bool("VCENTER_SYNC_ENABLED", True) and bool(VCENTERS) and bool(VCENTER_USER)
+
 def power_watts_for_model(model):
     """Typical draw (watts) for a device model. Longest keyword match wins so
     'c9300x' beats 'c9300'; falls back to POWER_DEFAULT_WATTS."""

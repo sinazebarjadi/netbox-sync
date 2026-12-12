@@ -1,0 +1,213 @@
+"""vcenter_sync writer: datacenter->site mapping, clusters, VMs, NICs, disks.
+
+All NetBox access is faked — no live NetBox. Placeholder names/IPs only.
+"""
+import netbox_sync.vcenter_sync as vs
+
+
+class FakeRec:
+    def __init__(self, id, **kw):
+        self.id = id
+        self.__dict__.update(kw)
+
+
+class FakeEndpoint:
+    def __init__(self):
+        self.items = {}
+        self._next = 1
+        self.created = []
+
+    def get(self, **lookup):
+        for it in self.items.values():
+            if self._matches(it, lookup):
+                return it
+        return None
+
+    def _matches(self, it, lookup):
+        for k, v in lookup.items():
+            if k == "cluster_id":
+                if getattr(it, "cluster", None) != v:
+                    return False
+            elif k == "virtual_machine_id":
+                if getattr(it, "virtual_machine", None) != v:
+                    return False
+            elif k == "address":
+                # stored as "ip/prefix"; match bare ip too
+                stored = str(getattr(it, "address", ""))
+                if stored.split("/")[0] != str(v).split("/")[0]:
+                    return False
+            elif k.startswith("cf_"):
+                # custom-field filter e.g. cf_vc_uuid -> custom_fields["vc_uuid"]
+                cf = getattr(it, "custom_fields", {}) or {}
+                if cf.get(k[3:]) != v:
+                    return False
+            elif getattr(it, k, None) != v:
+                return False
+        return True
+
+    def filter(self, **lookup):
+        return [it for it in self.items.values() if self._matches(it, lookup)]
+
+    def create(self, payload):
+        rec = FakeRec(self._next, **payload)
+        self.items[self._next] = rec
+        self._next += 1
+        self.created.append(payload)
+        return rec
+
+    def update(self, payload):
+        # pynetbox .update([{id:.., ...}]) mutates in place and returns truthy
+        for p in (payload if isinstance(payload, list) else [payload]):
+            rid = p.get("id")
+            if rid in self.items:
+                for k, v in p.items():
+                    if k != "id":
+                        setattr(self.items[rid], k, v)
+        return True
+
+    def all(self):
+        return list(self.items.values())
+
+
+class FakeNB:
+    def __init__(self):
+        self.virtualization = type("V", (), {
+            "cluster_types": FakeEndpoint(),
+            "clusters": FakeEndpoint(),
+            "virtual_machines": FakeEndpoint(),
+            "interfaces": FakeEndpoint(),
+            "virtual_disks": FakeEndpoint(),
+        })()
+        self.dcim = type("D", (), {
+            "sites": FakeEndpoint(),
+            "platforms": FakeEndpoint(),
+        })()
+        self.ipam = type("I", (), {"ip_addresses": FakeEndpoint()})()
+        self.extras = type("E", (), {"custom_fields": FakeEndpoint()})()
+
+
+def _vm(**over):
+    d = {
+        "name": "vm1", "uuid": "u-1", "instance_uuid": "iu-1",
+        "annotation": "note", "folder": "F1", "vcpus": 2, "memory_mb": 4096,
+        "power": "poweredOn", "guest_os": "Linux (64-bit)", "guest_id": "linuxGuest",
+        "hw_version": "vmx-11", "hostname": "vm1.example.com", "primary_ip": "192.0.2.10",
+        "tools_version": "123 (guestToolsRunning)", "host": "esxi1", "cluster": "C1",
+        "datacenter": "HQ-DC", "vcenter": "hq", "datastores": ["ds1"],
+        "nics": [{"label": "Network adapter 1", "mac": "00:50:56:aa:bb:cc",
+                  "network": "VM Network", "connected": True, "ips": ["192.0.2.10"]}],
+        "disks": [{"label": "Hard disk 1", "size_gb": 20, "thin": True,
+                   "datastore": "ds1", "file": "[ds1] vm/vm.vmdk"}],
+        "attrs": {"Environment": "Production", "Service-Owner": "Team A"},
+    }
+    d.update(over)
+    return d
+
+
+# ── datacenter -> site mapping ────────────────────────────────────────────────
+def test_dc_to_site_known():
+    assert vs.dc_to_site("HQ-DC") == "HQ"
+    assert vs.dc_to_site("NXP-DC") == "NXP"
+    assert vs.dc_to_site("Sadeghiye-DC") == "Sadeghiyeh"
+    assert vs.dc_to_site("Molladsadra-DC") == "Mollasadra"
+    assert vs.dc_to_site("Pardis-DC") == "Pardis"
+    assert vs.dc_to_site("Sharif-DC") == "Sharif"
+    assert vs.dc_to_site("AfraNet-DC") == "Afranet"
+    assert vs.dc_to_site("Azadegan-DC") == "Azadegan"
+
+
+# ── full VM sync into fake NetBox ─────────────────────────────────────────────
+def _fresh(monkeypatch):
+    nb = FakeNB()
+    monkeypatch.setattr(vs, "get_netbox", lambda: nb)
+    # reset caches between tests
+    vs._CLUSTER_TYPE_CACHE.clear()
+    vs._CLUSTER_CACHE.clear()
+    vs._SITE_CACHE.clear()
+    vs._PLATFORM_CACHE.clear()
+    return nb
+
+
+def test_sync_vm_creates_full(monkeypatch):
+    nb = _fresh(monkeypatch)
+    out = vs.sync_vm(_vm())
+    assert out["created"] is True
+    vm = nb.virtualization.virtual_machines.items[1]
+    assert vm.name == "vm1"
+    assert vm.status == "active"
+    assert vm.vcpus == 2
+    assert vm.memory == 4096
+    assert vm.disk == 20
+    # custom fields carry the vCenter detail
+    cf = vm.custom_fields
+    assert cf["vc_uuid"] == "u-1"
+    assert cf["vc_environment"] == "Production"
+    assert cf["vc_owner"] == "Team A"
+    assert cf["vc_host"] == "esxi1"
+    assert cf["vc_vcenter"] == "hq"
+    # site resolved from datacenter
+    site = nb.dcim.sites.items[vm.site]
+    assert site.name == "HQ"
+
+
+def test_sync_vm_powered_off_status(monkeypatch):
+    nb = _fresh(monkeypatch)
+    out = vs.sync_vm(_vm(power="poweredOff"))
+    vm = nb.virtualization.virtual_machines.items[1]
+    assert vm.status == "offline"
+
+
+def test_sync_vm_interfaces_ip_disk(monkeypatch):
+    nb = _fresh(monkeypatch)
+    vs.sync_vm(_vm())
+    # interface created with mac + network CF
+    ifaces = nb.virtualization.interfaces.all()
+    assert len(ifaces) == 1
+    iface = ifaces[0]
+    assert str(iface.mac_address).lower() == "00:50:56:aa:bb:cc"
+    assert iface.custom_fields["vc_network"] == "VM Network"
+    # IP created + assigned + primary
+    ips = nb.ipam.ip_addresses.all()
+    assert len(ips) == 1
+    assert ips[0].address.startswith("192.0.2.10")
+    # disk created in GB with CF
+    disks = nb.virtualization.virtual_disks.all()
+    assert len(disks) == 1
+    assert disks[0].size == 20
+    assert disks[0].custom_fields["vc_thin"] is True
+    assert disks[0].custom_fields["vc_ds_name"] == "ds1"
+
+
+def test_sync_vm_idempotent(monkeypatch):
+    nb = _fresh(monkeypatch)
+    vs.sync_vm(_vm())
+    before_vms = len(nb.virtualization.virtual_machines.all())
+    before_ips = len(nb.ipam.ip_addresses.all())
+    out = vs.sync_vm(_vm())  # run again
+    assert out["created"] is False
+    assert len(nb.virtualization.virtual_machines.all()) == before_vms
+    assert len(nb.ipam.ip_addresses.all()) == before_ips
+
+
+def test_sync_vm_cluster_move_no_duplicate(monkeypatch):
+    """vc_uuid identity: a VM whose cluster changes is updated, not duplicated."""
+    nb = _fresh(monkeypatch)
+    vs.sync_vm(_vm(cluster="HQ-DC"))       # first seen under datacenter-name cluster
+    assert len(nb.virtualization.virtual_machines.all()) == 1
+    out = vs.sync_vm(_vm(cluster="HQ-Cluster"))  # same uuid, cluster now real
+    assert out["created"] is False
+    assert len(nb.virtualization.virtual_machines.all()) == 1  # no duplicate
+    vm = nb.virtualization.virtual_machines.all()[0]
+    # cluster moved to the real vCenter cluster
+    assert nb.virtualization.clusters.items[vm.cluster].name == "HQ-Cluster"
+
+
+def test_sync_vm_no_tools_no_ip(monkeypatch):
+    nb = _fresh(monkeypatch)
+    v = _vm(primary_ip=None, hostname=None,
+            nics=[{"label": "Network adapter 1", "mac": "00:50:56:aa:bb:cc",
+                   "network": "VM Network", "connected": True, "ips": []}])
+    vs.sync_vm(v)
+    assert len(nb.ipam.ip_addresses.all()) == 0
+    vm = nb.virtualization.virtual_machines.items[1]
+    assert getattr(vm, "primary_ip4", None) in (None, "")
