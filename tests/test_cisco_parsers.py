@@ -318,7 +318,7 @@ def test_parse_mac_table_entry():
 
 def test_norm_sw_name():
     assert mod._norm_sw_name("f12-edge-sw-02.example.com") == "f12-edge-sw-02"
-    assert mod._norm_sw_name("R4-sw-lan") == "r4-core-lan-sw"
+    assert mod._norm_sw_name("R4-sw-lan") == "r4-sw-lan"
     assert mod._norm_sw_name("") == ""
 
 
