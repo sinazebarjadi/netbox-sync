@@ -752,6 +752,34 @@ def build_mac_map(collected):
             mac_map[mac] = (probe["ip"], port, row.get("vid"))
     return mac_map
 
+
+def build_host_mac_map(collected):
+    """Build {mac: (switch_ip, port, vid)} for host ethernet cabling.
+
+    Unlike build_mac_map (which is for cameras on access ports), this includes
+    port-channels (PoX) because ESXi hosts connect via LACP trunks. CDP/LLDP
+    neighbors are still skipped (a host should not be a neighbor of a switch).
+    """
+    mac_map = {}
+    for probe, _dev_id, data in collected:
+        uplinks = {_short_intf(n.get("local_intf"))
+                   for n in (data.get("neighbors") or [])}
+        for row in (data.get("mac_table") or []):
+            port = row.get("port")
+            if _short_intf(port) in uplinks:
+                continue
+            mac = row.get("mac")
+            if not mac:
+                continue
+            if mac in mac_map:
+                if mac_map[mac][:2] != (probe["ip"], port):
+                    log("WARN", f"  mac {mac} seen on {mac_map[mac][0]}:"
+                                f"{mac_map[mac][1]} and {probe['ip']}:{port}"
+                                " — keeping the first")
+                continue
+            mac_map[mac] = (probe["ip"], port, row.get("vid"))
+    return mac_map
+
 # ── VLANs ────────────────────────────────────────────────────────────────────
 
 # Ownership marker: only VLANs whose description starts with this prefix are

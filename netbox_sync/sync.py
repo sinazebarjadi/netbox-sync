@@ -14,6 +14,7 @@ from netbox_sync.collectors.cisco import (cisco_collect_inventory,
                                           sync_cdp_cables,
                                           sync_camera_cable,
                                           build_mac_map,
+                                          build_host_mac_map,
                                           _site_vlan_index,
                                           _mac_to_cisco,
                                           _cisco_mac_lookup,
@@ -681,11 +682,18 @@ def run_sync():
         log("INFO", f"  camera cabling: MAC map holds {len(mac_map)} entries "
                     f"from {len(collected)} switch(es)")
 
+    # Host-specific MAC map: includes port-channels (PoX) because ESXi hosts
+    # connect via LACP trunks, unlike cameras on access ports.
+    host_mac_map = build_host_mac_map(collected)
+    if host_mac_map:
+        log("INFO", f"  host ethernet: MAC map holds {len(host_mac_map)} entries "
+                    f"from {len(collected)} switch(es)")
+
     # ── Physical host cabling (Ethernet via mac_map, FC via SAN WWN) ─────────
     # Runs after the Cisco pass (mac_map/switch_by_ip in memory) and the SAN
     # pass (FC interface descriptions carry connected-device WWNs).
     _run_host_cabling_pass(collect_host_adapters, mac_map, switch_by_ip)
-    _run_host_ethernet_pass(collect_host_adapters, mac_map, switch_by_ip)
+    _run_host_ethernet_pass(collect_host_adapters, host_mac_map, switch_by_ip)
 
     # ── Process FortiGates ────────────────────────────────────────────────────
     live_fortigate_ips = {h["ip"] for h in found["fortigates"]}
