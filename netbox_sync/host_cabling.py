@@ -15,6 +15,8 @@ from netbox_sync.netbox import get_netbox
 
 ETH_CABLE_MARKER = "netbox-sync: mac-table host"
 FC_CABLE_MARKER = "netbox-sync: fc host"
+HOST_ETH_MARKER = "netbox-sync: host"
+HOST_MGMT_MARKER = "netbox-sync: host mgmt"
 
 # interface type slugs by link speed — must match NetBox choices exactly.
 _ETH_TYPES = [(100000, "100gbase-x-qsfp28"), (40000, "40gbase-x-qsfpp"),
@@ -38,6 +40,38 @@ def _fc_type(speed_g):
         if speed_g and speed_g >= floor:
             return code
     return "8gfc-sfpp"
+
+
+def _get_switch_type(switch_info):
+    """Classify a switch as 'data' (ToR/Core) or 'mgmt' (OOB).
+
+    OOB is detected from the switch name (contains 'oob' or 'oob-sw').
+    """
+    name = (switch_info.get("name") or "").lower()
+    if "oob" in name or "oob-sw" in name:
+        return "mgmt"
+    return "data"
+
+
+def _rename_host_interface(api, dev_id, old_name, new_base_name):
+    """Rename a host interface (e.g. vmnic6 -> iLO, iLO-2, ...).
+
+    Finds the interface, picks a unique name starting from new_base_name,
+    updates it, and returns the new name.
+    """
+    existing = api.dcim.interfaces.get(device_id=dev_id, name=old_name)
+    if not existing:
+        return None
+    if old_name == new_base_name:
+        return new_base_name
+    # ensure unique name
+    candidate = new_base_name
+    n = 2
+    while api.dcim.interfaces.get(device_id=dev_id, name=candidate):
+        candidate = f"{new_base_name}-{n}"
+        n += 1
+    api.dcim.interfaces.update([{"id": existing.id, "name": candidate}])
+    return candidate
 
 
 def _norm_mac(mac):
