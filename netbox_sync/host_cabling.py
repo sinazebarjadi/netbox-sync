@@ -14,6 +14,7 @@ never deleted just because a MAC/WWN was absent from this run's evidence.
 from netbox_sync import netbox
 from netbox_sync.config import log
 from netbox_sync.netbox import get_netbox
+from netbox_sync.collectors.cisco import _short_intf
 
 ETH_CABLE_MARKER = "netbox-sync: mac-table host"
 FC_CABLE_MARKER = "netbox-sync: fc host"
@@ -502,12 +503,15 @@ def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None,
                     if not sw:
                         log("WARN", f"  host {dev.name}: switch {sw_ip} has no device")
                         continue
-                    sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port)
+                    # normalize port name: GigabitEthernet1/0/1 -> Gi1/0/1,
+                    # TenGigabitEthernet1/0/1 -> Te1/0/1
+                    port_short = _short_intf(port)
+                    sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port_short)
                     if not sw_iface:
-                        log("WARN", f"  host {dev.name}: iface {port} not on {sw['name']}")
+                        log("WARN", f"  host {dev.name}: iface {port_short} not on {sw['name']}")
                         continue
                     marker = HOST_MGMT_MARKER if kind == "mgmt" else HOST_ETH_MARKER
-                    label = f"{final_name} <-> {sw['name']} {port}"
+                    label = f"{final_name} <-> {sw['name']} {port_short}"
                     cabled = _reconcile_cable(api, dev, iid, sw_iface.id, marker, label)
                 if cabled:
                     seen_macs.add(mac)
