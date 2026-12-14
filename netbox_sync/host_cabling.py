@@ -538,12 +538,13 @@ def _ensure_ilo_interface(api, dev_id, name="iLO", mac=None):
     return api.dcim.interfaces.create(payload).id
 
 
-def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None):
+def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None,
+                     host_port_map=None):
     """Ensure iLO interfaces + cables for all collected vCenter hosts.
 
     iLO is the management port (Dedicated Network Port) on the host. Its MAC
-    is collected from the OOB switch mac_map (physical ports only, not Po).
-    Returns a summary dict.
+    is collected from the vmnic that maps to an OOB switch (via host_port_map
+    or mac_map). Returns a summary dict.
     """
     api = get_netbox()
     summary = {"hosts": 0, "ilo_cables": 0, "skipped": 0}
@@ -551,15 +552,6 @@ def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None):
     dev_by_name = {}
     for d in api.dcim.devices.filter():
         dev_by_name.setdefault((getattr(d, "name", "") or "").lower(), d)
-
-    # build a reverse map: mac -> (host_name, vmnic_name) from host_adapters
-    mac_to_host = {}
-    for ha in host_adapters or []:
-        hn = ha.get("host_name")
-        for nic in ha.get("nics", []):
-            mac = _norm_mac(nic.get("mac"))
-            if mac:
-                mac_to_host[mac] = (hn, nic["name"])
 
     for ha in host_adapters or []:
         host_name = ha.get("host_name")
@@ -570,7 +562,7 @@ def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None):
             continue
         summary["hosts"] += 1
 
-        # find the iLO MAC: look for a vmnic MAC in the OOB switch mac_map
+        # find the iLO MAC: look for a vmnic that maps to an OOB switch
         ilo_mac = None
         ilo_sw_ip = None
         ilo_port = None
@@ -578,6 +570,17 @@ def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None):
             mac = _norm_mac(nic.get("mac"))
             if not mac:
                 continue
+            # try host_port_map (CDP) first — it gives the physical port
+            cdp_hit = (host_port_map or {}).get((host_name, nic["name"]))
+            if cdp_hit:
+                sw_name, sw_ip, port = cdp_hit
+                sw = (switch_by_ip or {}).get(sw_ip)
+                if sw and _get_switch_type(sw) == "mgmt":
+                    ilo_mac = mac
+                    ilo_sw_ip = sw_ip
+                    ilo_port = port
+                    break
+            # fallback: try mac_map
             hit = (mac_map or {}).get(mac)
             if hit:
                 sw_ip, port, _vid = hit
