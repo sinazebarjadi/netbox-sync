@@ -67,22 +67,23 @@ def test_run_host_cabling_pass_respects_flag(monkeypatch):
 
 
 def test_run_host_ethernet_pass_calls_sync_host_ethernet(monkeypatch):
-    """_run_host_ethernet_pass must call sync_host_ethernet(adapters, mac_map, switch_by_ip)."""
+    """_run_host_ethernet_pass must call sync_host_ethernet(adapters, mac_map, switch_by_ip, host_port_map)."""
     import netbox_sync.sync as sync
 
     calls = {}
     monkeypatch.setattr(sync, "HOST_ETHERNET_ENABLED", True)
     monkeypatch.setattr(sync, "sync_host_ethernet",
-                        lambda a, mac_map=None, switch_by_ip=None:
-                        calls.__setitem__("args", (a, mac_map, switch_by_ip)))
+                        lambda a, mac_map=None, switch_by_ip=None, host_port_map=None:
+                        calls.__setitem__("args", (a, mac_map, switch_by_ip, host_port_map)))
     sync._run_host_ethernet_pass(
         lambda: [{"host_name": "h1.example.com", "nics": [{"name": "vmnic0", "mac": "aa:bb:cc:dd:ee:ff", "speed_mb": 1000}]}],
         {"aa:bb:cc:dd:ee:ff": ("10.0.0.1", "Po1", None)},
         {"10.0.0.1": {"dev_id": 1, "name": "ToR-SW"}})
     assert "args" in calls
-    adapters, mac_map, switch_by_ip = calls["args"]
+    adapters, mac_map, switch_by_ip, host_port_map = calls["args"]
     assert adapters[0]["host_name"] == "h1.example.com"
     assert mac_map == {"aa:bb:cc:dd:ee:ff": ("10.0.0.1", "Po1", None)}
+    assert host_port_map is None  # port_map_fn not passed in this test
 
 
 def test_run_host_ethernet_pass_respects_flag(monkeypatch):

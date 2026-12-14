@@ -292,3 +292,47 @@ def extract_ethernet_evidence(host_adapters):
                 "driver": nic.get("driver"),
             })
     return evidence
+
+
+def collect_host_port_map():
+    """Build {(host_name, vmnic_name): (switch_name, switch_ip, port_id)} from vCenter CDP info.
+
+    Queries each ESXi host's network hints for CDP neighbor info, which tells us
+    exactly which physical switch port each vmnic is connected to.
+    """
+    out = {}
+    for name, host in VCENTERS:
+        try:
+            si = connect(host)
+        except Exception as e:
+            log("ERROR", f"vCenter {name} ({host}) connect failed: {e}")
+            continue
+        try:
+            content = si.RetrieveContent()
+            view = content.viewManager.CreateContainerView(
+                content.rootFolder, [vim.HostSystem], True)
+            try:
+                for h in view.view:
+                    host_name = h.name
+                    net_sys = h.configManager.networkSystem
+                    try:
+                        hints = net_sys.QueryNetworkHint()
+                        for hint in hints:
+                            if not hasattr(hint, 'device'):
+                                continue
+                            vmnic = hint.device
+                            cdp = getattr(hint, 'connectedSwitchPort', None)
+                            if cdp:
+                                dev_id = getattr(cdp, 'devId', None)
+                                port_id = getattr(cdp, 'portId', None)
+                                switch_ip = getattr(cdp, 'address', None)
+                                if dev_id and port_id:
+                                    out[(host_name, vmnic)] = (dev_id, switch_ip, port_id)
+                    except Exception as e:
+                        log("DEBUG", f"  host {host_name}: CDP hint failed: {e}")
+            finally:
+                view.Destroy()
+            log("INFO", f"vCenter {name}: collected CDP port map for hosts")
+        finally:
+            Disconnect(si)
+    return out

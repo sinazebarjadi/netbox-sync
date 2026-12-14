@@ -2,7 +2,9 @@
 
 vCenter supplies each ESXi host's physical NICs (vmnic, MAC) and FC HBAs
 (vmhba, port-WWN). Ethernet cables are reconciled against the in-memory Cisco
-MAC map (access ports only, built by build_mac_map); FC cables against the WWN
+MAC map (access ports only, built by build_mac_map); when a MAC is not in the
+map, we fall back to vCenter CDP info (host_port_map) which tells us exactly
+which switch port the vmnic is connected to. FC cables against the WWN
 already written into SAN-switch FC interface descriptions (sync_san_interfaces).
 
 Both cable kinds are marker-scoped and keep-on-absence: only cables carrying
@@ -412,12 +414,15 @@ def _sync_eth_cable_to_po(api, host_dev, host_iface_id, mac, mac_map, switch_by_
                             marker, label), kind
 
 
-def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None):
+def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None,
+                       host_port_map=None):
     """Ensure host ethernet interfaces + cables for all collected vCenter hosts.
 
     host_adapters: [extract_host_adapters(...) dicts]
     mac_map: Cisco build_mac_map output {mac: (switch_ip, port, vid)}
     switch_by_ip: {switch_ip: {dev_id, name}}
+    host_port_map: {(host_name, vmnic_name): (switch_name, switch_ip, port_id)}
+                   from vCenter CDP info — used when mac_map has no entry.
     Returns a summary dict.
     """
     api = get_netbox()
@@ -454,11 +459,23 @@ def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None):
                 # Determine switch type first (mgmt/data) without creating cable
                 hit = mac_map.get(mac)
                 kind = None
+                sw_ip = None
+                port = None
                 if hit:
                     sw_ip, port, _vid = hit
                     sw = (switch_by_ip or {}).get(sw_ip)
                     if sw:
                         kind = _get_switch_type(sw)
+                else:
+                    # fallback: use vCenter CDP info
+                    cdp_hit = (host_port_map or {}).get((host_name, nic["name"]))
+                    if cdp_hit:
+                        sw_name, sw_ip, port = cdp_hit
+                        sw = (switch_by_ip or {}).get(sw_ip)
+                        if sw:
+                            kind = _get_switch_type(sw)
+                            log("DEBUG", f"  host {host_name} {nic['name']}: "
+                                         f"mac not in mac_map, using CDP -> {sw_ip} {port}")
 
                 # OOB link -> rename interface to iLO/iLO-2 BEFORE cabling
                 final_name = nic["name"]
@@ -475,9 +492,23 @@ def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None):
                     continue  # no switch found, skip
 
                 # Now reconcile cable with the final name
-                cabled, _ = _sync_eth_cable_to_po(api, dev, iid, mac,
-                                                  mac_map, switch_by_ip,
-                                                  label_name=final_name)
+                if hit:
+                    cabled, _ = _sync_eth_cable_to_po(api, dev, iid, mac,
+                                                      mac_map, switch_by_ip,
+                                                      label_name=final_name)
+                else:
+                    # cable directly to the physical port from CDP
+                    sw = (switch_by_ip or {}).get(sw_ip)
+                    if not sw:
+                        log("WARN", f"  host {dev.name}: switch {sw_ip} has no device")
+                        continue
+                    sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port)
+                    if not sw_iface:
+                        log("WARN", f"  host {dev.name}: iface {port} not on {sw['name']}")
+                        continue
+                    marker = HOST_MGMT_MARKER if kind == "mgmt" else HOST_ETH_MARKER
+                    label = f"{final_name} <-> {sw['name']} {port}"
+                    cabled = _reconcile_cable(api, dev, iid, sw_iface.id, marker, label)
                 if cabled:
                     seen_macs.add(mac)
             except Exception as e:

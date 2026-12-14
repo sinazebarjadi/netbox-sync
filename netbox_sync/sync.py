@@ -46,7 +46,7 @@ from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                  HOST_ETHERNET_ENABLED,
                                  power_watts_for_model)
 from netbox_sync.vcenter_sync import sync_vcenter_all
-from netbox_sync.collectors.vcenter import collect_host_adapters
+from netbox_sync.collectors.vcenter import collect_host_adapters, collect_host_port_map
 from netbox_sync.host_cabling import sync_host_cabling, sync_host_ethernet
 from netbox_sync.report import (classify_error, clear as clear_scan_report,
                                 print_summary, record_processing_failure)
@@ -693,7 +693,8 @@ def run_sync():
     # Runs after the Cisco pass (mac_map/switch_by_ip in memory) and the SAN
     # pass (FC interface descriptions carry connected-device WWNs).
     _run_host_cabling_pass(collect_host_adapters, mac_map, switch_by_ip)
-    _run_host_ethernet_pass(collect_host_adapters, host_mac_map, switch_by_ip)
+    _run_host_ethernet_pass(collect_host_adapters, host_mac_map, switch_by_ip,
+                            collect_host_port_map)
 
     # ── Process FortiGates ────────────────────────────────────────────────────
     live_fortigate_ips = {h["ip"] for h in found["fortigates"]}
@@ -1277,7 +1278,7 @@ def _run_host_cabling_pass(collect_fn, mac_map, switch_by_ip):
         log("ERROR", f"  host cabling failed: {e}")
 
 
-def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip):
+def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip, port_map_fn=None):
     """Collect vCenter host adapters and cable host ethernet (vmnic) to Po.
 
     Best-effort: any failure is logged and never aborts the run. Gated behind
@@ -1292,7 +1293,13 @@ def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip):
     if not host_adapters:
         return
     try:
-        sync_host_ethernet(host_adapters, mac_map=mac_map, switch_by_ip=switch_by_ip)
+        host_port_map = port_map_fn() if port_map_fn else None
+    except Exception as e:
+        log("ERROR", f"  host ethernet: CDP port map collection failed: {e}")
+        host_port_map = None
+    try:
+        sync_host_ethernet(host_adapters, mac_map=mac_map, switch_by_ip=switch_by_ip,
+                           host_port_map=host_port_map)
     except Exception as e:
         log("ERROR", f"  host ethernet failed: {e}")
 
