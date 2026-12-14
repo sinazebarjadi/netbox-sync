@@ -522,3 +522,95 @@ def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None,
                 f"{summary['data_cables']} data + {summary['mgmt_cables']} mgmt cables, "
                 f"{summary['skipped']} skipped")
     return summary
+
+
+# ── iLO cabling (OOB switch) ──────────────────────────────────────────────────
+
+def _ensure_ilo_interface(api, dev_id, name="iLO", mac=None):
+    """Create/update the iLO interface on a host device. Returns iface id."""
+    existing = api.dcim.interfaces.get(device_id=dev_id, name=name)
+    desc = f"MAC={_norm_mac(mac)}" if mac else ""
+    payload = {"device": dev_id, "name": name, "type": "1000base-t",
+               "enabled": True, "description": desc[:200], "mgmt_only": True}
+    if existing:
+        api.dcim.interfaces.update([{"id": existing.id, **payload}])
+        return existing.id
+    return api.dcim.interfaces.create(payload).id
+
+
+def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None):
+    """Ensure iLO interfaces + cables for all collected vCenter hosts.
+
+    iLO is the management port (Dedicated Network Port) on the host. Its MAC
+    is collected from the OOB switch mac_map (physical ports only, not Po).
+    Returns a summary dict.
+    """
+    api = get_netbox()
+    summary = {"hosts": 0, "ilo_cables": 0, "skipped": 0}
+
+    dev_by_name = {}
+    for d in api.dcim.devices.filter():
+        dev_by_name.setdefault((getattr(d, "name", "") or "").lower(), d)
+
+    # build a reverse map: mac -> (host_name, vmnic_name) from host_adapters
+    mac_to_host = {}
+    for ha in host_adapters or []:
+        hn = ha.get("host_name")
+        for nic in ha.get("nics", []):
+            mac = _norm_mac(nic.get("mac"))
+            if mac:
+                mac_to_host[mac] = (hn, nic["name"])
+
+    for ha in host_adapters or []:
+        host_name = ha.get("host_name")
+        dev = _resolve_host_device_cached(dev_by_name, host_name)
+        if not dev:
+            log("WARN", f"  host ilo: no NetBox device for {host_name} — skip")
+            summary["skipped"] += 1
+            continue
+        summary["hosts"] += 1
+
+        # find the iLO MAC: look for a vmnic MAC in the OOB switch mac_map
+        ilo_mac = None
+        ilo_sw_ip = None
+        ilo_port = None
+        for nic in ha.get("nics", []):
+            mac = _norm_mac(nic.get("mac"))
+            if not mac:
+                continue
+            hit = (mac_map or {}).get(mac)
+            if hit:
+                sw_ip, port, _vid = hit
+                sw = (switch_by_ip or {}).get(sw_ip)
+                if sw and _get_switch_type(sw) == "mgmt":
+                    ilo_mac = mac
+                    ilo_sw_ip = sw_ip
+                    ilo_port = port
+                    break
+
+        if not ilo_mac:
+            log("DEBUG", f"  host {host_name}: no iLO MAC in OOB mac_map")
+            continue
+
+        # ensure iLO interface
+        iid = _ensure_ilo_interface(api, dev.id, name="iLO", mac=ilo_mac)
+
+        # cable iLO -> OOB switch
+        sw = (switch_by_ip or {}).get(ilo_sw_ip)
+        if not sw:
+            log("WARN", f"  host {dev.name}: switch {ilo_sw_ip} has no device")
+            continue
+        port_short = _short_intf(ilo_port)
+        sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port_short)
+        if not sw_iface:
+            log("WARN", f"  host {dev.name}: iface {port_short} not on {sw['name']}")
+            continue
+        label = f"iLO <-> {sw['name']} {port_short}"
+        cabled = _reconcile_cable(api, dev, iid, sw_iface.id, HOST_MGMT_MARKER, label)
+        if cabled:
+            summary["ilo_cables"] += 1
+
+    log("INFO", f"  host ilo: {summary['hosts']} hosts, "
+                f"{summary['ilo_cables']} ilo cables, "
+                f"{summary['skipped']} skipped")
+    return summary
