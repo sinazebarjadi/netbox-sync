@@ -15,7 +15,7 @@ from netbox_sync.netbox import get_netbox
 
 ETH_CABLE_MARKER = "netbox-sync: mac-table host"
 FC_CABLE_MARKER = "netbox-sync: fc host"
-HOST_ETH_MARKER = "netbox-sync: host"
+HOST_ETH_MARKER = "netbox-sync: host data"
 HOST_MGMT_MARKER = "netbox-sync: host mgmt"
 
 # interface type slugs by link speed — must match NetBox choices exactly.
@@ -371,5 +371,115 @@ def sync_host_cabling(host_adapters, mac_map=None, switch_by_ip=None):
 
     log("INFO", f"  host cabling: {summary['hosts']} hosts, "
                 f"{summary['eth_cables']} eth + {summary['fc_cables']} fc cables, "
+                f"{summary['skipped']} skipped")
+    return summary
+
+
+# ── host ethernet cabling (vmnic -> ToR/Core/OOB Po) ────────────────────────
+
+def _sync_eth_cable_to_po(api, host_dev, host_iface_id, mac, mac_map, switch_by_ip, label_name=None):
+    """Cable host vmnic -> switch port-channel, via the Cisco MAC map.
+
+    Returns (cabled: bool, kind: 'data' | 'mgmt' | None).
+    """
+    mac = _norm_mac(mac)
+    if not mac or not mac_map:
+        return False, None
+    hit = mac_map.get(mac)
+    if not hit:
+        log("DEBUG", f"  host {host_dev.name}: mac {mac} not in any switch table")
+        return False, None
+    sw_ip, port, _vid = hit
+    sw = (switch_by_ip or {}).get(sw_ip)
+    if not sw:
+        log("WARN", f"  host {host_dev.name}: switch {sw_ip} has no device")
+        return False, None
+    sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port)
+    if not sw_iface:
+        log("WARN", f"  host {host_dev.name}: iface {port} not on {sw['name']}")
+        return False, None
+    kind = _get_switch_type(sw)
+    marker = HOST_MGMT_MARKER if kind == "mgmt" else HOST_ETH_MARKER
+    if label_name:
+        label = f"{label_name} <-> {sw['name']} {port}"
+    else:
+        label = f"vmnic <-> {sw['name']} {port}"
+    return _reconcile_cable(api, host_dev, host_iface_id, sw_iface.id,
+                            marker, label), kind
+
+
+def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None):
+    """Ensure host ethernet interfaces + cables for all collected vCenter hosts.
+
+    host_adapters: [extract_host_adapters(...) dicts]
+    mac_map: Cisco build_mac_map output {mac: (switch_ip, port, vid)}
+    switch_by_ip: {switch_ip: {dev_id, name}}
+    Returns a summary dict.
+    """
+    api = get_netbox()
+    summary = {"hosts": 0, "data_cables": 0, "mgmt_cables": 0, "skipped": 0}
+
+    dev_by_name = {}
+    for d in api.dcim.devices.filter():
+        dev_by_name.setdefault((getattr(d, "name", "") or "").lower(), d)
+
+    for ha in host_adapters or []:
+        host_name = ha.get("host_name")
+        dev = _resolve_host_device_cached(dev_by_name, host_name)
+        if not dev:
+            log("WARN", f"  host ethernet: no NetBox device for {host_name} — skip")
+            summary["skipped"] += 1
+            continue
+        summary["hosts"] += 1
+
+        seen_macs = set()
+        for nic in ha.get("nics", []):
+            try:
+                mac = _norm_mac(nic.get("mac"))
+                if not mac or mac in seen_macs:
+                    continue
+                speed_mb = nic.get("speed_mb")
+                if not speed_mb:
+                    continue  # offline, no evidence
+
+                # Create/update interface (keep vmnic name unless OOB renames it)
+                iid = _ensure_host_interface(api, dev.id, nic["name"],
+                                             mac=mac, kind="eth",
+                                             speed_mb=speed_mb)
+
+                # Determine switch type first (mgmt/data) without creating cable
+                hit = mac_map.get(mac)
+                kind = None
+                if hit:
+                    sw_ip, port, _vid = hit
+                    sw = (switch_by_ip or {}).get(sw_ip)
+                    if sw:
+                        kind = _get_switch_type(sw)
+
+                # OOB link -> rename interface to iLO/iLO-2 BEFORE cabling
+                final_name = nic["name"]
+                if kind == "mgmt":
+                    new_name = _rename_host_interface(api, dev.id, nic["name"], "iLO")
+                    if new_name:
+                        final_name = new_name
+                        summary["mgmt_cables"] += 1
+                    else:
+                        summary["data_cables"] += 1
+                elif kind == "data":
+                    summary["data_cables"] += 1
+                else:
+                    continue  # no switch found, skip
+
+                # Now reconcile cable with the final name
+                cabled, _ = _sync_eth_cable_to_po(api, dev, iid, mac,
+                                                  mac_map, switch_by_ip,
+                                                  label_name=final_name)
+                if cabled:
+                    seen_macs.add(mac)
+            except Exception as e:
+                log("WARN", f"  host {dev.name} {nic.get('name')} eth cabling failed: {e}")
+
+    log("INFO", f"  host ethernet: {summary['hosts']} hosts, "
+                f"{summary['data_cables']} data + {summary['mgmt_cables']} mgmt cables, "
                 f"{summary['skipped']} skipped")
     return summary
