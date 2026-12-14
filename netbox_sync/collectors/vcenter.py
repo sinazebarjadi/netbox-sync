@@ -267,3 +267,28 @@ def collect_host_adapters():
         finally:
             Disconnect(si)
     return out
+
+
+def extract_ethernet_evidence(host_adapters):
+    """Build {mac: [host_adapter_record]} from online vmnics.
+
+    host_adapter_record: {host_name, vcenter, nic_name, speed_mb, driver}
+    Only nics with a non-empty MAC and a link speed (i.e. link up) are included.
+    """
+    evidence = {}
+    for ha in host_adapters or []:
+        host_name = ha.get("host_name")
+        vcenter = ha.get("vcenter")
+        for nic in ha.get("nics", []):
+            mac = (nic.get("mac") or "").lower()
+            speed_mb = nic.get("speed_mb")
+            if not mac or not speed_mb:
+                continue
+            evidence.setdefault(mac, []).append({
+                "host_name": host_name,
+                "vcenter": vcenter,
+                "nic_name": nic.get("name"),
+                "speed_mb": speed_mb,
+                "driver": nic.get("driver"),
+            })
+    return evidence

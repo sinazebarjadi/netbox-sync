@@ -90,3 +90,32 @@ def test_extract_host_adapters_ignores_non_fc_hbas():
     host = _fake_host("esxi-03.example.com", pnics, [block, fc])
     out = vc.extract_host_adapters(host, "hq")
     assert [h["name"] for h in out["fc_hbas"]] == ["vmhba1"]
+
+
+def test_extract_ethernet_evidence_builds_mac_map():
+    """Task 1: builds {mac: [host_adapter_record]} from online vmnics."""
+    host_adapters = [
+        {
+            "host_name": "afra-host-04.snapp.net", "host_serial": "CZ1",
+            "vcenter": "afra",
+            "nics": [
+                {"name": "vmnic0", "mac": "48:df:37:70:f2:e0", "driver": "ntg3", "speed_mb": 10000},
+                {"name": "vmnic1", "mac": "48:df:37:70:f2:e1", "driver": "ntg3", "speed_mb": 10000},
+                {"name": "vmnic6", "mac": "aa:bb:cc:dd:ee:ff", "driver": "ntg3", "speed_mb": None},  # offline, no mac evidence
+            ],
+            "fc_hbas": [],
+        },
+        {
+            "host_name": "aza-host-01.snapp.net", "host_serial": "S1",
+            "vcenter": "azadegan",
+            "nics": [
+                {"name": "vmnic1", "mac": "e0:07:1b:f8:b3:4d", "driver": "ntg3", "speed_mb": 1000},
+            ],
+            "fc_hbas": [],
+        },
+    ]
+    evidence = vc.extract_ethernet_evidence(host_adapters)
+    assert evidence["48:df:37:70:f2:e0"][0]["host_name"] == "afra-host-04.snapp.net"
+    assert evidence["e0:07:1b:f8:b3:4d"][0]["host_name"] == "aza-host-01.snapp.net"
+    # offline nics must not be included
+    assert "aa:bb:cc:dd:ee:ff" not in evidence
