@@ -42,10 +42,11 @@ from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                  DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
                                  FMC_RANGES, POWER_SYNC_ENABLED,
                                  VCENTER_SYNC_ENABLED, HOST_CABLING_ENABLED,
+                                 HOST_ETHERNET_ENABLED,
                                  power_watts_for_model)
 from netbox_sync.vcenter_sync import sync_vcenter_all
 from netbox_sync.collectors.vcenter import collect_host_adapters
-from netbox_sync.host_cabling import sync_host_cabling
+from netbox_sync.host_cabling import sync_host_cabling, sync_host_ethernet
 from netbox_sync.report import (classify_error, clear as clear_scan_report,
                                 print_summary, record_processing_failure)
 from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
@@ -684,6 +685,7 @@ def run_sync():
     # Runs after the Cisco pass (mac_map/switch_by_ip in memory) and the SAN
     # pass (FC interface descriptions carry connected-device WWNs).
     _run_host_cabling_pass(collect_host_adapters, mac_map, switch_by_ip)
+    _run_host_ethernet_pass(collect_host_adapters, mac_map, switch_by_ip)
 
     # ── Process FortiGates ────────────────────────────────────────────────────
     live_fortigate_ips = {h["ip"] for h in found["fortigates"]}
@@ -1265,6 +1267,26 @@ def _run_host_cabling_pass(collect_fn, mac_map, switch_by_ip):
         sync_host_cabling(host_adapters, mac_map=mac_map, switch_by_ip=switch_by_ip)
     except Exception as e:
         log("ERROR", f"  host cabling failed: {e}")
+
+
+def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip):
+    """Collect vCenter host adapters and cable host ethernet (vmnic) to Po.
+
+    Best-effort: any failure is logged and never aborts the run. Gated behind
+    HOST_ETHERNET_ENABLED (which itself requires vCenter sync)."""
+    if not HOST_ETHERNET_ENABLED:
+        return
+    try:
+        host_adapters = collect_fn()
+    except Exception as e:
+        log("ERROR", f"  host ethernet: adapter collection failed: {e}")
+        return
+    if not host_adapters:
+        return
+    try:
+        sync_host_ethernet(host_adapters, mac_map=mac_map, switch_by_ip=switch_by_ip)
+    except Exception as e:
+        log("ERROR", f"  host ethernet failed: {e}")
 
 
 def _power_sync_pass():

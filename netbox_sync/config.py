@@ -274,6 +274,11 @@ VCENTER_SYNC_ENABLED = _env_bool("VCENTER_SYNC_ENABLED", True) and bool(VCENTERS
 # vCenter sync is enabled. Set HOST_CABLING_ENABLED=false to opt out.
 HOST_CABLING_ENABLED = _env_bool("HOST_CABLING_ENABLED", True) and VCENTER_SYNC_ENABLED
 
+# Cable physical host ethernet (vmnic) to switch port-channels using vCenter
+# MAC evidence and Cisco MAC tables. Runs only when vCenter sync is enabled.
+# Set HOST_ETHERNET_ENABLED=false to opt out.
+HOST_ETHERNET_ENABLED = _env_bool("HOST_ETHERNET_ENABLED", True) and VCENTER_SYNC_ENABLED
+
 def power_watts_for_model(model):
     """Typical draw (watts) for a device model. Longest keyword match wins so
     'c9300x' beats 'c9300'; falls back to POWER_DEFAULT_WATTS."""

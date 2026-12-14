@@ -64,3 +64,32 @@ def test_run_host_cabling_pass_respects_flag(monkeypatch):
                         lambda *a, **k: called.__setitem__("x", True))
     sync._run_host_cabling_pass(lambda: [{"host_name": "h1"}], {}, {})
     assert "x" not in called
+
+
+def test_run_host_ethernet_pass_calls_sync_host_ethernet(monkeypatch):
+    """_run_host_ethernet_pass must call sync_host_ethernet(adapters, mac_map, switch_by_ip)."""
+    import netbox_sync.sync as sync
+
+    calls = {}
+    monkeypatch.setattr(sync, "HOST_ETHERNET_ENABLED", True)
+    monkeypatch.setattr(sync, "sync_host_ethernet",
+                        lambda a, mac_map=None, switch_by_ip=None:
+                        calls.__setitem__("args", (a, mac_map, switch_by_ip)))
+    sync._run_host_ethernet_pass(
+        lambda: [{"host_name": "h1.example.com", "nics": [{"name": "vmnic0", "mac": "aa:bb:cc:dd:ee:ff", "speed_mb": 1000}]}],
+        {"aa:bb:cc:dd:ee:ff": ("10.0.0.1", "Po1", None)},
+        {"10.0.0.1": {"dev_id": 1, "name": "ToR-SW"}})
+    assert "args" in calls
+    adapters, mac_map, switch_by_ip = calls["args"]
+    assert adapters[0]["host_name"] == "h1.example.com"
+    assert mac_map == {"aa:bb:cc:dd:ee:ff": ("10.0.0.1", "Po1", None)}
+
+
+def test_run_host_ethernet_pass_respects_flag(monkeypatch):
+    import netbox_sync.sync as sync
+    called = {}
+    monkeypatch.setattr(sync, "HOST_ETHERNET_ENABLED", False)
+    monkeypatch.setattr(sync, "sync_host_ethernet",
+                        lambda *a, **k: called.__setitem__("x", True))
+    sync._run_host_ethernet_pass(lambda: [{"host_name": "h1"}], {}, {})
+    assert "x" not in called
