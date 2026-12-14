@@ -129,7 +129,11 @@ def _resolve_host_device_cached(dev_by_name, host_name):
 
 def _ensure_host_interface(api, dev_id, name, mac=None, wwn=None,
                            kind="eth", speed_mb=None):
-    """Create/update one host interface (vmnic or vmhba). Returns iface id."""
+    """Create/update one host interface (vmnic or vmhba). Returns iface id.
+
+    NetBox does not persist mac_address on dcim.interface (only on
+    virtualization.vminterface), so we store the MAC in the description
+    instead: 'MAC=xx:xx:xx:xx:xx:xx'."""
     existing = api.dcim.interfaces.get(device_id=dev_id, name=name)
     desc_parts = []
     if kind == "fc":
@@ -139,12 +143,12 @@ def _ensure_host_interface(api, dev_id, name, mac=None, wwn=None,
     else:
         if speed_mb:
             desc_parts.append(f"speed={speed_mb}Mb")
+        if mac:
+            desc_parts.append(f"MAC={_norm_mac(mac)}")
         itype = _eth_type(speed_mb)
     payload = {"device": dev_id, "name": name, "type": itype,
                "enabled": True, "description": " ".join(desc_parts)[:200],
                "mgmt_only": False}
-    if kind == "eth" and mac:
-        payload["mac_address"] = _norm_mac(mac)
     if existing:
         api.dcim.interfaces.update([{"id": existing.id, **payload}])
         return existing.id

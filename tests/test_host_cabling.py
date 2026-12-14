@@ -103,7 +103,9 @@ def test_ensure_eth_interface_creates_with_mac(monkeypatch):
                                     speed_mb=10000)
     iface = nb.dcim.interfaces.items[iid]
     assert iface.name == "vmnic0"
-    assert iface.mac_address == "1c:98:ec:30:9e:98"
+    # NetBox does not persist mac_address on dcim.interface; we store it in
+    # the description instead.
+    assert "1c:98:ec:30:9e:98" in (iface.description or "")
     assert iface.device == dev.id
 
 
