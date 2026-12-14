@@ -229,7 +229,7 @@ def _sync_eth_cable(api, host_dev, host_iface_id, mac, mac_map, switch_by_ip):
         return False
     label = f"vmnic <-> {sw['name']} {port}"
     return _reconcile_cable(api, host_dev, host_iface_id, sw_iface.id,
-                            ETH_CABLE_MARKER, label)
+                            HOST_ETH_MARKER, label)
 
 
 def _build_wwn_index(api):
