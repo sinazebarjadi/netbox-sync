@@ -780,6 +780,62 @@ def build_host_mac_map(collected):
             mac_map[mac] = (probe["ip"], port, row.get("vid"))
     return mac_map
 
+def build_attachment_mac_map(collected):
+    """Build {mac: (switch_ip, port, vid)} for end-device attachment ports.
+
+    Unlike build_mac_map (cameras on plain access ports) this also accepts
+    "trunk" status ports - APs commonly sit on a switchport configured as a
+    trunk (management VLAN untagged). A port that also reports a CDP/LLDP
+    neighbour is an uplink to another switch: MACs learned on it are reached
+    *through* that switch (a PoE switch between the core and its APs must not
+    make the core claim the APs).
+
+    One exception: a port that reports a neighbour but learns exactly ONE MAC
+    whose OUI equals the neighbour's is accepted - e.g. a Cisco access port
+    facing a Ruckus AP that speaks CDP. The single learned MAC is the CDP
+    speaker itself, not traffic behind a downstream switch.
+    """
+    mac_map = {}
+    for probe, _dev_id, data in collected:
+        neighbours = {}
+        for n in (data.get("neighbors") or []):
+            neighbours.setdefault(_short_intf(n.get("local_intf")), []).append(n)
+        macs_per_port = {}
+        for row in (data.get("mac_table") or []):
+            if row.get("port"):
+                macs_per_port[row["port"]] = macs_per_port.get(row["port"], 0) + 1
+        ports = {p["port"]: p for p in (data.get("ports") or [])}
+        for row in (data.get("mac_table") or []):
+            port = row.get("port")
+            mac = row.get("mac")
+            if not mac:
+                continue
+            if port not in ports:          # port-channel/virtual/flooded
+                continue
+            p = ports[port]
+            status = (p.get("status") or "").strip().lower()
+            if status not in ("connected", "notconnect"):
+                continue
+            vlan = (p.get("vlan") or "").strip()
+            is_access = vlan.isdigit()
+            if not (is_access or vlan.lower() == "trunk"):
+                continue
+            mac = _norm_mac(mac)
+            if not mac:
+                continue
+            nbrs = neighbours.get(_short_intf(port)) or []
+            if nbrs:
+                single = macs_per_port.get(port) == 1
+                oui = mac[:8]
+                speaker = any((str(n.get("device_id") or "").lower()[:8] == oui)
+                              for n in nbrs)
+                if not (is_access and single and speaker):
+                    continue
+            if mac in mac_map:
+                continue
+            mac_map[mac] = (probe["ip"], port, row.get("vid"))
+    return mac_map
+
 # ── VLANs ────────────────────────────────────────────────────────────────────
 
 # Ownership marker: only VLANs whose description starts with this prefix are
@@ -1078,6 +1134,137 @@ def sync_camera_cable(cam_dev_id, cam_name, cam_iface_id, mac, mac_map,
         log("WARN", f"  camera {cam_name}: iface {port} not found on "
                     f"{sw['name']} — skipping cable")
         return
+
+    desc = (f"{MAC_TABLE_CABLE_MARKER} {netbox.CAMERA_IFACE_NAME} <-> "
+            f"{sw['name']} {port}")
+    term_a = [{"object_type": "dcim.interface", "object_id": cam_iface_id}]
+    term_b = [{"object_type": "dcim.interface", "object_id": sw_iface.id}]
+
+    cables = list(api.dcim.cables.filter(device_id=cam_dev_id))
+    marked = [c for c in cables
+              if (c.description or "").startswith(MAC_TABLE_CABLE_MARKER)]
+    unmarked = [c for c in cables
+                if not (c.description or "").startswith(MAC_TABLE_CABLE_MARKER)]
+    mine = next((c for c in marked
+                 if cam_iface_id in set(_cable_iface_ids(c))), None)
+
+    if mine:
+        try:
+            if set(_cable_iface_ids(mine)) == {cam_iface_id, sw_iface.id}:
+                api.dcim.cables.update([{"id": mine.id, "description": desc}])
+                return
+            if any(cam_iface_id in set(_cable_iface_ids(c))
+                   or sw_iface.id in set(_cable_iface_ids(c))
+                   for c in unmarked):
+                log("DEBUG", f"  camera {cam_name}: manual cable blocks the "
+                             f"move to {sw['name']} {port}, leaving untouched")
+                return
+            api.dcim.cables.update([{"id": mine.id,
+                                     "a_terminations": term_a,
+                                     "b_terminations": term_b,
+                                     "description": desc}])
+            log("INFO", f"  camera {cam_name}: cable moved to "
+                        f"{sw['name']} {port}")
+        except Exception as exc:
+            log("WARN", f"  camera {cam_name}: cable update failed: {exc}")
+        return
+
+    if any(cam_iface_id in set(_cable_iface_ids(c))
+           or sw_iface.id in set(_cable_iface_ids(c)) for c in unmarked):
+        log("DEBUG", f"  camera {cam_name}: manual cable present on "
+                     f"{netbox.CAMERA_IFACE_NAME} or {port}, leaving untouched")
+        return
+    try:
+        api.dcim.cables.create({"a_terminations": term_a,
+                                "b_terminations": term_b,
+                                "description": desc})
+        log("INFO", f"  camera {cam_name}: cabled "
+                    f"{netbox.CAMERA_IFACE_NAME} <-> {sw['name']} {port}")
+    except Exception as exc:
+        log("WARN", f"  camera {cam_name}: cable create failed: {exc}")
+
+
+def sync_device_cable(dev, dev_iface_id, dev_iface_name, mac, mac_map,
+                      switch_by_ip, label):
+    """Cable any managed end device (AP, NVR, firewall, storage, console) to
+    its switch port using the MAC-table evidence.
+
+    Same contract as sync_camera_cable: marker-owned cables only, moved only
+    on positive evidence, manual cables never touched. ``label`` is the family
+    name used in the cable description ("ap", "nvr", "fortigate", ...).
+    Returns True when a marked cable is in place after the call."""
+    api = netbox.get_netbox()
+    mac = _norm_mac(mac)
+    if not mac:
+        return False
+    hit = mac_map.get(mac)
+    if not hit:
+        log("DEBUG", f"  {label} {dev.name}: mac {mac} not seen on any switch "
+                     "access/trunk port — keeping existing cable")
+        return False
+    sw_ip, port, _vid = hit
+    sw = (switch_by_ip or {}).get(sw_ip)
+    if not sw:
+        log("WARN", f"  {label} {dev.name}: switch {sw_ip} has no NetBox device")
+        return False
+    sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port)
+    if not sw_iface:
+        log("WARN", f"  {label} {dev.name}: iface {port} not found on {sw['name']}")
+        return False
+
+    desc = f"{MAC_TABLE_CABLE_MARKER} {label} {dev_iface_name} <-> {sw['name']} {port}"
+    term_a = [{"object_type": "dcim.interface", "object_id": dev_iface_id}]
+    term_b = [{"object_type": "dcim.interface", "object_id": sw_iface.id}]
+
+    cables = list(api.dcim.cables.filter(device_id=dev.id))
+    try:
+        peer = list(api.dcim.cables.filter(interface_id=sw_iface.id))
+    except Exception:
+        peer = []
+    seen = {}
+    for c in cables + peer:
+        seen[c.id] = c
+    marked = [c for c in seen.values()
+              if (c.description or "").startswith(MAC_TABLE_CABLE_MARKER)]
+    unmarked = [c for c in seen.values()
+                if not (c.description or "").startswith(MAC_TABLE_CABLE_MARKER)]
+    mine = next((c for c in marked if dev_iface_id in set(_cable_iface_ids(c))), None)
+
+    def _blocked():
+        return any(dev_iface_id in set(_cable_iface_ids(c))
+                   or sw_iface.id in set(_cable_iface_ids(c)) for c in unmarked)
+
+    try:
+        if mine:
+            if set(_cable_iface_ids(mine)) == {dev_iface_id, sw_iface.id}:
+                api.dcim.cables.update([{"id": mine.id, "description": desc}])
+                return True
+            if _blocked():
+                log("DEBUG", f"  {label} {dev.name}: manual cable blocks the move")
+                return False
+            api.dcim.cables.update([{"id": mine.id, "a_terminations": term_a,
+                                     "b_terminations": term_b, "description": desc}])
+            log("INFO", f"  {label} {dev.name}: cable moved to {sw['name']} {port}")
+            return True
+        # A marked cable may already sit on the switch port (reused/re-cabled
+        # port): adopt it instead of creating a duplicate termination.
+        on_port = next((c for c in marked if sw_iface.id in set(_cable_iface_ids(c))), None)
+        if on_port and not _blocked():
+            api.dcim.cables.update([{"id": on_port.id, "a_terminations": term_a,
+                                     "b_terminations": term_b, "description": desc}])
+            log("INFO", f"  {label} {dev.name}: adopted port {sw['name']} {port}")
+            return True
+        if _blocked():
+            log("DEBUG", f"  {label} {dev.name}: manual cable present, left untouched")
+            return False
+        api.dcim.cables.create({"a_terminations": term_a,
+                                "b_terminations": term_b, "description": desc})
+        log("INFO", f"  {label} {dev.name}: cabled {dev_iface_name} <-> "
+                    f"{sw['name']} {port}")
+        return True
+    except Exception as exc:
+        log("WARN", f"  {label} {dev.name}: cable sync failed: {exc}")
+        return False
 
     desc = (f"{MAC_TABLE_CABLE_MARKER} {netbox.CAMERA_IFACE_NAME} <-> "
             f"{sw['name']} {port}")

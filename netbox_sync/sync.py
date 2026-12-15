@@ -13,8 +13,10 @@ from netbox_sync.collectors.cisco import (cisco_collect_inventory,
                                           sweep_legacy_site_vlans,
                                           sync_cdp_cables,
                                           sync_camera_cable,
+                                          sync_device_cable,
                                           build_mac_map,
                                           build_host_mac_map,
+                                          build_attachment_mac_map,
                                           _site_vlan_index,
                                           _mac_to_cisco,
                                           _cisco_mac_lookup,
@@ -85,7 +87,8 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                  get_or_create_manufacturer,
                                  get_or_create_inventory_role)
 from netbox_sync.scanner import scan_all
-from netbox_sync.utils import resolve_site
+from netbox_sync.utils import resolve_site, identity_mac
+from netbox_sync.netbox import get_netbox, ensure_device_interface
 
 
 def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
@@ -1234,6 +1237,14 @@ def run_sync():
     # being marked offline. This prevents transient iLO slowness under load
     # from causing false offline markings. Families whose ranges are disabled
     # are NOT swept — disabling a family must never affect its devices.
+
+    # Before offlining, cable every managed end device from this run's MAC
+    # tables (APs/NVRs/firewalls/storage/WLCs) so the port map is complete.
+    try:
+        _run_attachment_cabling_pass(collected, switch_by_ip)
+    except Exception as e:
+        log("ERROR", f"  attachment cabling failed: {e}")
+
     _offline_sweep(api, bool(BMC_RANGES), "cf_redfish_enabled", "bmc_ip",
                    live_server_ips, mark_server_offline, "servers (Redfish)")
     _offline_sweep(api, bool(STORAGE_RANGES), "cf_storage_enabled", "storage_ip",
@@ -1431,6 +1442,96 @@ def _power_sync_pass():
 
     for rack_id in racks_with_feed:
         sync_rack_power(rack_id, per_device_watts=watts_by_rack.get(rack_id))
+
+
+def _run_attachment_cabling_pass(collected, switch_by_ip):
+    """Cable every managed end device in NetBox to its switch port using the
+    MAC tables collected in this run (APs on trunk-mode ports, NVRs,
+    firewalls, storage systems, WLCs, UniFi consoles). Cameras keep their own
+    access-port map and are skipped here.
+
+    Positive-evidence only: a device is moved/created solely when its identity
+    MAC is seen on a physical, non-uplink switch port this run; otherwise its
+    existing cable is kept (idle devices age out of the MAC table).
+    """
+    if not HOST_ETHERNET_ENABLED:
+        return
+    if not collected:
+        log("DEBUG", "  attachment cabling: no switch data this run")
+        return
+    try:
+        mac_map = build_attachment_mac_map(collected)
+    except Exception as e:
+        log("ERROR", f"  attachment cabling: MAC map build failed: {e}")
+        return
+    if not mac_map:
+        return
+    api = get_netbox()
+    # Switch device names: CDP hostnames are short ("Pardis-SW") while a stack
+    # is modelled as "<name>" + "<name>-M2" sharing one management IP. Resolve
+    # the primary member (the one holding the interfaces) for every IP.
+    for ip, info in list(switch_by_ip.items()):
+        name = str(info.get("name") or "")
+        if name.endswith("-M2"):
+            base = name[:-3]
+            try:
+                devs = list(api.dcim.devices.filter(name=base))
+            except Exception:
+                devs = []
+            if devs:
+                switch_by_ip[ip] = {"dev_id": devs[0].id, "name": devs[0].name}
+                continue
+        try:
+            devs = list(api.dcim.devices.filter(name=name))
+        except Exception:
+            devs = []
+        primary = [d for d in devs if not str(d.name).endswith("-M2")]
+        if primary:
+            switch_by_ip[ip] = {"dev_id": primary[0].id, "name": primary[0].name}
+    families = [
+        ("ap", "wap_enabled", "wifig"),
+        ("nvr", "nvr_enabled", "nvrg"),
+        ("fortigate", "fortigate_enabled", "fwg"),
+        ("fortiweb", "fortiweb_enabled", "wafg"),
+        ("ftd", "ftd_enabled", "ftdg"),
+        ("storage", "storage_enabled", "storg"),
+        ("wlc", "wlc_enabled", "wlcg"),
+        ("unifi", "unifi_enabled", "unifig"),
+    ]
+    api = get_netbox()
+    summary = {"checked": 0, "cabled": 0, "no_mac": 0, "no_hit": 0}
+    for label, cf, iface_name in families:
+        try:
+            devices = list(api.dcim.devices.filter(**{f"cf_{cf}": True}))
+        except Exception as e:
+            log("WARN", f"  attachment cabling: {label} query failed: {e}")
+            continue
+        for dev in devices:
+            if (getattr(dev.role, "slug", "") or "") == "camera":
+                continue
+            mac = identity_mac(dev.custom_fields)
+            if not mac:
+                summary["no_mac"] += 1
+                continue
+            if mac not in mac_map:
+                summary["no_hit"] += 1
+                continue
+            summary["checked"] += 1
+            try:
+                iid = ensure_device_interface(dev.id, iface_name=iface_name,
+                                              description=f"netbox-sync: {label} LAN")
+                if not iid:
+                    continue
+                rec = api.dcim.devices.get(id=dev.id)
+                if sync_device_cable(rec, iid, iface_name, mac, mac_map,
+                                     switch_by_ip, label):
+                    summary["cabled"] += 1
+            except Exception as e:
+                log("WARN", f"  attachment cabling: {label} {dev.name} failed: {e}")
+    log("INFO", f"  attachment cabling: {summary['cabled']} cabled from "
+                f"{len(mac_map)} MAC-table ports (checked {summary['checked']}, "
+                f"no identity MAC {summary['no_mac']}, not seen {summary['no_hit']})")
+    return summary
 
 
 def _offline_sweep(api, enabled, cf_field, ip_field, live_ips, mark_fn, label,

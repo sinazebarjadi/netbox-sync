@@ -981,6 +981,33 @@ def mark_camera_offline(dev_id, dev_name):
     return _mark_offline(dev_id, dev_name, "cam_enabled", "camera")
 
 
+DEVICE_IFACE_NAME = "eth0"
+
+
+def ensure_device_interface(dev_id, iface_name=DEVICE_IFACE_NAME,
+                            description="netbox-sync: device LAN"):
+    """Get-or-create the single LAN interface used as the cable termination
+    for managed end devices that NetBox has no interface for (APs, NVRs,
+    firewalls, storage systems, UniFi consoles, WLCs). Idempotent."""
+    api = get_netbox()
+    existing = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
+    if existing:
+        return existing.id
+    try:
+        new = api.dcim.interfaces.create({
+            "device": dev_id, "name": iface_name, "type": "1000base-t",
+            "enabled": True, "mgmt_only": False, "description": description})
+    except Exception as e:
+        # concurrent create or a name clash: fetch whatever is there
+        rec = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
+        if rec:
+            return rec.id
+        log("WARN", f"  device interface create failed (dev {dev_id}): {e}")
+        return None
+    log("INFO", f"  device interface created: {iface_name} (device id={dev_id})")
+    return new.id
+
+
 def ensure_custom_fields_if_set():
     """Normalize every custom field's UI visibility to 'if-set' (hidden until
     the field carries a value, keeping device pages clean). Runs at the end of

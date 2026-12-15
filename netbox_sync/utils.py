@@ -104,6 +104,30 @@ def _add_inventory_item(inventory, name, manufacturer, part_number, serial, desc
         "role":         role_id,
     }
 
+def identity_mac(custom_fields):
+    """Normalized MAC that identifies a managed end device (AP/camera/...)."""
+    import re
+    cf = custom_fields or {}
+    for key in ("wap_mac", "cam_mac"):
+        raw = str(cf.get(key) or "").strip()
+        s = re.sub(r"[^0-9a-fA-F]", "", raw).lower()
+        if len(s) == 12 and s != "000000000000":
+            return ":".join(s[i:i + 2] for i in range(0, 12, 2))
+    return None
+
+
+def identity_mac(custom_fields):
+    """Normalized MAC that identifies a managed end device (AP/camera/...)."""
+    import re
+    cf = custom_fields or {}
+    for key in ("wap_mac", "cam_mac"):
+        raw = str(cf.get(key) or "").strip()
+        s = re.sub(r"[^0-9a-fA-F]", "", raw).lower()
+        if len(s) == 12 and s != "000000000000":
+            return ":".join(s[i:i + 2] for i in range(0, 12, 2))
+    return None
+
+
 def _make_add_item(inventory):
     def add_item(name, manufacturer, part_number, serial, description, role_id=None):
         _add_inventory_item(inventory, name, manufacturer, part_number, serial, description, role_id)
