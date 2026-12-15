@@ -43,11 +43,12 @@ from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                  DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
                                  FMC_RANGES, POWER_SYNC_ENABLED,
                                  VCENTER_SYNC_ENABLED, HOST_CABLING_ENABLED,
-                                 HOST_ETHERNET_ENABLED,
+                                 HOST_ETHERNET_ENABLED, HOST_ILO_ENABLED,
                                  power_watts_for_model)
 from netbox_sync.vcenter_sync import sync_vcenter_all
 from netbox_sync.collectors.vcenter import collect_host_adapters, collect_host_port_map
-from netbox_sync.host_cabling import sync_host_cabling, sync_host_ethernet
+from netbox_sync.host_cabling import (sync_host_cabling, sync_host_ethernet,
+                                      sync_ilo_cabling)
 from netbox_sync.report import (classify_error, clear as clear_scan_report,
                                 print_summary, record_processing_failure)
 from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
@@ -693,8 +694,9 @@ def run_sync():
     # Runs after the Cisco pass (mac_map/switch_by_ip in memory) and the SAN
     # pass (FC interface descriptions carry connected-device WWNs).
     _run_host_cabling_pass(collect_host_adapters, mac_map, switch_by_ip)
-    _run_host_ethernet_pass(collect_host_adapters, host_mac_map, switch_by_ip,
-                            collect_host_port_map)
+    vmnic_macs = _run_host_ethernet_pass(collect_host_adapters, host_mac_map,
+                                         switch_by_ip, collect_host_port_map)
+    _run_host_ilo_pass(found["servers"], mac_map, switch_by_ip, vmnic_macs)
 
     # ── Process FortiGates ────────────────────────────────────────────────────
     live_fortigate_ips = {h["ip"] for h in found["fortigates"]}
@@ -1281,17 +1283,23 @@ def _run_host_cabling_pass(collect_fn, mac_map, switch_by_ip):
 def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip, port_map_fn=None):
     """Collect vCenter host adapters and cable each vmnic to its switch port.
 
+    Returns the set of all host NIC MACs (needed to recognise a BMC shared
+    with a host NIC), or None when the pass is disabled/failed.
+
     Best-effort: any failure is logged and never aborts the run. Gated behind
     HOST_ETHERNET_ENABLED (which itself requires vCenter sync)."""
     if not HOST_ETHERNET_ENABLED:
-        return
+        return None
     try:
         host_adapters = collect_fn()
     except Exception as e:
         log("ERROR", f"  host ethernet: adapter collection failed: {e}")
-        return
+        return None
     if not host_adapters:
-        return
+        return set()
+    vmnic_macs = {(n.get("mac") or "").lower()
+                  for ha in host_adapters for n in (ha.get("nics") or [])
+                  if n.get("mac")}
     try:
         host_port_map = port_map_fn() if port_map_fn else None
     except Exception as e:
@@ -1302,6 +1310,39 @@ def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip, port_map_fn=None)
                            host_port_map=host_port_map)
     except Exception as e:
         log("ERROR", f"  host ethernet failed: {e}")
+    return vmnic_macs
+
+
+def _run_host_ilo_pass(server_probes, mac_map, switch_by_ip, vmnic_macs=None,
+                       collect_fn=collect_host_adapters):
+    """Cable host iLO/BMC management ports to their OOB switches.
+
+    BMC MACs come from the Redfish probes of this run (``ilo_mac``); the MAC
+    table of the OOB switches locates the physical port. ``vmnic_macs`` (from
+    the ethernet pass) keeps shared-NIC BMCs from being cabled twice.
+
+    Best-effort: any failure is logged and never aborts the run. Gated behind
+    HOST_ILO_ENABLED.
+    """
+    if not HOST_ILO_ENABLED:
+        return
+    if vmnic_macs is None:
+        try:
+            vmnic_macs = {(n.get("mac") or "").lower()
+                          for ha in collect_fn()
+                          for n in (ha.get("nics") or []) if n.get("mac")}
+        except Exception as e:
+            log("WARN", f"  host ilo: cannot collect host NIC MACs: {e}")
+            vmnic_macs = set()
+    records = [p for p in (server_probes or []) if p.get("ilo_mac")]
+    if not records:
+        log("DEBUG", "  host ilo: no Redfish probe exposed a BMC MAC")
+        return
+    try:
+        sync_ilo_cabling(records, mac_map=mac_map, switch_by_ip=switch_by_ip,
+                         vmnic_macs=vmnic_macs)
+    except Exception as e:
+        log("ERROR", f"  host ilo cabling failed: {e}")
 
 
 def _power_sync_pass():

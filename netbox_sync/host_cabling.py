@@ -123,8 +123,9 @@ def _resolve_host_device_cached(dev_by_name, host_name):
     """As _resolve_host_device but against a prefetched name->device map.
 
     Only exact (fqdn or short) case-insensitive matches are accepted. A
-    substring fallback is unsafe: a host named by IP (e.g. 192.168.230.60)
-    would match any device whose name contains '192'.
+    substring fallback is unsafe: a host named by IP (e.g. a vCenter host whose
+    name is its management address) would match any device whose name contains
+    part of that address.
     """
     if not host_name:
         return None
@@ -247,7 +248,7 @@ def _sync_eth_cable(api, host_dev, host_iface_id, mac, mac_map, switch_by_ip):
 def _build_wwn_index(api):
     """Build {wwn_nocolons_lower: iface} from SAN-switch interface descriptions.
 
-    Descriptions look like '... F-Port 50:01:43:80:23:1e:12:7c' or carry
+    Descriptions look like '... F-Port 50:00:00:00:00:00:00:01' or carry
     'WWNs=a,b'. Only FC-typed interfaces are scanned (a full interface scan
     times out on a large NetBox). Built once per run so FC matching is O(1)."""
     import re
@@ -404,12 +405,29 @@ def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None,
     summary = {"hosts": 0, "data_cables": 0, "mgmt_cables": 0, "skipped": 0}
 
     dev_by_name = {}
+    dev_by_serial = {}
     for d in api.dcim.devices.filter():
-        dev_by_name.setdefault((getattr(d, "name", "") or "").lower(), d)
+        nm = (getattr(d, "name", "") or "").lower()
+        if nm:
+            dev_by_name.setdefault(nm, d)
+        # Fallback identity for vCenters that name a host by its IP: match the
+        # hardware serial instead. Only server-role devices qualify, and an
+        # ambiguous serial is ignored.
+        sn = (getattr(d, "serial", "") or "").strip().lower()
+        slug = getattr(getattr(d, "role", None), "slug", None)
+        if sn and (not slug or slug == "server"):
+            dev_by_serial.setdefault(sn, []).append(d)
 
     for ha in host_adapters or []:
         host_name = ha.get("host_name")
         dev = _resolve_host_device_cached(dev_by_name, host_name)
+        if not dev:
+            sn = (ha.get("host_serial") or "").strip().lower()
+            cands = dev_by_serial.get(sn) or []
+            if len(cands) == 1:
+                dev = cands[0]
+                log("INFO", f"  host ethernet: {host_name} matched by serial "
+                            f"{sn} -> {dev.name}")
         if not dev:
             log("WARN", f"  host ethernet: no NetBox device for {host_name} — skip")
             summary["skipped"] += 1
@@ -499,69 +517,110 @@ def _ensure_ilo_interface(api, dev_id, name="iLO", mac=None):
     return api.dcim.interfaces.create(payload).id
 
 
-def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None,
-                     host_port_map=None):
-    """Ensure iLO interfaces + cables for hosts that expose a BMC MAC.
+def sync_ilo_cabling(ilo_records, mac_map=None, switch_by_ip=None,
+                     vmnic_macs=None):
+    """Ensure iLO/BMC interfaces + cables from real BMC evidence.
 
-    iLO is a dedicated management port with its *own* MAC (never a vmnic MAC),
-    so evidence must come from the BMC (Redfish/manual inventory) as
-    ``ha["ilo_mac"]``. The BMC MAC is then located on an OOB switch physical
-    port via the switch MAC table. Hosts without ``ilo_mac`` are left alone.
+    iLO is a dedicated management port with its *own* MAC — never a vmnic MAC.
+    ``ilo_records`` is a list of Redfish probe dicts:
+        [{"hostname": "esxi-09", "ilo_mac": "02:00:...", "ip": "198.51.100.46"}]
+    The BMC MAC is located on a physical switch port via the switch MAC table;
+    the iLO interface is created even when no port is found (inventory only).
+
+    A record whose MAC is also a host vmnic MAC (HPE shared/flexible-LOM NIC)
+    is ignored: cabling it would duplicate the host data link. Port-channels
+    and uplinks are never host links either.
 
     Returns a summary dict.
     """
     api = get_netbox()
-    summary = {"hosts": 0, "ilo_cables": 0, "skipped": 0}
+    summary = {"hosts": 0, "ilo_ifaces": 0, "ilo_cables": 0, "skipped": 0,
+               "no_port": 0, "shared": 0}
+    vmnic_macs = {m.lower() for m in (vmnic_macs or ())}
 
+    # BMCs report a short HostName ("esxi-09") while a NetBox device may be
+    # named with the fqdn ("esxi-07.example.com"), so index both forms.
     dev_by_name = {}
+    dev_by_short = {}
     for d in api.dcim.devices.filter():
-        dev_by_name.setdefault((getattr(d, "name", "") or "").lower(), d)
+        nm = (getattr(d, "name", "") or "").lower()
+        if not nm:
+            continue
+        dev_by_name.setdefault(nm, d)
+        dev_by_short.setdefault(nm.split(".")[0], d)
 
-    for ha in host_adapters or []:
-        host_name = ha.get("host_name")
-        dev = _resolve_host_device_cached(dev_by_name, host_name)
+    for rec in ilo_records or []:
+        host_name = rec.get("hostname") or rec.get("host_name")
+        dev = (_resolve_host_device_cached(dev_by_name, host_name)
+               or dev_by_short.get((host_name or "").split(".")[0].lower()))
         if not dev:
-            log("WARN", f"  host ilo: no NetBox device for {host_name} — skip")
+            log("DEBUG", f"  host ilo: no NetBox device for {host_name} — skip")
             summary["skipped"] += 1
             continue
         summary["hosts"] += 1
 
-        ilo_mac = _norm_mac(ha.get("ilo_mac"))
+        ilo_mac = _norm_mac(rec.get("ilo_mac"))
         if not ilo_mac:
-            log("DEBUG", f"  host {host_name}: no BMC/iLO MAC evidence — skip")
+            log("DEBUG", f"  host {dev.name}: BMC exposes no iLO MAC — skip")
+            summary["skipped"] += 1
+            continue
+        if ilo_mac in vmnic_macs:
+            # Shared/flexible-LOM: the BMC uses a host NIC's MAC, so this is
+            # not a dedicated management port (the data pass already cables it).
+            log("INFO", f"  host {dev.name}: BMC MAC {ilo_mac} is a host vmnic "
+                        f"MAC (shared port) — no iLO cable")
+            summary["shared"] += 1
             continue
 
-        ilo_sw_ip = ha.get("ilo_switch_ip")
-        ilo_port = ha.get("ilo_port")
-        if not (ilo_sw_ip and ilo_port):
-            hit = (mac_map or {}).get(ilo_mac)
-            if hit:
-                ilo_sw_ip, ilo_port, _vid = hit
-        if not (ilo_sw_ip and ilo_port):
+        # Reuse the existing iLO interface whose description carries this MAC,
+        # otherwise allocate the next free name (iLO, iLO-2, ...).
+        name = None
+        for iface in api.dcim.interfaces.filter(device_id=dev.id):
+            desc = (getattr(iface, "description", "") or "")
+            if desc.startswith("MAC=") and ilo_mac in desc.lower():
+                name = iface.name
+                break
+        if not name:
+            name = _unique_iface_name(api, dev.id, "iLO")
+        iid = _ensure_ilo_interface(api, dev.id, name=name, mac=ilo_mac)
+        summary["ilo_ifaces"] += 1
+
+        hit = (mac_map or {}).get(ilo_mac)
+        if not hit:
             log("DEBUG", f"  host {dev.name}: iLO mac {ilo_mac} not on any switch port")
+            summary["no_port"] += 1
             continue
-        if _is_port_channel(ilo_port):
+        sw_ip, port, _vid = hit
+        if _is_port_channel(port):
             log("DEBUG", f"  host {dev.name}: iLO mac {ilo_mac} seen on uplink "
-                         f"{ilo_port} — ignore")
+                         f"{port} — ignore")
+            summary["no_port"] += 1
             continue
 
-        sw = (switch_by_ip or {}).get(ilo_sw_ip)
+        sw = (switch_by_ip or {}).get(sw_ip)
         if not sw:
-            log("WARN", f"  host {dev.name}: switch {ilo_sw_ip} has no device")
+            log("WARN", f"  host {dev.name}: switch {sw_ip} has no device")
+            summary["no_port"] += 1
             continue
-        port_short = _short_intf(ilo_port)
+        if _get_switch_type(sw) != "mgmt":
+            # Sites without a dedicated OOB box terminate iLO on the mgmt VLAN
+            # of the site switch; the dedicated BMC MAC and the access-port
+            # evidence are what matter here, not the switch's name.
+            log("INFO", f"  host {dev.name}: iLO mac {ilo_mac} on site switch "
+                        f"{sw['name']} {port} (management VLAN)")
+        port_short = _short_intf(port)
         sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port_short)
         if not sw_iface:
             log("WARN", f"  host {dev.name}: iface {port_short} not on {sw['name']}")
+            summary["no_port"] += 1
             continue
 
-        name = _unique_iface_name(api, dev.id, "iLO")
-        iid = _ensure_ilo_interface(api, dev.id, name=name, mac=ilo_mac)
         label = f"{name} <-> {sw['name']} {port_short}"
         if _reconcile_cable(api, dev, iid, sw_iface.id, HOST_MGMT_MARKER, label):
             summary["ilo_cables"] += 1
 
-    log("INFO", f"  host ilo: {summary['hosts']} hosts, "
-                f"{summary['ilo_cables']} ilo cables, "
-                f"{summary['skipped']} skipped")
+    log("INFO", f"  host ilo: {summary['hosts']} hosts, {summary['ilo_ifaces']} iLO "
+                f"interfaces, {summary['ilo_cables']} cables, "
+                f"{summary['no_port']} without switch port, "
+                f"{summary['shared']} shared-NIC, {summary['skipped']} skipped")
     return summary

@@ -279,6 +279,12 @@ HOST_CABLING_ENABLED = _env_bool("HOST_CABLING_ENABLED", True) and VCENTER_SYNC_
 # Set HOST_ETHERNET_ENABLED=false to opt out.
 HOST_ETHERNET_ENABLED = _env_bool("HOST_ETHERNET_ENABLED", True) and VCENTER_SYNC_ENABLED
 
+# Cable the dedicated iLO/BMC management port of each physical host to its
+# out-of-band switch, using the BMC MAC from the Redfish probes of the same run.
+# Independent of vCenter: the BMC inventory carries the host name. Set
+# HOST_ILO_ENABLED=false to opt out.
+HOST_ILO_ENABLED = _env_bool("HOST_ILO_ENABLED", True)
+
 def power_watts_for_model(model):
     """Typical draw (watts) for a device model. Longest keyword match wins so
     'c9300x' beats 'c9300'; falls back to POWER_DEFAULT_WATTS."""

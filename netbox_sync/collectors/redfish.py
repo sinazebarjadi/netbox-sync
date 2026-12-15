@@ -141,6 +141,50 @@ def _resolve_server_name(rf, sys_data):
     if serial: return f"HPE-{serial}"
     return f"HPE-{ip}"
 
+def _manager_ilo_mac(rf):
+    """MAC of the BMC's dedicated management port (iLO/iDRAC), if exposed.
+
+    Reads the manager's EthernetInterfaces collection and prefers the port
+    whose name says "dedicated"; otherwise the first enabled port with a MAC
+    (the shared/failover port may be disabled). Returns 'aa:bb:..' or None.
+    """
+    try:
+        col = rf.get("/redfish/v1/Managers/")
+        members = col.get("Members") or []
+        if not members:
+            return None
+        mgr = rf.get(members[0]["@odata.id"])
+        url = (mgr.get("EthernetInterfaces") or {}).get("@odata.id")
+        if not url:
+            return None
+        ports = []
+        for m in rf.get(url).get("Members") or []:
+            try:
+                d = rf.get(m["@odata.id"])
+            except Exception:
+                continue
+            mac = (d.get("MACAddress") or "").strip()
+            if not mac:
+                continue
+            state = ((d.get("Status") or {}).get("State") or "").lower()
+            ports.append({
+                "name": (d.get("Name") or "").lower(),
+                "mac": mac.lower().replace("-", ":"),
+                "enabled": state == "enabled",
+                "speed": d.get("SpeedMbps"),
+            })
+    except Exception:
+        return None
+
+    for p in ports:
+        if "dedicated" in p["name"]:
+            return p["mac"]
+    for p in ports:
+        if p["enabled"]:
+            return p["mac"]
+    return ports[0]["mac"] if ports else None
+
+
 def probe_redfish(ip, retries=3, retry_delay=5):
     for attempt in range(1, retries + 1):
         if not is_port_open(ip, REDFISH_PORT):
@@ -164,6 +208,7 @@ def probe_redfish(ip, retries=3, retry_delay=5):
                     "model":        sys.get("Model"),
                     "hostname":     name,
                     "manufacturer": sys.get("Manufacturer") or "HPE",
+                    "ilo_mac":      _manager_ilo_mac(rf),
                 }
             finally:
                 rf.logout()
