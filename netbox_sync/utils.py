@@ -109,6 +109,44 @@ def _make_add_item(inventory):
         _add_inventory_item(inventory, name, manufacturer, part_number, serial, description, role_id)
     return add_item
 
+
+def _plan_inventory_dedupe(items, warehouse_id=None, warehouse_ids=None):
+    """Plan duplicate-serial cleanup for ONE serial.
+
+    ``items`` are the live NetBox records that carry the same serial (dicts
+    with id / device_id / last_updated). Returns ``(delete_ids, kept)`` where
+    kept is the best record first:
+
+    1. a record on a real device always wins over Warehouse-Stock-HQ records
+       (the physical part is installed, the stale copy only lingers there);
+    2. otherwise the most recently updated record wins;
+    3. only warehouse records are ever scheduled for deletion — a real device
+       record is never removed behind the device's back.
+    """
+    wids = set(warehouse_ids or ())
+    if warehouse_id is not None:
+        wids.add(warehouse_id)
+
+    def dev_id(it):
+        return it.get("device_id", it.get("device"))
+
+    def is_wh(it):
+        return dev_id(it) in wids
+
+    ordered = sorted(items, key=lambda it: (0 if is_wh(it) else 1,
+                                            str(it.get("last_updated") or ""),
+                                            it.get("id") or 0),
+                     reverse=True)
+    if not ordered:
+        return [], []
+    kept = ordered[0]
+    delete = [it.get("id") for it in ordered if is_wh(it) and it.get("id") != kept.get("id")]
+    return delete, ordered
+
+
+# Public alias (used by netbox_sync.netbox and the tests).
+plan_inventory_dedupe = _plan_inventory_dedupe
+
 def _get_location(obj):
     if not isinstance(obj, dict): return None
     pl = obj.get("PhysicalLocation") or {}

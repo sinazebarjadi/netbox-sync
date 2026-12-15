@@ -321,6 +321,21 @@ def _mark_nvr_cameras_offline_if_unreachable(api, nvr_ip, nvr_name, family):
         log("ERROR", f"  failed to mark cameras offline for unreachable NVR {nvr_ip}: {e}")
 
 
+def _live_device_ids(api, live_ips, cf_ip_field, cf_enabled_field):
+    """Device ids whose inventory is live this run (matched by scanned IP)."""
+    ids = set()
+    if not live_ips:
+        return ids
+    try:
+        for dev in api.dcim.devices.filter(**{f"cf_{cf_enabled_field}": True}):
+            cf = getattr(dev, "custom_fields", None) or {}
+            if cf.get(cf_ip_field) in live_ips:
+                ids.add(dev.id)
+    except Exception as e:
+        log("WARN", f"  could not resolve live inventory devices: {e}")
+    return ids
+
+
 def run_sync():
     log("INFO", "=" * 60)
     log("INFO", "Unified sync started (servers + storage + SAN + Cisco switches)")
@@ -340,6 +355,15 @@ def run_sync():
 
     # ── Process servers ───────────────────────────────────────────────────────
     live_server_ips = {h["ip"] for h in found["servers"]}
+    live_storage_ips = {h["ip"] for h in found["storage"]}
+    live_server_dev_ids = _live_device_ids(api, live_server_ips,
+                                           "bmc_ip", "redfish_enabled")
+    live_storage_dev_ids = _live_device_ids(api, live_storage_ips,
+                                            "storage_ip", "storage_enabled")
+
+    def _all_live_ids():
+        return live_server_dev_ids | live_storage_dev_ids
+
     for probe in found["servers"]:
         ip = probe["ip"]
         host = probe["host"]
@@ -349,6 +373,7 @@ def run_sync():
             dev_id = ensure_server_device(probe)
         except Exception as e:
             log("ERROR", f"  ensure_server_device failed for {ip}: {e}"); continue
+        live_server_dev_ids.add(dev_id)
 
         try:
             ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
@@ -390,13 +415,12 @@ def run_sync():
             log("ERROR", f"  server update failed for {ip}: {e}")
 
         try:
-            sync_inventory(dev_id, inv)
+            sync_inventory(dev_id, inv, live_device_ids=_all_live_ids())
             log("INFO", f"  [OK] Server {ip} — {len(inv)} items synced")
         except Exception as e:
             log("ERROR", f"  inventory sync failed for {ip}: {e}")
 
     # ── Process storage ──────────────────────────────────────────────────────
-    live_storage_ips = {h["ip"] for h in found["storage"]}
     for probe in found["storage"]:
         ip = probe["ip"]
         log("INFO", f"Processing STORAGE {ip}  ({probe.get('model')} / {probe.get('serial')})")
@@ -405,6 +429,7 @@ def run_sync():
             dev_id = ensure_storage_device(probe)
         except Exception as e:
             log("ERROR", f"  ensure_storage_device failed for {ip}: {e}"); continue
+        live_storage_dev_ids.add(dev_id)
 
         try:
             ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
@@ -440,7 +465,7 @@ def run_sync():
             log("ERROR", f"  storage update failed for {ip}: {e}")
 
         try:
-            sync_inventory(dev_id, inv)
+            sync_inventory(dev_id, inv, live_device_ids=_all_live_ids())
             log("INFO", f"  [OK] Storage {ip} — {len(inv)} items synced")
         except Exception as e:
             log("ERROR", f"  inventory sync failed for {ip}: {e}")
