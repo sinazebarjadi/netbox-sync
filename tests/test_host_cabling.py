@@ -74,7 +74,7 @@ def _patch_api(monkeypatch, nb):
     return nb
 
 
-# â”€â”€ host -> device resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── host -> device resolution ────────────────────────────────────────────────
 def test_resolve_host_device_by_short_name(monkeypatch):
     nb = _patch_api(monkeypatch, FakeNB())
     nb.dcim.devices.create({"name": "esxi-103", "serial": "CZ1"})
@@ -107,7 +107,7 @@ def test_resolve_host_device_does_not_substring_match(monkeypatch):
     assert hc._resolve_host_device(nb, "198.51.100.60") is None
 
 
-# â”€â”€ interface ensure â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── interface ensure ─────────────────────────────────────────────────────────
 def test_ensure_eth_interface_creates_with_mac(monkeypatch):
     nb = _patch_api(monkeypatch, FakeNB())
     dev = nb.dcim.devices.create({"name": "H1", "serial": "S"})
@@ -144,7 +144,7 @@ def test_ensure_interface_idempotent(monkeypatch):
     assert len(nb.dcim.interfaces.items) == 1
 
 
-# â”€â”€ FC cable via WWN-in-description â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── FC cable via WWN-in-description ─────────────────────────────────────────
 def test_fc_cable_created_on_wwn_match(monkeypatch):
     nb = _patch_api(monkeypatch, FakeNB())
     host = nb.dcim.devices.create({"name": "esxi-103", "serial": "CZ1"})
@@ -175,7 +175,7 @@ def test_fc_cable_absent_wwn_no_cable(monkeypatch):
     assert len(nb.dcim.cables.items) == 0
 
 
-# â”€â”€ Ethernet cable via mac_map â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Ethernet cable via mac_map ───────────────────────────────────────────────
 def test_eth_cable_created_on_mac_hit(monkeypatch):
     nb = _patch_api(monkeypatch, FakeNB())
     host = nb.dcim.devices.create({"name": "H1", "serial": "S"})
@@ -205,7 +205,7 @@ def test_eth_cable_absent_mac_no_cable(monkeypatch):
     assert len(nb.dcim.cables.items) == 0
 
 
-# â”€â”€ orchestration â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── orchestration ────────────────────────────────────────────────────────────
 def test_sync_host_cabling_summary(monkeypatch):
     nb = _patch_api(monkeypatch, FakeNB())
     host = nb.dcim.devices.create({"name": "esxi-103", "serial": "CZ1"})

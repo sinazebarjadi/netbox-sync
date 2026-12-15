@@ -129,7 +129,7 @@ def test_is_port_channel():
     assert hc._is_port_channel(None) is False
 
 
-# Ã¢â€â‚¬Ã¢â€â‚¬ Task 3: sync_host_ethernet Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+# ── Task 3: sync_host_ethernet ──────────────────────────────────────────────────────────
 
 
 def _patch_host_cabling_api(monkeypatch, api):
@@ -289,7 +289,7 @@ def test_sync_host_ethernet_resolves_ip_named_host_by_serial(monkeypatch):
 
 
 def test_sync_host_ethernet_ambiguous_serial_is_skipped(monkeypatch):
-    """A serial shared by two devices is not a safe identity Ã¢â‚¬â€ skip."""
+    """A serial shared by two devices is not a safe identity — skip."""
     api = _mk_api()
     _patch_host_cabling_api(monkeypatch, api)
     api.dcim.devices.create({"name": "Host-A", "serial": "DUPSERIAL",
@@ -370,7 +370,7 @@ def test_sync_host_ethernet_no_mac_no_cable(monkeypatch):
     assert api.dcim.interfaces.get(device_id=host.id, name="vmnic0") is not None
 
 
-# Ã¢â€â‚¬Ã¢â€â‚¬ iLO cabling: only real BMC MAC evidence Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+# ── iLO cabling: only real BMC MAC evidence ─────────────────────────────────────────────────
 
 
 def test_ilo_skipped_without_bmc_mac(monkeypatch):
