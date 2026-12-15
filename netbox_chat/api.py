@@ -11,7 +11,8 @@ import requests
 from .models import UserAIConfig
 from .skills_prompt import get_system_prompt
 from .utils import (StreamAccumulator, parse_sse_line, parse_tool_arguments,
-                    interface_name_variants)
+                    interface_name_variants, decode_stream_line,
+                    _declared_charset, repair_mojibake)
 
 logger = logging.getLogger('netbox_chat')
 
@@ -1310,7 +1311,8 @@ class NetBoxChatAPI:
             content = m.content or ""
             if len(content) > _HISTORY_CONTENT_MAX:
                 content = content[:_HISTORY_CONTENT_MAX] + " …"
-            out.append({"role": m.role, "content": content})
+            out.append({"role": m.role,
+                        "content": repair_mojibake(content)})
         return out
 
     # ------------------------------------------------------------------
@@ -1533,7 +1535,9 @@ class NetBoxChatAPI:
                     timeout=(5, 90),
                     stream=True,
                 ) as response:
-                    logger.info(f"Snapp AI stream response: {response.status_code}")
+                    logger.info(f"Snapp AI stream response: {response.status_code} "
+                                f"(content-type: {response.headers.get('Content-Type')!r}, "
+                                f"encoding: {getattr(response, 'encoding', None)!r})")
                     logger.info(f"  round {call_count}: headers after "
                                 f"{time.perf_counter() - round_started:.2f}s")
                     if response.status_code != 200:
@@ -1541,8 +1545,10 @@ class NetBoxChatAPI:
                         yield {"type": "error",
                                "error": f"AI API error: {response.status_code}"}
                         return
-                    for line in response.iter_lines(decode_unicode=True):
-                        chunk = parse_sse_line(line)
+                    charset = (_declared_charset(response.headers.get("Content-Type"))
+                               or getattr(response, "encoding", None))
+                    for line in response.iter_lines(decode_unicode=False):
+                        chunk = parse_sse_line(decode_stream_line(line, charset))
                         if chunk is None:
                             continue
                         text = acc.feed(chunk)
@@ -1659,7 +1665,7 @@ def _session_dict(s):
         "created_at": s.created_at.isoformat(),
         "updated_at": s.updated_at.isoformat(),
         "message_count": count,
-        "last_message": (last_msg.content[:80] if last_msg else ""),
+        "last_message": (repair_mojibake(last_msg.content)[:80] if last_msg else ""),
     }
 
 
@@ -1685,7 +1691,8 @@ def session_messages_api(request, session_id):
     return JsonResponse({
         "session": _session_dict(session),
         "messages": [
-            {"role": m.role, "content": m.content, "created_at": m.created_at.isoformat()}
+            {"role": m.role, "content": repair_mojibake(m.content),
+             "created_at": m.created_at.isoformat()}
             for m in messages
         ]
     })
@@ -1733,7 +1740,8 @@ def history_api(request):
     messages = ChatMessage.objects.filter(user=request.user).order_by('created_at')[:50]
     return JsonResponse({
         "messages": [
-            {"role": m.role, "content": m.content, "created_at": m.created_at.isoformat()}
+            {"role": m.role, "content": repair_mojibake(m.content),
+             "created_at": m.created_at.isoformat()}
             for m in messages
         ]
     })

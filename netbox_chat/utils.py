@@ -5,6 +5,69 @@ No Django / NetBox imports here so the logic can be unit-tested in isolation.
 import json
 
 
+def repair_mojibake(text):
+    """Best-effort repair of UTF-8 text that was decoded as Latin-1/CP1252.
+
+    Many DB rows written before the streaming charset fix contain Persian text
+    as 'Ø³Ø§ÛØª' style mojibake. Only returns a repaired string when it is
+    valid UTF-8 and actually introduces Persian/Arabic characters; everything
+    else is left untouched.
+    """
+    import re
+    if not text:
+        return text
+    try:
+        raw = str(text).encode("latin-1")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+    try:
+        fixed = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return text
+    if fixed == text:
+        return text
+    arabic = re.compile(r"[\u0600-\u06ff]")
+    if arabic.search(fixed) and not arabic.search(str(text)):
+        return fixed
+    return text
+
+
+def _declared_charset(content_type):
+    """Charset from a Content-Type header, or None."""
+    if not content_type:
+        return None
+    for part in str(content_type).split(";"):
+        part = part.strip()
+        if part.lower().startswith("charset="):
+            return part.split("=", 1)[1].strip().strip('"').strip("'") or None
+    return None
+
+
+def decode_stream_line(raw, encoding=None):
+    """Decode a raw response line without ever guessing a wrong codec.
+
+    SSE/JSON payloads are UTF-8. When the HTTP client has no charset in the
+    Content-Type it may fall back to ISO-8859-1/CP1252; decoding with that turns
+    Persian/Arabic text and emoji into mojibake. An explicit Content-Type
+    charset is honoured, but the result is only accepted if it round-trips,
+    otherwise UTF-8 is used with replacement.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return raw
+    enc = (encoding or "").strip().lower()
+    if enc in ("", "iso-8859-1", "latin-1", "latin1", "cp1252", "windows-1252",
+               "ascii"):
+        enc = None     # HTTP default guesses are not a real claim about the body
+    if enc:
+        try:
+            return bytes(raw).decode(enc)
+        except Exception:
+            pass
+    return bytes(raw).decode("utf-8", errors="replace")
+
+
 def parse_sse_line(line):
     """Decode one OpenAI-compatible SSE line into a dict, or None to ignore it."""
     if not line:

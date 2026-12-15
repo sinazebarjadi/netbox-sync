@@ -88,3 +88,48 @@ def test_interface_name_variants_cover_long_and_short_forms():
     assert "port-channel1" in v and "po1" in v
     v = [x.lower() for x in u.interface_name_variants("Ethernet1/1")]
     assert "et1/1" in v
+
+
+# ── charset handling (Persian mojibake) ──────────────────────────────────────
+
+def test_decode_stream_line_prefers_utf8_over_http_default():
+    """No charset in Content-Type -> requests claims ISO-8859-1. Decoding raw
+    bytes as latin-1 turns Persian into 'Ø³Ø§ÛØª' mojibake; we must use UTF-8."""
+    u = _load_utils()
+    raw = 'data: {"text": "سایت Afranet — ۶۵"}'.encode("utf-8")
+    for enc in (None, "ISO-8859-1", "cp1252"):
+        out = u.decode_stream_line(raw, enc)
+        assert "سایت" in out and "—" in out, (enc, out)
+
+
+def test_decode_stream_line_honours_declared_utf8_and_plain_str():
+    u = _load_utils()
+    raw = 'data: {"text": "سلام"}'.encode("utf-8")
+    assert "سلام" in u.decode_stream_line(raw, "utf-8")
+    assert u.decode_stream_line("data: already decoded", "utf-8") == "data: already decoded"
+    assert u.decode_stream_line(b"", None) == ""
+
+
+def test_declared_charset_parsing():
+    u = _load_utils()
+    assert u._declared_charset("text/event-stream; charset=utf-8") == "utf-8"
+    assert u._declared_charset('application/json; charset="UTF-8"') == "UTF-8"
+    assert u._declared_charset("text/event-stream") is None
+    assert u._declared_charset(None) is None
+
+
+def test_repair_mojibake_restores_persian_history():
+    u = _load_utils()
+    fixed = "**سایت: Afranet** — وضعیت: Active"
+    broken = fixed.encode("utf-8").decode("latin-1")
+    assert u.repair_mojibake(broken) == fixed
+    # plain ASCII / already-correct text is left untouched
+    assert u.repair_mojibake("R16 / R17 inventory") == "R16 / R17 inventory"
+    assert u.repair_mojibake(fixed) == fixed
+    assert u.repair_mojibake("") == ""
+
+
+def test_repair_mojibake_never_mangles_latin_text():
+    u = _load_utils()
+    for text in ("Shipping — 3 items", "Ø test", "résumé", "…"):
+        assert u.repair_mojibake(text) == text
