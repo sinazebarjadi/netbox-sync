@@ -45,7 +45,7 @@
                         <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Find free IPs in 10.0.1.0/24">Find Free IPs</button>
                         <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Show all VLANs">Show VLANs</button>
                         <button class="btn btn-outline-secondary btn-sm quick-action" data-query="List all sites">List Sites</button>
-                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Show device sw-core">Show sw-core</button>
+                        <button class="btn btn-outline-secondary btn-sm quick-action" data-query="Show device Core-SW">Show Core-SW</button>
                     </div>
                 </div>
             </div>
@@ -262,6 +262,42 @@ document.querySelectorAll('.quick-action').forEach(btn => {
 
 // ---------- Send message ----------
 
+function setTypingStatus(id, text) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const statusEl = el.querySelector('.typing-status');
+    if (statusEl) {
+        statusEl.textContent = text || '';
+        statusEl.style.display = text ? 'block' : 'none';
+    }
+}
+
+function addStreamingMessage() {
+    const msgDiv = document.createElement('div');
+    msgDiv.className = 'message ai-message mb-3';
+    msgDiv.innerHTML = `
+        <div class="d-flex">
+            <div class="flex-shrink-0">
+                <i class="mdi mdi-robot mdi-24px text-primary"></i>
+            </div>
+            <div class="flex-grow-1 ms-3">
+                <div class="chat-bubble-ai chat-bubble p-3 rounded" dir="auto"></div>
+            </div>
+        </div>
+    `;
+    messagesDiv.appendChild(msgDiv);
+    return msgDiv.querySelector('.chat-bubble');
+}
+
+function renderStreamingBubble(bubble, content) {
+    if (!bubble) return;
+    const dir = detectDirection(content);
+    bubble.setAttribute('dir', dir);
+    bubble.style.textAlign = dir === 'rtl' ? 'right' : 'left';
+    bubble.innerHTML = formatMessage(content || '');
+    chatContainer.scrollTop = chatContainer.scrollHeight;
+}
+
 chatForm.addEventListener('submit', async function(e) {
     e.preventDefault();
 
@@ -270,11 +306,55 @@ chatForm.addEventListener('submit', async function(e) {
 
     addMessage('user', query);
     userInput.value = '';
+    const sendBtn = document.getElementById('sendBtn');
+    if (sendBtn) sendBtn.disabled = true;
 
     const typingId = addTypingIndicator();
+    let aiBubble = null;
+    let aiText = '';
+    let streamDone = false;
+
+    function applySession(sessionId, sessionTitle) {
+        if (sessionId && sessionId !== currentSessionId) {
+            currentSessionId = sessionId;
+            renameBtn.style.display = '';
+            deleteBtn.style.display = '';
+            document.getElementById('chatTitle').innerHTML =
+                `<i class="mdi mdi-robot"></i> ${escapeHtml(sessionTitle || query.substring(0, 60))}`;
+        }
+    }
+
+    function handleEvent(evt) {
+        if (!evt || !evt.type) return;
+        if (evt.type === 'status') {
+            setTypingStatus(typingId, evt.message || '');
+        } else if (evt.type === 'token') {
+            if (!aiBubble) {
+                removeTypingIndicator(typingId);
+                aiBubble = addStreamingMessage();
+            }
+            aiText += evt.text || '';
+            renderStreamingBubble(aiBubble, aiText);
+        } else if (evt.type === 'done') {
+            const finalText = evt.response || aiText;
+            if (!aiBubble && finalText) {
+                removeTypingIndicator(typingId);
+                aiBubble = addStreamingMessage();
+            }
+            if (aiBubble) renderStreamingBubble(aiBubble, finalText);
+            applySession(evt.session_id, evt.session_title);
+            streamDone = true;
+            removeTypingIndicator(typingId);
+            loadSessions();  // refresh sidebar (counts, order)
+        } else if (evt.type === 'error') {
+            removeTypingIndicator(typingId);
+            addMessage('error', evt.error || 'An error occurred');
+            streamDone = true;
+        }
+    }
 
     try {
-        const body = { message: query };
+        const body = { message: query, stream: true };
         if (currentSessionId) body.session_id = currentSessionId;
 
         const response = await fetch('{% url "plugins:netbox_chat:chat_api" %}', {
@@ -286,27 +366,61 @@ chatForm.addEventListener('submit', async function(e) {
             body: JSON.stringify(body)
         });
 
-        removeTypingIndicator(typingId);
+        if (!response.ok) {
+            let errMsg = 'An error occurred';
+            try {
+                const error = await response.json();
+                errMsg = error.error || errMsg;
+            } catch (e) { /* non-JSON error body */ }
+            removeTypingIndicator(typingId);
+            addMessage('error', errMsg);
+            return;
+        }
 
-        if (response.ok) {
-            const data = await response.json();
-            addMessage('ai', data.response);
-            // A new session may have been auto-created server-side
-            if (data.session_id && data.session_id !== currentSessionId) {
-                currentSessionId = data.session_id;
-                renameBtn.style.display = '';
-                deleteBtn.style.display = '';
-                document.getElementById('chatTitle').innerHTML =
-                    `<i class="mdi mdi-robot"></i> ${escapeHtml(data.session_title || query.substring(0, 60))}`;
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('text/event-stream') && response.body && response.body.getReader) {
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                let idx;
+                while ((idx = buffer.indexOf('\n\n')) >= 0) {
+                    const rawEvent = buffer.slice(0, idx);
+                    buffer = buffer.slice(idx + 2);
+                    rawEvent.split('\n').forEach(line => {
+                        if (line.startsWith('data:')) {
+                            try {
+                                handleEvent(JSON.parse(line.slice(5).trim()));
+                            } catch (err) {
+                                console.error('SSE parse error:', err);
+                            }
+                        }
+                    });
+                }
             }
-            loadSessions();  // refresh sidebar (counts, order)
+            if (buffer.trim().startsWith('data:')) {
+                try { handleEvent(JSON.parse(buffer.trim().slice(5).trim())); } catch (e) { /* ignore */ }
+            }
+            if (!streamDone) {
+                removeTypingIndicator(typingId);
+                if (!aiBubble) addMessage('error', 'Connection ended unexpectedly');
+            }
         } else {
-            const error = await response.json();
-            addMessage('error', error.error || 'An error occurred');
+            // Fallback for a plain JSON response
+            const data = await response.json();
+            removeTypingIndicator(typingId);
+            addMessage('ai', data.response);
+            applySession(data.session_id, data.session_title);
+            loadSessions();
         }
     } catch (error) {
         removeTypingIndicator(typingId);
         addMessage('error', 'Connection error: ' + error.message);
+    } finally {
+        if (sendBtn) sendBtn.disabled = false;
     }
 });
 
@@ -400,6 +514,7 @@ function addTypingIndicator() {
                     <div class="typing-indicator">
                         <span></span><span></span><span></span>
                     </div>
+                    <div class="typing-status small text-muted mt-1" dir="auto" style="display:none;"></div>
                 </div>
             </div>
         </div>

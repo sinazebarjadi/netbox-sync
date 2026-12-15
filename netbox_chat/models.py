@@ -74,14 +74,17 @@ class UserAIConfig(models.Model):
     )
     model = models.CharField(
         max_length=100,
-        default='aion/auto',
+        default='deepseek/DeepSeek-V4.1-Flash-1017',
         choices=[
-            ('aion/auto', 'Aion Auto (Recommended)'),
+            ('deepseek/DeepSeek-V4.1-Flash-1017', 'DeepSeek V4.1 Flash (Fast, Recommended)'),
+            ('zai/glm-5.3-flash', 'GLM 5.3 Flash (Fast)'),
+            ('minimax/MiniMax-M2.7-highspeed', 'MiniMax M2.7 Highspeed (Fast)'),
             ('kimi/kimi-k3', 'Kimi K3'),
-            ('kimi/kimi-k3.1-pro', 'Kimi K3.1 Pro'),
+            ('aion/auto', 'Aion Auto'),
             ('zai/glm-5.3', 'GLM 5.3'),
             ('deepseek/DeepSeek-V4-Pro', 'DeepSeek V4 Pro'),
             ('qwen/Qwen3.8-Max', 'Qwen 3.8 Max'),
+            ('kimi/kimi-k3.1-pro', 'Kimi K3.1 Pro'),
         ]
     )
     created_at = models.DateTimeField(auto_now_add=True)

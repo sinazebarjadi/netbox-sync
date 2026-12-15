@@ -1,15 +1,29 @@
-from django.http import JsonResponse
+from django.http import JsonResponse, StreamingHttpResponse
 from django.views.decorators.http import require_http_methods
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
 import json
 import logging
+import re
+import time
 import requests
 
 from .models import UserAIConfig
 from .skills_prompt import get_system_prompt
+from .utils import (StreamAccumulator, parse_sse_line, parse_tool_arguments,
+                    interface_name_variants)
 
 logger = logging.getLogger('netbox_chat')
+
+# Keep context small so each AI round stays fast.
+_HISTORY_LIMIT = 10
+_HISTORY_CONTENT_MAX = 1200
+_MAX_TOOL_ROUNDS = 5
+# Reuse one HTTP connection pool for the provider instead of a new TLS
+# handshake on every round.
+_HTTP = requests.Session()
+# A message that is only an identifier (serial, asset tag, IP, host name).
+_BARE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]{2,63}$")
 
 
 def _snapp_headers(api_key):
@@ -28,13 +42,13 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_get_device",
-            "description": "Get full details of a device by name, serial, or IP",
+            "description": "Get full details of a device by name, serial, asset tag, inventory-item/module serial, or IP",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "identifier": {
                         "type": "string",
-                        "description": "Device name, serial number, or IP address"
+                        "description": "Device name, serial number, asset tag, component serial, or IP address"
                     }
                 },
                 "required": ["identifier"]
@@ -45,11 +59,14 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_search_devices",
-            "description": "Search devices by name, serial, or model substring",
+            "description": ("Search devices by name, serial, asset tag, model substring, "
+                            "or inventory-item/module serial; optional site/role filters"),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "site": {"type": "string", "description": "Optional site name filter"},
+                    "role": {"type": "string", "description": "Optional role slug/name filter"},
                     "limit": {"type": "integer", "default": 10}
                 },
                 "required": ["query"]
@@ -197,7 +214,7 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_site_full",
-            "description": "Get complete site context including racks, devices, prefixes",
+            "description": "Get site summary: status, racks, device counts by role, and prefixes",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -211,14 +228,15 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_device_by_role",
-            "description": "List devices filtered by role slug (lowercase-with-hyphens, e.g. server, camera, access-point)",
+            "description": ("List devices filtered by role (slug or name) and/or site; "
+                            "omit role to list every device at a site"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "role": {"type": "string", "description": "Role slug like server, camera, access-point"},
-                    "site": {"type": "string", "description": "Optional site filter"}
-                },
-                "required": ["role"]
+                    "role": {"type": "string", "description": "Role slug or name like server, switch, camera, access-point (optional if site or rack is given)"},
+                    "site": {"type": "string", "description": "Optional site filter"},
+                    "rack": {"type": "string", "description": "Optional rack name filter"}
+                }
             }
         }
     },
@@ -230,7 +248,7 @@ NETBOX_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "identifier": {"type": "string", "description": "Device name, serial, asset tag, or IP"}
+                    "identifier": {"type": "string", "description": "Device name, serial, asset tag, component serial, or IP"}
                 },
                 "required": ["identifier"]
             }
@@ -240,7 +258,7 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_rack_full",
-            "description": "Get complete rack context in one call: devices, power feeds, and cables",
+            "description": "Get complete rack context in one call: devices and power feeds",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -285,7 +303,7 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_trace_cable",
-            "description": "Trace the cable from a device interface to the connected remote device/interface",
+            "description": "Trace the cable from a device interface to the connected remote device/interface (short or long interface names accepted)",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -398,7 +416,7 @@ NETBOX_TOOLS = [
         "type": "function",
         "function": {
             "name": "netbox_search_vms",
-            "description": "Search virtual machines by name, IP, or guest-OS substring",
+            "description": "Search virtual machines by name, platform, comments, or IP substring",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -456,6 +474,63 @@ class NetBoxChatAPI:
         except Exception as e:
             return {"error": f"{type(e).__name__}: {e}"}
 
+    def _component_matches(self, query, limit=8):
+        """Find devices via inventory-item/module serial, asset tag, or name.
+
+        Component serials (disks, NICs, modules) live on InventoryItem/Module,
+        not on Device, so a device-only search misses them.
+        """
+        from dcim.models import InventoryItem, Module
+        from django.db.models import Q
+        q = (query or "").strip()
+        if len(q) < 3:
+            return []
+        out, seen = [], set()
+
+        def _add(obj, kind):
+            dev = getattr(obj, "device", None)
+            if dev is None or dev.pk in seen:
+                return
+            seen.add(dev.pk)
+            comp = getattr(obj, "name", None) or str(getattr(obj, "module_type", None) or "")
+            out.append({
+                "device": dev.name,
+                "site": str(dev.site) if dev.site else None,
+                "component_type": kind,
+                "component": comp[:120],
+                "serial": getattr(obj, "serial", None),
+            })
+
+        try:
+            items = self._qs(InventoryItem).filter(
+                Q(serial__icontains=q) | Q(asset_tag__icontains=q) |
+                Q(name__icontains=q)
+            ).select_related("device", "device__site")[:limit]
+            for it in items:
+                _add(it, "inventory_item")
+        except Exception as e:
+            logger.debug(f"inventory component search failed: {e}")
+        try:
+            mods = self._qs(Module).filter(
+                Q(serial__icontains=q) | Q(asset_tag__icontains=q)
+            ).select_related("device", "device__site")[:limit]
+            for mod in mods:
+                _add(mod, "module")
+        except Exception as e:
+            logger.debug(f"module component search failed: {e}")
+        return out
+
+    def _devices_for_components(self, matches, limit=10):
+        from dcim.models import Device
+        names = []
+        for m in matches:
+            if m["device"] not in names:
+                names.append(m["device"])
+        if not names:
+            return []
+        return list(self._qs(Device).select_related("site", "role", "device_type")
+                    .filter(name__in=names)[:limit])
+
     def _tool_netbox_get_device(self, identifier, **kw):
         from dcim.models import Device
         qs = self._qs(Device).select_related('site', 'role', 'device_type', 'device_type__manufacturer')
@@ -471,47 +546,67 @@ class NetBoxChatAPI:
                 'assigned_object_type').first()
             if ip and ip.assigned_object:
                 device = getattr(ip.assigned_object, 'device', None)
+        component_matches = []
+        if not device:
+            component_matches = self._component_matches(identifier)
+            for d in self._devices_for_components(component_matches):
+                device = d
+                break
         if not device:
             return {"error": f"Device not found: {identifier}"}
-        return {
-            "name": device.name,
-            "site": str(device.site),
-            "role": str(device.role) if device.role else None,
-            "device_type": str(device.device_type),
-            "manufacturer": str(device.device_type.manufacturer),
-            "serial": device.serial,
-            "asset_tag": device.asset_tag,
-            "status": device.get_status_display(),
-            "position": device.position,
-            "rack": str(device.rack) if device.rack else None,
-            "primary_ip4": str(device.primary_ip4) if device.primary_ip4 else None,
-            "primary_ip6": str(device.primary_ip6) if device.primary_ip6 else None,
-            "comments": device.comments[:500] if device.comments else None,
-        }
+        result = self._device_card(device)
+        if component_matches:
+            result["component_matches"] = component_matches
+        return result
 
-    def _tool_netbox_search_devices(self, query, limit=10, **kw):
+    def _tool_netbox_search_devices(self, query, limit=10, site=None, role=None, **kw):
         from dcim.models import Device
         from django.db.models import Q
-        qs = self._qs(Device).select_related('site', 'role', 'device_type').filter(
+        try:
+            limit = max(1, min(int(limit or 10), 100))
+        except Exception:
+            limit = 10
+        qs = self._qs(Device).select_related('site', 'role', 'device_type')
+        qs = qs.filter(
             Q(name__icontains=query) | Q(serial__icontains=query) |
             Q(asset_tag__icontains=query) |
             Q(device_type__model__icontains=query)
-        )[:int(limit)]
-        return {"count": qs.count(), "devices": [
-            {"name": d.name, "site": str(d.site), "role": str(d.role) if d.role else None,
-             "type": str(d.device_type), "serial": d.serial, "asset_tag": d.asset_tag,
-             "status": d.get_status_display()}
-            for d in qs
-        ]}
+        )
+        if site:
+            qs = qs.filter(site__name__icontains=site)
+        if role:
+            qs = qs.filter(Q(role__slug__iexact=role) | Q(role__name__iexact=role))
+        total = qs.count()
+        devices = list(qs[:limit])
+        component_matches = []
+        if total == 0:
+            component_matches = self._component_matches(query)
+            extra = self._devices_for_components(component_matches, limit=limit)
+            listed = {d.pk for d in devices}
+            devices.extend(d for d in extra if d.pk not in listed)
+        result = {
+            "count": total if total else len(devices),
+            "showing": len(devices),
+            "devices": [
+                {"name": d.name, "site": str(d.site), "role": str(d.role) if d.role else None,
+                 "type": str(d.device_type), "serial": d.serial, "asset_tag": d.asset_tag,
+                 "status": d.get_status_display()}
+                for d in devices
+            ],
+        }
+        if component_matches:
+            result["component_matches"] = component_matches
+        return result
 
     def _tool_netbox_list_racks(self, site=None, **kw):
         from dcim.models import Rack
-        qs = self._qs(Rack).select_related('site')
+        from django.db.models import Count
+        qs = self._qs(Rack).select_related('site').annotate(_device_count=Count('devices'))
         if site:
             qs = qs.filter(site__name__icontains=site)
         return {"count": qs.count(), "racks": [
             {"name": r.name, "site": str(r.site), "u_height": r.u_height,
-             "devices": getattr(r, 'device_count', None) if hasattr(r, 'device_count') else None}
+             "devices": getattr(r, '_device_count', None)}
             for r in qs[:100]
         ]}
 
@@ -527,9 +622,10 @@ class NetBoxChatAPI:
             "rack": rack_obj.name, "site": str(rack_obj.site),
             "u_height": rack_obj.u_height, "device_count": devices.count(),
             "devices": [
-                {"name": d.name, "position": d.position, "face": d.face,
+                {"name": d.name, "position": d.position,
+                 "face": (d.get_face_display() if hasattr(d, 'get_face_display') else None) or None,
                  "role": str(d.role) if d.role else None, "type": str(d.device_type),
-                 "status": d.get_status_display()}
+                 "serial": d.serial, "status": d.get_status_display()}
                 for d in devices
             ],
         }
@@ -613,39 +709,54 @@ class NetBoxChatAPI:
         }
 
     def _tool_netbox_device_neighbors(self, device, **kw):
-        from dcim.models import Device, Cable
+        from dcim.models import Device, Interface
         dev = self._qs(Device).filter(name__iexact=device).first() \
             or self._qs(Device).filter(name__icontains=device).first()
         if not dev:
             return {"error": f"Device not found: {device}"}
         neighbors = []
-        for iface in dev.interfaces.all():
-            cable = getattr(iface, 'cable', None)
-            if cable:
-                for term in cable.b_terminations.all() + cable.a_terminations.all():
-                    peer_dev = getattr(term, 'device', None)
-                    if peer_dev and peer_dev.pk != dev.pk:
-                        neighbors.append({
-                            "local_interface": iface.name,
-                            "remote_device": peer_dev.name,
-                            "remote_interface": str(term),
-                            "cable": str(cable),
-                        })
-        return {"device": dev.name, "neighbors": neighbors[:50]}
+        seen = set()
+        ifaces = self._qs(Interface).filter(device=dev).exclude(
+            cable__isnull=True).select_related('cable')[:200]
+        for iface in ifaces:
+            cable = iface.cable
+            for term in cable.terminations.all():
+                peer_dev = getattr(term, '_device', None)
+                if peer_dev is None:
+                    termination = getattr(term, 'termination', None)
+                    peer_dev = getattr(termination, 'device', None)
+                if not peer_dev or peer_dev.pk == dev.pk:
+                    continue
+                termination = getattr(term, 'termination', None)
+                key = (iface.pk, cable.pk)
+                if key in seen:
+                    continue
+                seen.add(key)
+                neighbors.append({
+                    "local_interface": iface.name,
+                    "remote_device": peer_dev.name,
+                    "remote_interface": getattr(termination, 'name', None) or str(termination),
+                    "cable": cable.pk,
+                    "description": (cable.description or '')[:120],
+                })
+        return {"device": dev.name, "neighbors": neighbors[:80]}
 
     def _tool_netbox_interface_details(self, device, **kw):
-        from dcim.models import Device
+        from dcim.models import Device, Interface
         dev = self._qs(Device).filter(name__iexact=device).first() \
             or self._qs(Device).filter(name__icontains=device).first()
         if not dev:
             return {"error": f"Device not found: {device}"}
+        qs = self._qs(Interface).filter(device=dev).prefetch_related('ip_addresses')
+        total = qs.count()
         return {
             "device": dev.name,
+            "interface_count": total,
             "interfaces": [
                 {"name": i.name, "type": i.get_type_display() if i.type else None,
                  "enabled": i.enabled, "description": (i.description or '')[:100],
                  "ips": [str(ip.address) for ip in i.ip_addresses.all()]}
-                for i in dev.interfaces.all()[:100]
+                for i in qs[:200]
             ],
         }
 
@@ -655,49 +766,111 @@ class NetBoxChatAPI:
         if not pfx:
             return {"error": f"Prefix not found: {prefix}"}
         ips = self._qs(IPAddress).filter(address__net_contained_or_equal=str(pfx.prefix))
-        utilization = getattr(pfx, 'get_utilization', lambda: None)
         return {
             "prefix": str(pfx.prefix),
-            "vlan": str(pfx.vlan) if pfx.vlan else None,
+            "vlan": str(pfx.vlan) if getattr(pfx, 'vlan', None) else None,
             "vrf": str(pfx.vrf) if pfx.vrf else None,
-            "site": str(pfx.site) if pfx.site else None,
+            "site": self._prefix_site_name(pfx),
             "status": pfx.get_status_display(),
             "description": (pfx.description or '')[:200],
             "used_ips": ips.count(),
             "sample_ips": [str(i.address) for i in ips[:20]],
         }
 
+    def _prefix_site_name(self, prefix):
+        """Site name for a Prefix across NetBox versions (4.4 uses scope/_site)."""
+        site = getattr(prefix, '_site', None)
+        if site is not None:
+            return str(site)
+        scope = getattr(prefix, 'scope', None)
+        if scope is not None and not hasattr(scope, 'all'):
+            return str(scope)
+        return None
+
+    def _prefix_qs_for_site(self, site_obj):
+        from ipam.models import Prefix
+        qs = self._qs(Prefix)
+        for lookup in ('_site', 'site'):
+            try:
+                return qs.filter(**{lookup: site_obj})
+            except Exception:
+                continue
+        return qs.none()
+
+    def _prefix_qs_for_site_name(self, qs, site_name):
+        for lookup in ('_site', 'site'):
+            try:
+                return qs.filter(**{f'{lookup}__name__icontains': site_name})
+            except Exception:
+                continue
+        return qs.none()
+
     def _tool_netbox_site_full(self, site, **kw):
         from dcim.models import Site, Rack, Device
+        from django.db.models import Count
         s = self._qs(Site).filter(name__iexact=site).first() \
             or self._qs(Site).filter(name__icontains=site).first()
         if not s:
             return {"error": f"Site not found: {site}"}
         racks = self._qs(Rack).filter(site=s)
         devices = self._qs(Device).filter(site=s)
+        role_rows = (devices.values('role__name')
+                     .annotate(c=Count('id')).order_by('-c'))
+        pfx_qs = self._prefix_qs_for_site(s)
         return {
             "name": s.name, "slug": s.slug, "status": s.get_status_display(),
             "region": str(s.region) if s.region else None,
             "description": (s.description or '')[:200],
-            "rack_count": racks.count(), "device_count": devices.count(),
+            "rack_count": racks.count(),
             "racks": [r.name for r in racks[:50]],
+            "device_count": devices.count(),
+            "devices_by_role": [
+                {"role": row['role__name'] or "Unknown", "count": row['c']}
+                for row in role_rows
+            ],
+            "prefix_count": pfx_qs.count(),
+            "prefixes": [str(p.prefix) for p in pfx_qs[:30]],
         }
 
-    def _tool_netbox_device_by_role(self, role, site=None, **kw):
+    def _tool_netbox_device_by_role(self, role=None, site=None, rack=None, **kw):
         from dcim.models import Device
-        qs = self._qs(Device).select_related('site', 'role').filter(role__slug=role)
+        from django.db.models import Q
+        if not (role or site or rack):
+            return {"error": "Provide role and/or site (or rack) to list devices"}
+        qs = self._qs(Device).select_related(
+            'site', 'role', 'device_type', 'rack', 'primary_ip4')
+        if role:
+            role_s = str(role).strip()
+            qs = qs.filter(Q(role__slug__iexact=role_s) | Q(role__name__iexact=role_s))
         if site:
             qs = qs.filter(site__name__icontains=site)
-        return {"count": qs.count(), "devices": [
-            {"name": d.name, "site": str(d.site), "status": d.get_status_display()}
-            for d in qs[:100]
-        ]}
+        if rack:
+            qs = qs.filter(rack__name__iexact=rack)
+        total = qs.count()
+        devices = list(qs[:100])
+        result = {
+            "count": total,
+            "showing": len(devices),
+            "devices": [
+                {"name": d.name, "site": str(d.site),
+                 "role": str(d.role) if d.role else None,
+                 "model": str(d.device_type), "serial": d.serial,
+                 "rack": str(d.rack) if d.rack else None, "position": d.position,
+                 "primary_ip4": str(d.primary_ip4) if d.primary_ip4 else None,
+                 "status": d.get_status_display()}
+                for d in devices
+            ],
+        }
+        if role and total == 0:
+            result["note"] = (f"No devices with role '{role}'"
+                              + (f" at site '{site}'" if site else ""))
+        return result
 
     # ------------------------------------------------------------------
     # Composite tools
     # ------------------------------------------------------------------
     def _resolve_device(self, identifier):
-        """Find a device by name/serial/asset_tag/IP. Returns Device or None."""
+        """Find a device by name/serial/asset_tag/IP/component serial. Returns Device or None."""
         from dcim.models import Device
         qs = self._qs(Device).select_related('site', 'role', 'device_type', 'device_type__manufacturer')
         device = qs.filter(name__iexact=identifier).first() \
@@ -711,6 +884,11 @@ class NetBoxChatAPI:
             ip = self._qs(IPAddress).filter(address__istartswith=identifier).first()
             if ip and ip.assigned_object:
                 device = getattr(ip.assigned_object, 'device', None)
+        if not device:
+            component_matches = self._component_matches(identifier)
+            for d in self._devices_for_components(component_matches):
+                device = d
+                break
         return device
 
     def _device_card(self, device):
@@ -730,21 +908,23 @@ class NetBoxChatAPI:
             "comments": device.comments[:500] if device.comments else None,
         }
 
-    def _device_interfaces(self, device):
+    def _device_interfaces(self, device, limit=150):
         from dcim.models import Interface
-        ifaces = self._qs(Interface).filter(device=device)
+        qs = self._qs(Interface).filter(device=device).prefetch_related('ip_addresses')
+        total = qs.count()
         out = []
-        for i in ifaces:
+        for i in qs[:limit]:
             ips = [str(ip.address) for ip in i.ip_addresses.all()]
+            mac = getattr(i, 'mac_address', None)
             out.append({
                 "name": i.name,
                 "type": i.type,
                 "enabled": i.enabled,
-                "mac": str(i.mac_address) if i.mac_address else None,
+                "mac": str(mac) if mac else None,
                 "ips": ips,
                 "description": (i.description or '')[:100],
             })
-        return out
+        return out, total
 
     def _cable_end_label(self, term):
         """Human label for one CableTermination: 'Device:iface' or fallback."""
@@ -770,6 +950,7 @@ class NetBoxChatAPI:
                 "b_end": ends[1] if len(ends) > 1 else "?",
                 "type": c.get_type_display() if c.type else None,
                 "status": c.get_status_display(),
+                "description": (c.description or '')[:120],
             })
         return out
 
@@ -790,7 +971,9 @@ class NetBoxChatAPI:
         if not device:
             return {"error": f"Device not found: {identifier}"}
         result = self._device_card(device)
-        result["interfaces"] = self._device_interfaces(device)
+        interfaces, iface_total = self._device_interfaces(device)
+        result["interface_count"] = iface_total
+        result["interfaces"] = interfaces
         result["cables"] = self._device_cables(device)
         result["power"] = self._device_power_ports(device)
         return result
@@ -837,16 +1020,25 @@ class NetBoxChatAPI:
         assigned = addr.assigned_object
         if assigned is not None:
             device = getattr(assigned, 'device', None)
+            vm = getattr(assigned, 'virtual_machine', None)
             result["interface"] = getattr(assigned, 'name', None)
             if device:
                 result["device"] = {"name": device.name, "site": str(device.site),
                                     "model": str(device.device_type)}
-        prefix = self._qs(Prefix).filter(prefix__net_contains_or_equals=str(addr.address.ip)).order_by('-prefix__prefix_length').first()
-        if prefix:
+            elif vm:
+                result["virtual_machine"] = {"name": vm.name, "site": str(vm.site) if vm.site else None}
+        candidates = list(self._qs(Prefix).filter(
+            prefix__net_contains_or_equals=str(addr.address.ip)).select_related('vlan', '_site'))
+        if candidates:
+            try:
+                prefix = max(candidates, key=lambda p: p.prefix.prefixlen)
+            except Exception:
+                prefix = candidates[0]
             result["prefix"] = str(prefix.prefix)
-            result["site"] = str(prefix.site) if prefix.site else None
-            if prefix.vlan:
-                result["vlan"] = {"vid": prefix.vlan.vid, "name": prefix.vlan.name}
+            result["site"] = self._prefix_site_name(prefix)
+            vlan = getattr(prefix, 'vlan', None)
+            if vlan:
+                result["vlan"] = {"vid": vlan.vid, "name": vlan.name}
         return result
 
     def _tool_netbox_list_cables(self, rack=None, device=None, site=None, limit=50, **kw):
@@ -872,31 +1064,65 @@ class NetBoxChatAPI:
                 "b_end": ends[1] if len(ends) > 1 else "?",
                 "type": c.get_type_display() if c.type else None,
                 "status": c.get_status_display(),
+                "description": (c.description or '')[:120],
             })
             if len(out) >= int(limit):
                 break
         return {"count": len(out), "cables": out}
 
-    def _tool_netbox_trace_cable(self, device, interface, **kw):
+    def _find_interface(self, device, interface):
         from dcim.models import Interface
-        iface = self._qs(Interface).filter(device__name__iexact=device, name__iexact=interface).first()
+        qs = self._qs(Interface).filter(device=device)
+        iface = qs.filter(name__iexact=(interface or "").strip()).first()
+        if iface:
+            return iface
+        variants = interface_name_variants(interface)
+        if variants:
+            iface = qs.filter(name__in=variants).first()
+            if iface:
+                return iface
+        return qs.filter(name__icontains=(interface or "").strip()).first()
+
+    def _tool_netbox_trace_cable(self, device, interface, **kw):
+        from dcim.models import Device, Interface, Cable
+        dev = self._qs(Device).filter(name__iexact=device).first() \
+            or self._qs(Device).filter(name__icontains=device).first()
+        if not dev:
+            return {"error": f"Device not found: {device}"}
+        iface = self._find_interface(dev, interface)
         if not iface:
             return {"error": f"Interface not found: {device}:{interface}"}
         path = iface.trace()
         if not path:
-            return {"device": device, "interface": interface, "cable": None,
+            return {"device": dev.name, "interface": iface.name, "path": [],
                     "remote": None, "note": "No cable connected"}
         hops = []
         remote = None
         for segment in path:
-            for item in segment:
-                if hasattr(item, 'pk') and item.__class__.__name__ == 'Cable':
-                    hops.append({"cable_id": item.pk, "status": item.get_status_display()})
-                elif hasattr(item, 'device') and item.device is not None:
-                    d = item.device
-                    if not (d.name.lower() == device.lower() and item.name.lower() == interface.lower()):
-                        remote = {"device": d.name, "interface": item.name, "site": str(d.site)}
-        return {"device": device, "interface": interface, "path": hops, "remote": remote}
+            groups = segment if isinstance(segment, (list, tuple)) else [segment]
+            for group in groups:
+                items = group if isinstance(group, (list, tuple)) else [group]
+                for item in items:
+                    if isinstance(item, Cable):
+                        hops.append({"cable_id": item.pk,
+                                     "status": item.get_status_display(),
+                                     "description": (item.description or '')[:120]})
+                    elif isinstance(item, Interface):
+                        if item.pk == iface.pk:
+                            continue
+                        peer_dev = getattr(item, 'device', None)
+                        remote = {
+                            "device": peer_dev.name if peer_dev else None,
+                            "interface": item.name,
+                            "site": str(peer_dev.site) if getattr(peer_dev, 'site', None) else None,
+                        }
+                    elif hasattr(item, 'device') and getattr(item, 'device', None) is not None:
+                        if getattr(item, 'pk', None) != iface.pk:
+                            peer_dev = item.device
+                            remote = {"device": peer_dev.name,
+                                      "interface": getattr(item, 'name', str(item)),
+                                      "site": str(peer_dev.site) if getattr(peer_dev, 'site', None) else None}
+        return {"device": dev.name, "interface": iface.name, "path": hops, "remote": remote}
 
     def _tool_netbox_device_power(self, device, **kw):
         d = self._resolve_device(device)
@@ -919,14 +1145,17 @@ class NetBoxChatAPI:
         from ipam.models import Prefix
         qs = self._qs(Prefix).select_related('vrf', 'vlan', '_site')
         if site:
-            qs = qs.filter(_site__name__icontains=site)
+            qs = self._prefix_qs_for_site_name(qs, site)
         if vrf:
             qs = qs.filter(vrf__name__icontains=vrf)
         if vlan:
-            qs = qs.filter(vlan__vid=int(vlan))
+            try:
+                qs = qs.filter(vlan__vid=int(vlan))
+            except (TypeError, ValueError):
+                return {"error": f"VLAN must be a number: {vlan}"}
         prefixes = list(qs[:int(limit)])
         return {"count": len(prefixes), "prefixes": [
-            {"prefix": str(p.prefix), "site": str(p.site) if p.site else None,
+            {"prefix": str(p.prefix), "site": self._prefix_site_name(p),
              "vrf": str(p.vrf) if p.vrf else None,
              "vlan": p.vlan.vid if p.vlan else None,
              "status": p.get_status_display(),
@@ -1029,13 +1258,19 @@ class NetBoxChatAPI:
     def _tool_netbox_search_vms(self, query, limit=10, **kw):
         from virtualization.models import VirtualMachine
         from django.db.models import Q
+        try:
+            limit = max(1, min(int(limit or 10), 100))
+        except Exception:
+            limit = 10
         qs = self._qs(VirtualMachine).select_related('site', 'cluster', 'platform').filter(
             Q(name__icontains=query) |
             Q(platform__name__icontains=query) |
-            Q(comments__icontains=query)
-        )[:int(limit)]
-        vms = list(qs)
-        return {"count": len(vms), "vms": [
+            Q(comments__icontains=query) |
+            Q(primary_ip4__address__icontains=query)
+        )
+        total = qs.count()
+        vms = list(qs[:limit])
+        return {"count": total, "showing": len(vms), "vms": [
             {"name": v.name, "site": str(v.site) if v.site else None,
              "cluster": str(v.cluster) if v.cluster else None,
              "status": v.get_status_display(),
@@ -1059,150 +1294,199 @@ class NetBoxChatAPI:
             session.save(update_fields=['updated_at'])
         return msg
 
-    def _get_history(self, session=None, limit=20):
-        """Get recent chat history for context, scoped to a session."""
+    def _get_history(self, session=None, limit=_HISTORY_LIMIT):
+        """Get recent chat history for context, scoped to a session.
+
+        Long assistant answers are truncated: keeping 20 full (multi-KB) table
+        answers in context made every new question slower without helping.
+        """
         from .models import ChatMessage
-        qs = ChatMessage.objects.filter(user=self.user)
+        qs = ChatMessage.objects.filter(user=self.user, role__in=('user', 'assistant'))
         if session is not None:
             qs = qs.filter(session=session)
-        messages = qs.order_by('-created_at')[:limit]
-        return [
-            {"role": m.role, "content": m.content}
-            for m in reversed(messages)
-        ]
+        messages = list(qs.order_by('-created_at')[:limit])
+        out = []
+        for m in reversed(messages):
+            content = m.content or ""
+            if len(content) > _HISTORY_CONTENT_MAX:
+                content = content[:_HISTORY_CONTENT_MAX] + " …"
+            out.append({"role": m.role, "content": content})
+        return out
+
+    # ------------------------------------------------------------------
+    # AI request helpers
+    # ------------------------------------------------------------------
+    def _chat_prepare(self, message, session=None, history=None):
+        """Create/resolve the session, build messages, save the user message.
+
+        For a bare identifier message (e.g. ``node-01``, ``12345678``,
+        ``10.0.0.1``) the device lookup is executed up front and injected
+        as a tool result. That guarantees the lookup really happens (models
+        sometimes answer "not found" without calling a tool) and lets the
+        model answer in a single AI round instead of two.
+        """
+        if session is None:
+            from .models import ChatSession
+            session = ChatSession.objects.create(
+                user=self.user, title=message[:60]
+            )
+        messages = [{"role": "system", "content": get_system_prompt()}]
+        if history is None:
+            history = self._get_history(session=session, limit=_HISTORY_LIMIT)
+        messages.extend(history)
+        messages.append({"role": "user", "content": message})
+        self._save_message("user", message, session=session)
+
+        tool_results, tool_calls_trace, tool_cache = [], [], {}
+        token = (message or "").strip()
+        if _BARE_ID_RE.match(token):
+            result = self.execute_tool("netbox_get_device", {"identifier": token})
+            call_id = "prefetch_get_device"
+            messages.append({
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": call_id, "type": "function",
+                                "function": {"name": "netbox_get_device",
+                                             "arguments": json.dumps({"identifier": token})}}],
+            })
+            tr = {"tool_call_id": call_id, "role": "tool",
+                  "content": json.dumps(result, default=self._json_safe)}
+            messages.append(tr)
+            tool_results.append(tr)
+            args = {"identifier": token}
+            tool_cache[("netbox_get_device", json.dumps(args, sort_keys=True))] = result
+            tool_calls_trace.append({"name": "netbox_get_device", "arguments": args,
+                                     "prefetch": True})
+            logger.info(f"Prefetched netbox_get_device for bare identifier: {token} "
+                        f"(found={isinstance(result, dict) and 'error' not in result})")
+        return session, messages, tool_results, tool_calls_trace, tool_cache
+
+    def _completion_payload(self, messages, allow_tools=True, stream=False):
+        payload = {
+            "model": self.config.model,
+            "messages": messages,
+            "max_tokens": 4096,
+        }
+        if allow_tools:
+            payload["tools"] = self.get_tools()
+            payload["tool_choice"] = "auto"
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    def _assistant_tool_message(self, msg, tool_calls):
+        """Clean assistant message for the next round (only standard fields)."""
+        return {
+            "role": "assistant",
+            "content": (msg.get("content") or ""),
+            "tool_calls": [
+                {"id": tc.get("id") or f"call_{i}", "type": "function",
+                 "function": {"name": tc["function"]["name"],
+                              "arguments": tc["function"].get("arguments") or "{}"}}
+                for i, tc in enumerate(tool_calls)
+            ],
+        }
+
+    def _execute_tool_call(self, tool_call, cache=None):
+        """Execute one tool call; returns (result, log entry). Dedupes repeats."""
+        fn = tool_call.get("function") or {}
+        name = fn.get("name") or ""
+        args = parse_tool_arguments(fn.get("arguments"))
+        key = (name, json.dumps(args, sort_keys=True, default=str))
+        if cache is not None and key in cache:
+            logger.info(f"Reusing identical tool result: {name} {args}")
+            return cache[key], {"name": name, "arguments": args, "cached": True}
+        logger.info(f"Executing tool: {name} with args: {args}")
+        result = self.execute_tool(name, args)
+        logger.info(f"Tool result: {str(result)[:200]}")
+        if cache is not None:
+            cache[key] = result
+        return result, {"name": name, "arguments": args}
+
+    def _fallback_content(self, tool_results):
+        """Human-readable reply built from tool results when the model is empty."""
+        if not tool_results:
+            return ("پاسخی از سرویس هوش مصنوعی دریافت نشد. لطفاً دوباره تلاش کنید.\n"
+                    "No response from the AI service.")
+        tool_outputs = []
+        for tr in tool_results:
+            try:
+                data = json.loads(tr["content"])
+                if isinstance(data, dict) and "error" in data:
+                    tool_outputs.append(f"Error: {data['error']}")
+                else:
+                    tool_outputs.append(f"```json\n{json.dumps(data, indent=2, ensure_ascii=False)}\n```")
+            except Exception:
+                tool_outputs.append((tr.get("content") or "")[:500])
+        if len(tool_results) == 1:
+            try:
+                result_data = json.loads(tool_results[0]["content"])
+            except Exception:
+                result_data = {}
+            if isinstance(result_data, dict) and "error" in result_data:
+                return f"متأسفانه اطلاعاتی پیدا نشد: {result_data['error']}"
+            return ("نتایج جستجو:\n```json\n"
+                    f"{json.dumps(result_data, indent=2, ensure_ascii=False)}\n```")
+        return "نتایج:\n" + "\n---\n".join(tool_outputs)
 
     def chat(self, message, session=None, history=None):
-        """Send chat message to Snapp AI with tool calling and history."""
+        """Send chat message to Snapp AI with multi-round tool calling."""
         if not self.config.has_api_key:
             return {"error": "API key not configured"}
 
         logger.info(f"Chat request from {self.user.username} (session={getattr(session, 'id', None)}): {message[:100]}")
-
-        # Auto-create a session if none was given
-        if session is None:
-            from .models import ChatSession
-            session = ChatSession.objects.create(
-                user=self.user,
-                title=message[:60]
-            )
-
-        # Build messages with history
-        messages = [{"role": "system", "content": get_system_prompt()}]
-
-        # Use provided history or load from DB
-        if history is None:
-            history = self._get_history(session=session, limit=20)
-        messages.extend(history)
-
-        messages.append({"role": "user", "content": message})
-
-        # Save user message
-        self._save_message("user", message, session=session)
+        session, messages, tool_results, tool_calls_trace, tool_cache = \
+            self._chat_prepare(message, session=session, history=history)
 
         try:
-            logger.info("Sending request to Snapp AI...")
-            response = requests.post(
-                f"{self.base_url}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.config.api_key}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": self.config.model,
-                    "messages": messages,
-                    "tools": self.get_tools(),
-                    "tool_choice": "auto",
-                    "max_tokens": 4096
-                },
-                timeout=90
-            )
-            logger.info(f"Snapp AI response: {response.status_code}")
-
-            if response.status_code != 200:
-                logger.error(f"AI API error: {response.status_code} - {response.text[:200]}")
-                return {"error": f"AI API error: {response.status_code} - {response.text[:200]}"}
-
-            data = response.json()
-            assistant_message = data["choices"][0]["message"]
-            logger.info(f"Assistant message: {assistant_message}")
-
-            # Check for tool calls
-            if assistant_message.get("tool_calls"):
-                tool_results = []
-                for tool_call in assistant_message["tool_calls"]:
-                    tool_name = tool_call["function"]["name"]
-                    arguments = json.loads(tool_call["function"]["arguments"])
-                    logger.info(f"Executing tool: {tool_name} with args: {arguments}")
-                    result = self.execute_tool(tool_name, arguments)
-                    logger.info(f"Tool result: {str(result)[:200]}")
-                    tool_results.append({
-                        "tool_call_id": tool_call["id"],
-                        "role": "tool",
-                        "content": json.dumps(result)
-                    })
-
-                # Send tool results back
-                messages.append(assistant_message)
-                messages.extend(tool_results)
-
-                logger.info("Sending tool results back to AI...")
-                # Get final response
-                response2 = requests.post(
+            rounds = 0
+            final_content = ""
+            while True:
+                allow_tools = rounds < _MAX_TOOL_ROUNDS
+                payload = self._completion_payload(messages, allow_tools=allow_tools)
+                logger.info("Sending request to Snapp AI...")
+                t0 = time.perf_counter()
+                response = _HTTP.post(
                     f"{self.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.config.api_key}",
-                        "Content-Type": "application/json"
-                    },
-                    json={
-                        "model": self.config.model,
-                        "messages": messages,
-                        "max_tokens": 4096
-                    },
-                    timeout=90
+                    headers=_snapp_headers(self.config.api_key),
+                    json=payload,
+                    timeout=(5, 90),
                 )
-                logger.info(f"Final response: {response2.status_code}")
+                logger.info(f"Snapp AI response: {response.status_code} "
+                            f"({time.perf_counter() - t0:.2f}s)")
+                if response.status_code != 200:
+                    logger.error(f"AI API error: {response.status_code} - {response.text[:200]}")
+                    return {"error": f"AI API error: {response.status_code} - {response.text[:200]}"}
+                data = response.json()
+                choices = data.get("choices") or [{}]
+                assistant_message = choices[0].get("message") or {}
+                logger.info(f"Assistant message: {str(assistant_message)[:500]}")
+                raw_calls = assistant_message.get("tool_calls") or []
+                if raw_calls and allow_tools:
+                    messages.append(self._assistant_tool_message(assistant_message, raw_calls))
+                    for tc in raw_calls:
+                        result, entry = self._execute_tool_call(tc, tool_cache)
+                        tool_calls_trace.append(entry)
+                        tr = {
+                            "tool_call_id": tc.get("id") or f"call_{len(tool_results)}",
+                            "role": "tool",
+                            "content": json.dumps(result, default=self._json_safe),
+                        }
+                        tool_results.append(tr)
+                        messages.append(tr)
+                    rounds += 1
+                    continue
+                final_content = (assistant_message.get("content") or "").strip()
+                break
 
-                if response2.status_code == 200:
-                    final = response2.json()
-                    final_content = final["choices"][0]["message"].get("content", "")
-                    logger.info(f"Final content: {final_content[:200]}")
+            logger.info(f"Final content: {final_content[:200]}")
+            if not final_content:
+                logger.warning("AI returned empty content, generating from tool results")
+                final_content = self._fallback_content(tool_results)
 
-                    # If AI returned empty content, generate from tool results
-                    if not final_content or not final_content.strip():
-                        logger.warning("AI returned empty content, generating from tool results")
-                        tool_outputs = []
-                        for tr in tool_results:
-                            try:
-                                data = json.loads(tr["content"])
-                                if isinstance(data, dict) and "error" in data:
-                                    tool_outputs.append(f"Error: {data['error']}")
-                                else:
-                                    tool_outputs.append(json.dumps(data, indent=2, ensure_ascii=False))
-                            except:
-                                tool_outputs.append(tr["content"][:500])
-
-                        # Build a simple response from tool data
-                        if len(tool_results) == 1:
-                            result_data = json.loads(tool_results[0]["content"])
-                            if "error" in result_data:
-                                final_content = f"متأسفانه اطلاعاتی پیدا نشد: {result_data['error']}"
-                            else:
-                                final_content = f"نتایج جستجو:\n```json\n{json.dumps(result_data, indent=2, ensure_ascii=False)}\n```"
-                        else:
-                            final_content = "نتایج:\n" + "\n---\n".join(tool_outputs)
-
-                    # Save assistant response
-                    self._save_message("assistant", final_content, tool_calls=assistant_message.get("tool_calls"), session=session)
-
-                    return {"response": final_content, "session_id": session.id, "session_title": session.title}
-                else:
-                    logger.error(f"Final response error: {response2.status_code} - {response2.text[:200]}")
-                    return {"error": f"Failed to get final response: {response2.status_code}"}
-            else:
-                # Save direct response
-                self._save_message("assistant", assistant_message["content"], session=session)
-                logger.info(f"Direct response: {assistant_message['content'][:200]}")
-                return {"response": assistant_message["content"], "session_id": session.id, "session_title": session.title}
+            self._save_message("assistant", final_content,
+                               tool_calls=tool_calls_trace or None, session=session)
+            return {"response": final_content, "session_id": session.id,
+                    "session_title": session.title}
 
         except requests.exceptions.Timeout:
             logger.error("Request to Snapp AI timed out")
@@ -1214,15 +1498,116 @@ class NetBoxChatAPI:
             logger.exception("Unexpected error in chat")
             return {"error": f"Unexpected error: {str(e)}"}
 
+    def chat_stream(self, message, session=None, history=None):
+        """Yield event dicts for one chat turn using server-sent events.
+
+        Events: status {message}, token {text}, done {response, session_id,
+        session_title}, error {error}.
+        """
+        if not self.config.has_api_key:
+            yield {"type": "error", "error": "API key not configured"}
+            return
+        logger.info(f"Chat stream from {self.user.username} (session={getattr(session, 'id', None)}): {message[:100]}")
+        call_count = 0
+        try:
+            session, messages, tool_results, tool_calls_trace, tool_cache = \
+                self._chat_prepare(message, session=session, history=history)
+        except Exception as e:
+            logger.exception("Unexpected error preparing chat")
+            yield {"type": "error", "error": f"Unexpected error: {e}"}
+            return
+        try:
+            rounds = 0
+            final_content = ""
+            while True:
+                allow_tools = rounds < _MAX_TOOL_ROUNDS
+                payload = self._completion_payload(messages, allow_tools=allow_tools,
+                                                   stream=True)
+                acc = StreamAccumulator()
+                call_count += 1
+                round_started = time.perf_counter()
+                with _HTTP.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=_snapp_headers(self.config.api_key),
+                    json=payload,
+                    timeout=(5, 90),
+                    stream=True,
+                ) as response:
+                    logger.info(f"Snapp AI stream response: {response.status_code}")
+                    logger.info(f"  round {call_count}: headers after "
+                                f"{time.perf_counter() - round_started:.2f}s")
+                    if response.status_code != 200:
+                        logger.error(f"AI API error: {response.status_code}")
+                        yield {"type": "error",
+                               "error": f"AI API error: {response.status_code}"}
+                        return
+                    for line in response.iter_lines(decode_unicode=True):
+                        chunk = parse_sse_line(line)
+                        if chunk is None:
+                            continue
+                        text = acc.feed(chunk)
+                        if text:
+                            yield {"type": "token", "text": text}
+                    logger.info(f"  round {call_count}: stream finished after "
+                                f"{time.perf_counter() - round_started:.2f}s "
+                                f"({len(acc.content)} chars)")
+
+                tool_calls = acc.tool_calls()
+                if tool_calls and allow_tools:
+                    assistant_msg = {"role": "assistant", "content": acc.content or "",
+                                     "tool_calls": tool_calls}
+                    messages.append(self._assistant_tool_message(assistant_msg, tool_calls))
+                    for tc in tool_calls:
+                        name = tc["function"]["name"]
+                        yield {"type": "status", "message": f"🔎 {name}…"}
+                        result, entry = self._execute_tool_call(tc, tool_cache)
+                        tool_calls_trace.append(entry)
+                        tr = {
+                            "tool_call_id": tc.get("id") or f"call_{len(tool_results)}",
+                            "role": "tool",
+                            "content": json.dumps(result, default=self._json_safe),
+                        }
+                        tool_results.append(tr)
+                        messages.append(tr)
+                    rounds += 1
+                    continue
+                final_content = acc.content.strip()
+                break
+
+            logger.info(f"Final content: {final_content[:200]}")
+            if not final_content:
+                logger.warning("AI returned empty content, generating from tool results")
+                final_content = self._fallback_content(tool_results)
+                yield {"type": "token", "text": final_content}
+
+            self._save_message("assistant", final_content,
+                               tool_calls=tool_calls_trace or None, session=session)
+            yield {"type": "done", "response": final_content,
+                   "session_id": session.id, "session_title": session.title}
+
+        except requests.exceptions.Timeout:
+            logger.error("Request to Snapp AI timed out")
+            yield {"type": "error", "error": "Request to AI service timed out (90s)"}
+        except requests.exceptions.ConnectionError as e:
+            logger.error(f"Connection error: {e}")
+            yield {"type": "error", "error": f"Cannot connect to AI service: {e}"}
+        except Exception as e:
+            logger.exception("Unexpected error in chat stream")
+            yield {"type": "error", "error": f"Unexpected error: {str(e)}"}
+
 
 @login_required
 @csrf_exempt
 @require_http_methods(["POST"])
 def chat_api(request):
-    """API endpoint for chat."""
+    """API endpoint for chat (JSON, or SSE events when stream=true)."""
     try:
         data = json.loads(request.body)
-        message = data.get("message", "").strip()
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    try:
+        message = (data.get("message") or "").strip()
         session_id = data.get("session_id")
 
         if not message:
@@ -1238,15 +1623,21 @@ def chat_api(request):
                 return JsonResponse({"error": "Session not found"}, status=404)
 
         api = NetBoxChatAPI(request.user)
-        result = api.chat(message, session=session)
+        if data.get("stream"):
+            def _events():
+                for event in api.chat_stream(message, session=session):
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
+            response = StreamingHttpResponse(_events(), content_type="text/event-stream")
+            response["Cache-Control"] = "no-cache"
+            response["X-Accel-Buffering"] = "no"
+            return response
+
+        result = api.chat(message, session=session)
         if "error" in result:
             return JsonResponse(result, status=400)
-
         return JsonResponse(result)
 
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "Invalid JSON"}, status=400)
     except Exception as e:
         return JsonResponse({"error": str(e)}, status=500)
 
@@ -1254,13 +1645,20 @@ def chat_api(request):
 # ---------- Session management APIs ----------
 
 def _session_dict(s):
-    last_msg = s.messages.order_by('-created_at').first()
+    cached = getattr(s, '_prefetched_objects_cache', {}) or {}
+    if 'messages' in cached:
+        msgs = list(cached['messages'])
+        last_msg = msgs[-1] if msgs else None
+        count = len(msgs)
+    else:
+        last_msg = s.messages.order_by('-created_at').first()
+        count = s.messages.count()
     return {
         "id": s.id,
         "title": s.title,
         "created_at": s.created_at.isoformat(),
         "updated_at": s.updated_at.isoformat(),
-        "message_count": s.messages.count(),
+        "message_count": count,
         "last_message": (last_msg.content[:80] if last_msg else ""),
     }
 
