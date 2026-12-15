@@ -94,6 +94,19 @@ def test_resolve_host_device_unknown_returns_none(monkeypatch):
     assert hc._resolve_host_device(nb, "ghost-99.example.com") is None
 
 
+def test_resolve_host_device_does_not_substring_match(monkeypatch):
+    """A host named by IP must never resolve to an unrelated device.
+
+    Regression: vCenter host 192.168.230.60 (not in NetBox) matched the camera
+    210235C5A3E222001923 through the old 'short name is a substring' fallback,
+    so the camera got the server's vmnic interfaces and cables.
+    """
+    nb = _patch_api(monkeypatch, FakeNB())
+    nb.dcim.devices.create({"name": "210235C5A3E222001923", "serial": "CAM1"})
+    nb.dcim.devices.create({"name": "JAE19280MNA", "serial": "SW1"})
+    assert hc._resolve_host_device(nb, "192.168.230.60") is None
+
+
 # ── interface ensure ─────────────────────────────────────────────────────────
 def test_ensure_eth_interface_creates_with_mac(monkeypatch):
     nb = _patch_api(monkeypatch, FakeNB())

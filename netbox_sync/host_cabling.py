@@ -120,21 +120,17 @@ def _resolve_host_device(api, host_name):
 
 
 def _resolve_host_device_cached(dev_by_name, host_name):
-    """As _resolve_host_device but against a prefetched name->device map."""
+    """As _resolve_host_device but against a prefetched name->device map.
+
+    Only exact (fqdn or short) case-insensitive matches are accepted. A
+    substring fallback is unsafe: a host named by IP (e.g. 192.168.230.60)
+    would match any device whose name contains '192'.
+    """
     if not host_name:
         return None
     short = host_name.split(".")[0].lower()
-    devs = list(dev_by_name.values())
-    # exact (fqdn or short) case-insensitive first
-    for dev in devs:
-        dn = (getattr(dev, "name", "") or "").lower()
-        if dn == host_name.lower() or dn == short:
-            return dev
-    # last resort: case-insensitive substring on the short name
-    for dev in devs:
-        if short in (getattr(dev, "name", "") or "").lower():
-            return dev
-    return None
+    return dev_by_name.get(host_name.lower()) or dev_by_name.get(short)
+
 
 
 # ── interface ensure ─────────────────────────────────────────────────────────

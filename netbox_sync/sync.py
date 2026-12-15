@@ -1279,7 +1279,7 @@ def _run_host_cabling_pass(collect_fn, mac_map, switch_by_ip):
 
 
 def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip, port_map_fn=None):
-    """Collect vCenter host adapters and cable host ethernet (vmnic) to Po.
+    """Collect vCenter host adapters and cable each vmnic to its switch port.
 
     Best-effort: any failure is logged and never aborts the run. Gated behind
     HOST_ETHERNET_ENABLED (which itself requires vCenter sync)."""
