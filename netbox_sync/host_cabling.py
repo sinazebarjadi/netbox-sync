@@ -56,24 +56,33 @@ def _get_switch_type(switch_info):
     return "data"
 
 
-def _rename_host_interface(api, dev_id, old_name, new_base_name):
-    """Rename a host interface (e.g. vmnic6 -> iLO, iLO-2, ...).
+def _is_port_channel(port):
+    """True for switch port-channel names (uplinks, never host access ports)."""
+    p = (port or "").strip().lower()
+    return p.startswith("po") or p.startswith("port-channel")
 
-    Finds the interface, picks a unique name starting from new_base_name,
-    updates it, and returns the new name.
-    """
-    existing = api.dcim.interfaces.get(device_id=dev_id, name=old_name)
-    if not existing:
+
+def _cdp_lookup(host_port_map, host_name, nic_name):
+    """Find the CDP port-map entry for a host NIC (fqdn or short name)."""
+    if not host_port_map or not host_name:
         return None
-    if old_name == new_base_name:
-        return new_base_name
-    # ensure unique name
-    candidate = new_base_name
+    short = host_name.split(".")[0].lower()
+    for key in ((host_name, nic_name), (short, nic_name)):
+        if key in host_port_map:
+            return host_port_map[key]
+    for (hn, vm), val in host_port_map.items():
+        if vm == nic_name and (hn or "").split(".")[0].lower() == short:
+            return val
+    return None
+
+
+def _unique_iface_name(api, dev_id, base_name):
+    """Return base_name, base_name-2, ... — the first not present on the device."""
+    candidate = base_name
     n = 2
     while api.dcim.interfaces.get(device_id=dev_id, name=candidate):
-        candidate = f"{new_base_name}-{n}"
+        candidate = f"{base_name}-{n}"
         n += 1
-    api.dcim.interfaces.update([{"id": existing.id, "name": candidate}])
     return candidate
 
 
@@ -382,38 +391,7 @@ def sync_host_cabling(host_adapters, mac_map=None, switch_by_ip=None):
     return summary
 
 
-# ── host ethernet cabling (vmnic -> ToR/Core/OOB Po) ────────────────────────
-
-def _sync_eth_cable_to_po(api, host_dev, host_iface_id, mac, mac_map, switch_by_ip, label_name=None):
-    """Cable host vmnic -> switch port-channel, via the Cisco MAC map.
-
-    Returns (cabled: bool, kind: 'data' | 'mgmt' | None).
-    """
-    mac = _norm_mac(mac)
-    if not mac or not mac_map:
-        return False, None
-    hit = mac_map.get(mac)
-    if not hit:
-        log("DEBUG", f"  host {host_dev.name}: mac {mac} not in any switch table")
-        return False, None
-    sw_ip, port, _vid = hit
-    sw = (switch_by_ip or {}).get(sw_ip)
-    if not sw:
-        log("WARN", f"  host {host_dev.name}: switch {sw_ip} has no device")
-        return False, None
-    sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port)
-    if not sw_iface:
-        log("WARN", f"  host {host_dev.name}: iface {port} not on {sw['name']}")
-        return False, None
-    kind = _get_switch_type(sw)
-    marker = HOST_MGMT_MARKER if kind == "mgmt" else HOST_ETH_MARKER
-    if label_name:
-        label = f"{label_name} <-> {sw['name']} {port}"
-    else:
-        label = f"vmnic <-> {sw['name']} {port}"
-    return _reconcile_cable(api, host_dev, host_iface_id, sw_iface.id,
-                            marker, label), kind
-
+# ── host ethernet cabling (vmnic -> ToR/Core physical access port) ──────────
 
 def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None,
                        host_port_map=None):
@@ -452,68 +430,55 @@ def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None,
                 if not speed_mb:
                     continue  # offline, no evidence
 
-                # Create/update interface (keep vmnic name unless OOB renames it)
+                # A vmnic is a data NIC by definition — never rename it to iLO.
                 iid = _ensure_host_interface(api, dev.id, nic["name"],
                                              mac=mac, kind="eth",
                                              speed_mb=speed_mb)
 
-                # Determine switch type first (mgmt/data) without creating cable
-                hit = mac_map.get(mac)
-                kind = None
-                sw_ip = None
-                port = None
-                if hit:
-                    sw_ip, port, _vid = hit
-                    sw = (switch_by_ip or {}).get(sw_ip)
-                    if sw:
-                        kind = _get_switch_type(sw)
+                # Evidence for the physical access port. vCenter CDP is
+                # authoritative; the switch MAC table is only a fallback and
+                # must be a physical port on a data switch (a host MAC seen on
+                # an OOB port-channel is flooding noise, not a host link).
+                sw_ip = port = None
+                cdp_hit = _cdp_lookup(host_port_map, host_name, nic["name"])
+                if cdp_hit:
+                    _sw_name, sw_ip, port = cdp_hit
                 else:
-                    # fallback: use vCenter CDP info
-                    cdp_hit = (host_port_map or {}).get((host_name, nic["name"]))
-                    if cdp_hit:
-                        sw_name, sw_ip, port = cdp_hit
-                        sw = (switch_by_ip or {}).get(sw_ip)
-                        if sw:
-                            kind = _get_switch_type(sw)
-                            log("DEBUG", f"  host {host_name} {nic['name']}: "
-                                         f"mac not in mac_map, using CDP -> {sw_ip} {port}")
+                    hit = (mac_map or {}).get(mac)
+                    if hit:
+                        hit_ip, hit_port, _vid = hit
+                        sw = (switch_by_ip or {}).get(hit_ip)
+                        if _is_port_channel(hit_port):
+                            log("DEBUG", f"  host {dev.name} {nic['name']}: "
+                                         f"mac {mac} seen on uplink {hit_port} — ignore")
+                        elif not sw:
+                            log("DEBUG", f"  host {dev.name} {nic['name']}: "
+                                          f"switch {hit_ip} has no device")
+                        elif _get_switch_type(sw) == "mgmt":
+                            log("DEBUG", f"  host {dev.name} {nic['name']}: "
+                                         f"mac {mac} seen on OOB {sw['name']} "
+                                         f"{hit_port} — ignore")
+                        else:
+                            sw_ip, port = hit_ip, hit_port
 
-                # OOB link -> rename interface to iLO/iLO-2 BEFORE cabling
-                final_name = nic["name"]
-                if kind == "mgmt":
-                    new_name = _rename_host_interface(api, dev.id, nic["name"], "iLO")
-                    if new_name:
-                        final_name = new_name
-                        summary["mgmt_cables"] += 1
-                    else:
-                        summary["data_cables"] += 1
-                elif kind == "data":
+                if not sw_ip:
+                    continue
+
+                sw = (switch_by_ip or {}).get(sw_ip)
+                if not sw:
+                    log("WARN", f"  host {dev.name}: switch {sw_ip} has no device")
+                    continue
+                port_short = _short_intf(port)
+                sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"],
+                                                   name=port_short)
+                if not sw_iface:
+                    log("WARN", f"  host {dev.name}: iface {port_short} "
+                                f"not on {sw['name']}")
+                    continue
+                label = f"{nic['name']} <-> {sw['name']} {port_short}"
+                if _reconcile_cable(api, dev, iid, sw_iface.id,
+                                    HOST_ETH_MARKER, label):
                     summary["data_cables"] += 1
-                else:
-                    continue  # no switch found, skip
-
-                # Now reconcile cable with the final name
-                if hit:
-                    cabled, _ = _sync_eth_cable_to_po(api, dev, iid, mac,
-                                                      mac_map, switch_by_ip,
-                                                      label_name=final_name)
-                else:
-                    # cable directly to the physical port from CDP
-                    sw = (switch_by_ip or {}).get(sw_ip)
-                    if not sw:
-                        log("WARN", f"  host {dev.name}: switch {sw_ip} has no device")
-                        continue
-                    # normalize port name: GigabitEthernet1/0/1 -> Gi1/0/1,
-                    # TenGigabitEthernet1/0/1 -> Te1/0/1
-                    port_short = _short_intf(port)
-                    sw_iface = api.dcim.interfaces.get(device_id=sw["dev_id"], name=port_short)
-                    if not sw_iface:
-                        log("WARN", f"  host {dev.name}: iface {port_short} not on {sw['name']}")
-                        continue
-                    marker = HOST_MGMT_MARKER if kind == "mgmt" else HOST_ETH_MARKER
-                    label = f"{final_name} <-> {sw['name']} {port_short}"
-                    cabled = _reconcile_cable(api, dev, iid, sw_iface.id, marker, label)
-                if cabled:
                     seen_macs.add(mac)
             except Exception as e:
                 log("WARN", f"  host {dev.name} {nic.get('name')} eth cabling failed: {e}")
@@ -540,11 +505,14 @@ def _ensure_ilo_interface(api, dev_id, name="iLO", mac=None):
 
 def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None,
                      host_port_map=None):
-    """Ensure iLO interfaces + cables for all collected vCenter hosts.
+    """Ensure iLO interfaces + cables for hosts that expose a BMC MAC.
 
-    iLO is the management port (Dedicated Network Port) on the host. Its MAC
-    is collected from the vmnic that maps to an OOB switch (via host_port_map
-    or mac_map). Returns a summary dict.
+    iLO is a dedicated management port with its *own* MAC (never a vmnic MAC),
+    so evidence must come from the BMC (Redfish/manual inventory) as
+    ``ha["ilo_mac"]``. The BMC MAC is then located on an OOB switch physical
+    port via the switch MAC table. Hosts without ``ilo_mac`` are left alone.
+
+    Returns a summary dict.
     """
     api = get_netbox()
     summary = {"hosts": 0, "ilo_cables": 0, "skipped": 0}
@@ -562,43 +530,25 @@ def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None,
             continue
         summary["hosts"] += 1
 
-        # find the iLO MAC: look for a vmnic that maps to an OOB switch
-        ilo_mac = None
-        ilo_sw_ip = None
-        ilo_port = None
-        for nic in ha.get("nics", []):
-            mac = _norm_mac(nic.get("mac"))
-            if not mac:
-                continue
-            # try host_port_map (CDP) first — it gives the physical port
-            cdp_hit = (host_port_map or {}).get((host_name, nic["name"]))
-            if cdp_hit:
-                sw_name, sw_ip, port = cdp_hit
-                sw = (switch_by_ip or {}).get(sw_ip)
-                if sw and _get_switch_type(sw) == "mgmt":
-                    ilo_mac = mac
-                    ilo_sw_ip = sw_ip
-                    ilo_port = port
-                    break
-            # fallback: try mac_map
-            hit = (mac_map or {}).get(mac)
-            if hit:
-                sw_ip, port, _vid = hit
-                sw = (switch_by_ip or {}).get(sw_ip)
-                if sw and _get_switch_type(sw) == "mgmt":
-                    ilo_mac = mac
-                    ilo_sw_ip = sw_ip
-                    ilo_port = port
-                    break
-
+        ilo_mac = _norm_mac(ha.get("ilo_mac"))
         if not ilo_mac:
-            log("DEBUG", f"  host {host_name}: no iLO MAC in OOB mac_map")
+            log("DEBUG", f"  host {host_name}: no BMC/iLO MAC evidence — skip")
             continue
 
-        # ensure iLO interface
-        iid = _ensure_ilo_interface(api, dev.id, name="iLO", mac=ilo_mac)
+        ilo_sw_ip = ha.get("ilo_switch_ip")
+        ilo_port = ha.get("ilo_port")
+        if not (ilo_sw_ip and ilo_port):
+            hit = (mac_map or {}).get(ilo_mac)
+            if hit:
+                ilo_sw_ip, ilo_port, _vid = hit
+        if not (ilo_sw_ip and ilo_port):
+            log("DEBUG", f"  host {dev.name}: iLO mac {ilo_mac} not on any switch port")
+            continue
+        if _is_port_channel(ilo_port):
+            log("DEBUG", f"  host {dev.name}: iLO mac {ilo_mac} seen on uplink "
+                         f"{ilo_port} — ignore")
+            continue
 
-        # cable iLO -> OOB switch
         sw = (switch_by_ip or {}).get(ilo_sw_ip)
         if not sw:
             log("WARN", f"  host {dev.name}: switch {ilo_sw_ip} has no device")
@@ -608,9 +558,11 @@ def sync_ilo_cabling(host_adapters, mac_map=None, switch_by_ip=None,
         if not sw_iface:
             log("WARN", f"  host {dev.name}: iface {port_short} not on {sw['name']}")
             continue
-        label = f"iLO <-> {sw['name']} {port_short}"
-        cabled = _reconcile_cable(api, dev, iid, sw_iface.id, HOST_MGMT_MARKER, label)
-        if cabled:
+
+        name = _unique_iface_name(api, dev.id, "iLO")
+        iid = _ensure_ilo_interface(api, dev.id, name=name, mac=ilo_mac)
+        label = f"{name} <-> {sw['name']} {port_short}"
+        if _reconcile_cable(api, dev, iid, sw_iface.id, HOST_MGMT_MARKER, label):
             summary["ilo_cables"] += 1
 
     log("INFO", f"  host ilo: {summary['hosts']} hosts, "
