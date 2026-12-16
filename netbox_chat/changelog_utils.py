@@ -6,14 +6,14 @@ import json
 
 CATEGORIES = ("inventory", "cable", "ip", "status")
 CATEGORY_LABELS = {
-    "inventory": "موجودی",
-    "cable": "کابل",
-    "ip": "آی‌پی",
-    "status": "وضعیت",
+    "inventory": "Inventory",
+    "cable": "Cable",
+    "ip": "IP",
+    "status": "Status",
 }
 
-CSV_HEADER = ["زمان (تهران)", "دسته", "تغییر", "تجهیز", "مقصد/همسایه",
-              "آیتم", "قبل", "بعد", "جزئیات"]
+CSV_HEADER = ["Time (Tehran)", "Category", "Action", "Device", "Peer",
+              "Object", "From", "To", "Details"]
 
 
 def _parse_date(value):

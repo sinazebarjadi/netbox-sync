@@ -38,7 +38,7 @@ def test_csv_rows_include_header_and_values():
         peer_device="host-a", object_desc="HDD serial=S1",
         before="host-a", after="host-b", details={"item_id": 4})
     rows = c.csv_rows([rec])
-    assert rows[0][:3] == ["زمان (تهران)", "دسته", "تغییر"]
+    assert rows[0][:3] == ["Time (Tehran)", "Category", "Action"]
     assert rows[1][1] == "inventory" and rows[1][2] == "moved"
     assert "S1" in rows[1][5]
     assert rows[1][-1].startswith("{")

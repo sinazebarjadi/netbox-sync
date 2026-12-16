@@ -5,66 +5,66 @@
 {% block content %}
 <div class="container-fluid mt-3">
   <div class="d-flex justify-content-between align-items-center mb-3">
-    <h2 class="mb-0"><i class="mdi mdi-history"></i> تغییرات اتوماسیون</h2>
+    <h2 class="mb-0"><i class="mdi mdi-history"></i> Automation Change Log</h2>
     <a class="btn btn-sm btn-outline-primary"
        href="{% url 'plugins:netbox_chat:changelog_export' %}?{{ query_without_page }}">
-      <i class="mdi mdi-download"></i> خروجی CSV
+      <i class="mdi mdi-download"></i> Export CSV
     </a>
   </div>
 
   <form method="get" class="card card-body mb-3">
     <div class="row g-2 align-items-end">
       <div class="col-md-2">
-        <label class="form-label small mb-0">از تاریخ</label>
+        <label class="form-label small mb-0">From date</label>
         <input type="date" name="from" value="{{ request.GET.from|default:'' }}" class="form-control form-control-sm">
       </div>
       <div class="col-md-2">
-        <label class="form-label small mb-0">تا تاریخ</label>
+        <label class="form-label small mb-0">To date</label>
         <input type="date" name="to" value="{{ request.GET.to|default:'' }}" class="form-control form-control-sm">
       </div>
       <div class="col-md-2">
-        <label class="form-label small mb-0">دسته</label>
+        <label class="form-label small mb-0">Category</label>
         <select name="category" class="form-select form-select-sm">
-          <option value="">همه</option>
+          <option value="">All</option>
           {% for value, label in category_choices %}
             <option value="{{ value }}" {% if request.GET.category == value %}selected{% endif %}>{{ label }}</option>
           {% endfor %}
         </select>
       </div>
       <div class="col-md-2">
-        <label class="form-label small mb-0">تجهیز</label>
-        <input type="text" name="device" value="{{ request.GET.device|default:'' }}" class="form-control form-control-sm" placeholder="نام دستگاه">
+        <label class="form-label small mb-0">Device</label>
+        <input type="text" name="device" value="{{ request.GET.device|default:'' }}" class="form-control form-control-sm" placeholder="Device name">
       </div>
       <div class="col-md-2">
-        <label class="form-label small mb-0">جستجو</label>
-        <input type="text" name="q" value="{{ request.GET.q|default:'' }}" class="form-control form-control-sm" placeholder="سریال، پورت، IP…">
+        <label class="form-label small mb-0">Search</label>
+        <input type="text" name="q" value="{{ request.GET.q|default:'' }}" class="form-control form-control-sm" placeholder="Serial, port, IP…">
       </div>
       <div class="col-md-2 d-flex gap-1">
-        <button class="btn btn-sm btn-primary flex-grow-1" type="submit">فیلتر</button>
-        <a class="btn btn-sm btn-outline-secondary" href="{% url 'plugins:netbox_chat:changelog' %}">پاک</a>
+        <button class="btn btn-sm btn-primary flex-grow-1" type="submit">Filter</button>
+        <a class="btn btn-sm btn-outline-secondary" href="{% url 'plugins:netbox_chat:changelog' %}">Reset</a>
       </div>
     </div>
   </form>
 
   <div class="card">
     <div class="card-header d-flex justify-content-between">
-      <span>{{ total }} رکورد</span>
+      <span>{{ total }} record{{ total|pluralize }}</span>
       {% if page_obj.paginator.num_pages > 1 %}
-        <span class="text-muted small">صفحه {{ page_obj.number }} از {{ page_obj.paginator.num_pages }}</span>
+        <span class="text-muted small">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
       {% endif %}
     </div>
     <div class="table-responsive">
       <table class="table table-sm table-hover mb-0 align-middle">
         <thead>
           <tr>
-            <th>زمان (تهران)</th>
-            <th>دسته</th>
-            <th>تغییر</th>
-            <th>تجهیز</th>
-            <th>مقصد / همسایه</th>
-            <th>آیتم</th>
-            <th>قبل → بعد</th>
-            <th>جزئیات</th>
+            <th>Time (Tehran)</th>
+            <th>Category</th>
+            <th>Action</th>
+            <th>Device</th>
+            <th>Peer</th>
+            <th>Object</th>
+            <th>From → To</th>
+            <th>Details</th>
           </tr>
         </thead>
         <tbody>
@@ -89,7 +89,7 @@
             </td>
           </tr>
           {% empty %}
-          <tr><td colspan="8" class="text-center text-muted py-4">هنوز تغییری ثبت نشده است.</td></tr>
+          <tr><td colspan="8" class="text-center text-muted py-4">No changes recorded yet.</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -98,11 +98,11 @@
     <div class="card-footer d-flex justify-content-between">
       {% if page_obj.has_previous %}
         <a class="btn btn-sm btn-outline-secondary"
-           href="?{{ query_without_page }}&page={{ page_obj.previous_page_number }}">قبلی</a>
+           href="?{{ query_without_page }}&page={{ page_obj.previous_page_number }}">Previous</a>
       {% else %}<span></span>{% endif %}
       {% if page_obj.has_next %}
         <a class="btn btn-sm btn-outline-secondary"
-           href="?{{ query_without_page }}&page={{ page_obj.next_page_number }}">بعدی</a>
+           href="?{{ query_without_page }}&page={{ page_obj.next_page_number }}">Next</a>
       {% endif %}
     </div>
     {% endif %}
