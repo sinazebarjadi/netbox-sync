@@ -12,6 +12,7 @@ our marker are created/moved, manual cables are never touched, and a cable is
 never deleted just because a MAC/WWN was absent from this run's evidence.
 """
 from netbox_sync import netbox
+from netbox_sync import change_log
 from netbox_sync.config import log
 from netbox_sync.netbox import get_netbox
 from netbox_sync.collectors.cisco import _short_intf
@@ -199,8 +200,11 @@ def _reconcile_cable(api, host_dev, host_iface_id, peer_iface_id, marker, label)
         if any(touches(c, host_iface_id, peer_iface_id) for c in unmarked):
             log("DEBUG", f"  host {host_dev.name}: manual cable blocks {label}")
             return False
+        prev = mine.description or ""
         api.dcim.cables.update([{"id": mine.id, "a_terminations": term_a,
                                  "b_terminations": term_b, "description": desc}])
+        _record_cable_change(host_dev, label, "moved", before=prev, after=desc,
+                             cable_id=mine.id, marker=marker)
         return True
 
     # No marked cable on the host iface yet. A marked cable already sitting on
@@ -210,16 +214,41 @@ def _reconcile_cable(api, host_dev, host_iface_id, peer_iface_id, marker, label)
         if any(touches(c, host_iface_id, peer_iface_id) for c in unmarked):
             log("DEBUG", f"  host {host_dev.name}: manual cable blocks {label}")
             return False
+        prev = peer_marked.description or ""
         api.dcim.cables.update([{"id": peer_marked.id, "a_terminations": term_a,
                                  "b_terminations": term_b, "description": desc}])
+        _record_cable_change(host_dev, label, "moved", before=prev, after=desc,
+                             cable_id=peer_marked.id, marker=marker)
         return True
 
     if any(touches(c, host_iface_id, peer_iface_id) for c in unmarked):
         log("DEBUG", f"  host {host_dev.name}: manual cable present, skip {label}")
         return False
-    api.dcim.cables.create({"a_terminations": term_a, "b_terminations": term_b,
-                            "description": desc})
+    cable = api.dcim.cables.create({"a_terminations": term_a, "b_terminations": term_b,
+                                    "description": desc})
+    _record_cable_change(host_dev, label, "created", after=desc,
+                         cable_id=getattr(cable, "id", None), marker=marker)
     return True
+
+
+_COVERAGE_BY_MARKER = {
+    "netbox-sync: host data": "host data", "netbox-sync: host mgmt": "iLO",
+    "netbox-sync: fc host": "FC",
+}
+
+
+def _record_cable_change(host_dev, label, action, *, before="", after="",
+                         cable_id=None, marker=""):
+    """Write one change-log row for a cable this module created or moved."""
+    peer = ""
+    if "<->" in label:
+        peer = label.split("<->", 1)[1].strip().split(" ")[0]
+    change_log.record("cable", action, getattr(host_dev, "name", "?"),
+                      device_id=getattr(host_dev, "id", None),
+                      peer_device=peer or None, object_desc=label,
+                      before=before, after=after,
+                      details={"cable_id": cable_id, "marker": marker,
+                               "kind": _COVERAGE_BY_MARKER.get(marker, "cable")})
 
 
 def _sync_eth_cable(api, host_dev, host_iface_id, mac, mac_map, switch_by_ip):

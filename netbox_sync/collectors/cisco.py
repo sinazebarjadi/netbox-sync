@@ -7,6 +7,7 @@ import time
 from netmiko import ConnectHandler
 
 from netbox_sync import netbox
+from netbox_sync import change_log
 from netbox_sync.config import (CISCO_USER, CISCO_PASS, CISCO_PORT, log)
 from netbox_sync.models import CISCO_MODEL_MAP
 from netbox_sync.utils import (normalize_model, _invalid_serial,
@@ -1094,6 +1095,13 @@ def sync_cdp_cables(dev_id, neighbors, protocol="cdp"):
                 "description": desc,
             })
             seen_cable_ids.add(cable.id)
+            change_log.record("cable", "created", local.device.name
+                              if getattr(local, "device", None) else f"device-{dev_id}",
+                              device_id=dev_id,
+                              peer_device=peer_name,
+                              object_desc=f"{local.name} <-> {peer_name} {peer_iface.name}",
+                              after=desc,
+                              details={"cable_id": cable.id, "protocol": protocol})
             log("INFO", f"  cdp: cabled {local.name} <-> {peer_name} {peer_iface.name}")
         except Exception as exc:
             log("WARN", f"  cdp: could not create cable {local.name} "
@@ -1163,6 +1171,12 @@ def sync_camera_cable(cam_dev_id, cam_name, cam_iface_id, mac, mac_map,
                                      "a_terminations": term_a,
                                      "b_terminations": term_b,
                                      "description": desc}])
+            change_log.record("cable", "moved", cam_name,
+                              peer_device=sw["name"],
+                              object_desc=f"{netbox.CAMERA_IFACE_NAME} <-> "
+                                          f"{sw['name']} {port}",
+                              before=(mine.description or ""), after=desc,
+                              details={"cable_id": mine.id, "switch_ip": sw_ip})
             log("INFO", f"  camera {cam_name}: cable moved to "
                         f"{sw['name']} {port}")
         except Exception as exc:
@@ -1175,9 +1189,16 @@ def sync_camera_cable(cam_dev_id, cam_name, cam_iface_id, mac, mac_map,
                      f"{netbox.CAMERA_IFACE_NAME} or {port}, leaving untouched")
         return
     try:
-        api.dcim.cables.create({"a_terminations": term_a,
-                                "b_terminations": term_b,
-                                "description": desc})
+        cable = api.dcim.cables.create({"a_terminations": term_a,
+                                        "b_terminations": term_b,
+                                        "description": desc})
+        change_log.record("cable", "created", cam_name,
+                          peer_device=sw["name"],
+                          object_desc=f"{netbox.CAMERA_IFACE_NAME} <-> "
+                                      f"{sw['name']} {port}",
+                          after=desc,
+                          details={"cable_id": getattr(cable, "id", None),
+                                   "switch_ip": sw_ip})
         log("INFO", f"  camera {cam_name}: cabled "
                     f"{netbox.CAMERA_IFACE_NAME} <-> {sw['name']} {port}")
     except Exception as exc:
@@ -1244,6 +1265,11 @@ def sync_device_cable(dev, dev_iface_id, dev_iface_name, mac, mac_map,
                 return False
             api.dcim.cables.update([{"id": mine.id, "a_terminations": term_a,
                                      "b_terminations": term_b, "description": desc}])
+            change_log.record("cable", "moved", dev.name, device_id=dev.id,
+                              peer_device=sw["name"],
+                              object_desc=f"{dev_iface_name} <-> {sw['name']} {port}",
+                              before=(mine.description or ""), after=desc,
+                              details={"cable_id": mine.id, "switch_ip": sw_ip})
             log("INFO", f"  {label} {dev.name}: cable moved to {sw['name']} {port}")
             return True
         # A marked cable may already sit on the switch port (reused/re-cabled
@@ -1252,13 +1278,24 @@ def sync_device_cable(dev, dev_iface_id, dev_iface_name, mac, mac_map,
         if on_port and not _blocked():
             api.dcim.cables.update([{"id": on_port.id, "a_terminations": term_a,
                                      "b_terminations": term_b, "description": desc}])
+            change_log.record("cable", "moved", dev.name, device_id=dev.id,
+                              peer_device=sw["name"],
+                              object_desc=f"{dev_iface_name} <-> {sw['name']} {port}",
+                              before=(on_port.description or ""), after=desc,
+                              details={"cable_id": on_port.id, "switch_ip": sw_ip})
             log("INFO", f"  {label} {dev.name}: adopted port {sw['name']} {port}")
             return True
         if _blocked():
             log("DEBUG", f"  {label} {dev.name}: manual cable present, left untouched")
             return False
-        api.dcim.cables.create({"a_terminations": term_a,
-                                "b_terminations": term_b, "description": desc})
+        cable = api.dcim.cables.create({"a_terminations": term_a,
+                                        "b_terminations": term_b, "description": desc})
+        change_log.record("cable", "created", dev.name, device_id=dev.id,
+                          peer_device=sw["name"],
+                          object_desc=f"{dev_iface_name} <-> {sw['name']} {port}",
+                          after=desc,
+                          details={"cable_id": getattr(cable, "id", None),
+                                   "switch_ip": sw_ip})
         log("INFO", f"  {label} {dev.name}: cabled {dev_iface_name} <-> "
                     f"{sw['name']} {port}")
         return True
@@ -1266,50 +1303,3 @@ def sync_device_cable(dev, dev_iface_id, dev_iface_name, mac, mac_map,
         log("WARN", f"  {label} {dev.name}: cable sync failed: {exc}")
         return False
 
-    desc = (f"{MAC_TABLE_CABLE_MARKER} {netbox.CAMERA_IFACE_NAME} <-> "
-            f"{sw['name']} {port}")
-    term_a = [{"object_type": "dcim.interface", "object_id": cam_iface_id}]
-    term_b = [{"object_type": "dcim.interface", "object_id": sw_iface.id}]
-
-    cables = list(api.dcim.cables.filter(device_id=cam_dev_id))
-    marked = [c for c in cables
-              if (c.description or "").startswith(MAC_TABLE_CABLE_MARKER)]
-    unmarked = [c for c in cables
-                if not (c.description or "").startswith(MAC_TABLE_CABLE_MARKER)]
-    mine = next((c for c in marked
-                 if cam_iface_id in set(_cable_iface_ids(c))), None)
-
-    if mine:
-        try:
-            if set(_cable_iface_ids(mine)) == {cam_iface_id, sw_iface.id}:
-                api.dcim.cables.update([{"id": mine.id, "description": desc}])
-                return
-            if any(cam_iface_id in set(_cable_iface_ids(c))
-                   or sw_iface.id in set(_cable_iface_ids(c))
-                   for c in unmarked):
-                log("DEBUG", f"  camera {cam_name}: manual cable blocks the "
-                             f"move to {sw['name']} {port}, leaving untouched")
-                return
-            api.dcim.cables.update([{"id": mine.id,
-                                     "a_terminations": term_a,
-                                     "b_terminations": term_b,
-                                     "description": desc}])
-            log("INFO", f"  camera {cam_name}: cable moved to "
-                        f"{sw['name']} {port}")
-        except Exception as exc:
-            log("WARN", f"  camera {cam_name}: cable update failed: {exc}")
-        return
-
-    if any(cam_iface_id in set(_cable_iface_ids(c))
-           or sw_iface.id in set(_cable_iface_ids(c)) for c in unmarked):
-        log("DEBUG", f"  camera {cam_name}: manual cable present on "
-                     f"{netbox.CAMERA_IFACE_NAME} or {port}, leaving untouched")
-        return
-    try:
-        api.dcim.cables.create({"a_terminations": term_a,
-                                "b_terminations": term_b,
-                                "description": desc})
-        log("INFO", f"  camera {cam_name}: cabled "
-                    f"{netbox.CAMERA_IFACE_NAME} <-> {sw['name']} {port}")
-    except Exception as exc:
-        log("WARN", f"  camera {cam_name}: cable create failed: {exc}")
