@@ -1666,7 +1666,7 @@ def _move_inventory_items(api, item_ids, assignments, batch=1000):
         return False
 
 
-def _device_name(api, dev_id):
+def _change_device_name(api, dev_id):
     """Human name of a device for the change log (falls back to the id)."""
     try:
         rec = api.dcim.devices.get(id=dev_id)
@@ -1680,7 +1680,7 @@ def _device_name(api, dev_id):
 
 def sync_inventory(dev_id, new_inventory, live_device_ids=None):
     api = get_netbox()
-    dev_name = _device_name(api, dev_id)
+    dev_name = _change_device_name(api, dev_id)
     # Single fetch — group this device's existing items by serial
     by_serial = {}
     for item in api.dcim.inventory_items.filter(device_id=dev_id):
