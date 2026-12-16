@@ -58,7 +58,38 @@ class ChatMessage(models.Model):
         return f"{self.user.username}: {self.role} - {self.content[:50]}"
 
 
-class UserAIConfig(models.Model):
+class ChangeRecord(models.Model):
+    """One detected change from an automation run (change-log page source).
+
+    Deliberately not a NetBoxModel: it must stay readable even if the object
+    it mentions was deleted, so device is stored by name/id without an FK.
+    """
+
+    CATEGORIES = ("inventory", "cable", "ip", "status")
+    ACTIONS = ("moved", "added", "removed", "created", "changed", "online",
+               "offline", "synced")
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    category = models.CharField(max_length=32, db_index=True)
+    action = models.CharField(max_length=32)
+    device = models.CharField(max_length=128, db_index=True)
+    device_id = models.IntegerField(null=True, blank=True, db_index=True)
+    peer_device = models.CharField(max_length=128, blank=True, null=True)
+    object_desc = models.CharField(max_length=255, blank=True)
+    before = models.CharField(max_length=255, blank=True)
+    after = models.CharField(max_length=255, blank=True)
+    details = models.JSONField(null=True, blank=True)
+    run_id = models.CharField(max_length=40, blank=True, db_index=True)
+    source = models.CharField(max_length=32, default="netbox-sync")
+
+    class Meta:
+        verbose_name = "Change Record"
+        verbose_name_plural = "Change Log"
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"{self.created_at:%Y-%m-%d %H:%M} {self.category}/{self.action} {self.device}"
+
     """Per-user AI configuration storing encrypted API key."""
     
     user = models.OneToOneField(
