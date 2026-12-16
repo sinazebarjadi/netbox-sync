@@ -67,3 +67,15 @@ def test_unknown_category_or_action_is_dropped():
     finally:
         cl._WRITER = None
     assert rows == []
+
+
+def test_writer_gives_up_when_both_paths_fail(monkeypatch):
+    def boom(_row):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(cl, "_write_orm", boom)
+    monkeypatch.setattr(cl, "_write_db", boom)
+    monkeypatch.setattr(cl, "_ORM_AVAILABLE", None)
+    monkeypatch.setattr(cl, "_WRITER", cl._default_writer)
+    cl._default_writer({"category": "cable"})   # must not raise
+    assert cl._WRITER is False

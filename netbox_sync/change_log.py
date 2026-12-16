@@ -5,7 +5,9 @@ works on machines where the NetBox plugin is not installed (records are then
 logged at DEBUG and dropped). Every recording failure is swallowed; the sync
 must never fail because of history bookkeeping.
 """
+import json
 import logging
+import os
 import threading
 import uuid
 
@@ -24,27 +26,82 @@ _RUN_ID = None
 _WRITER = None          # None = writer not resolved yet; False = unavailable
 _WRITER_LOCK = threading.Lock()
 _WRITER_FAILED_LOGGED = False
+_ORM_AVAILABLE = None
+_DB_CONN = None
+
+_DEFAULT_CONFIG = "/opt/netbox/netbox/netbox/configuration.py"
+_COLUMNS = ("created_at, category, action, device, device_id, peer_device, "
+            "object_desc, before, after, details, run_id, source")
+
+
+def _write_orm(row):
+    import django
+    from django.apps import apps
+    if not apps.ready:
+        django.setup()
+    from netbox_chat.models import ChangeRecord
+    ChangeRecord.objects.create(**row)
+
+
+def _db_config():
+    import runpy
+    path = os.environ.get("NETBOX_CONFIGURATION", _DEFAULT_CONFIG)
+    cfg = runpy.run_path(path)
+    db = cfg["DATABASES"]["default"]
+    return {
+        "dbname": db.get("NAME") or "netbox",
+        "user": db.get("USER") or "netbox",
+        "password": db.get("PASSWORD") or "",
+        "host": db.get("HOST") or "localhost",
+        "port": db.get("PORT") or 5432,
+    }
+
+
+def _write_db(row):
+    """Direct INSERT fallback for the sync venv (no Django installed)."""
+    global _DB_CONN
+    import psycopg
+    if _DB_CONN is None or getattr(_DB_CONN, "closed", False):
+        _DB_CONN = psycopg.connect(**_db_config())
+    details = json.dumps(row["details"], ensure_ascii=False) if row["details"] else None
+    try:
+        with _DB_CONN.cursor() as cur:
+            cur.execute(
+                f"INSERT INTO netbox_chat_changerecord ({_COLUMNS}) "
+                "VALUES (now(), %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)",
+                (row["category"], row["action"], row["device"], row["device_id"],
+                 row["peer_device"], row["object_desc"], row["before"],
+                 row["after"], details, row["run_id"], row["source"]))
+        _DB_CONN.commit()
+    except Exception:
+        try:
+            _DB_CONN.close()
+        except Exception:
+            pass
+        _DB_CONN = None
+        raise
 
 
 def _default_writer(row):
-    """Persist one row through Django ORM (NetBox's configured settings)."""
-    global _WRITER, _WRITER_FAILED_LOGGED
+    """Persist one row through Django ORM when available, else direct DB.
+
+    The nightly sync runs in its own venv without Django; NetBox's DB is
+    reachable, so the fallback keeps the page populated there too.
+    """
+    global _WRITER, _WRITER_FAILED_LOGGED, _ORM_AVAILABLE
     with _WRITER_LOCK:
-        if _WRITER is False:
-            return
-        try:
-            import django
+        if _ORM_AVAILABLE is not False:
             try:
-                from django.apps import apps
-                if not apps.ready:
-                    django.setup()
+                _write_orm(row)
+                _ORM_AVAILABLE = True
+                _WRITER = _default_writer
+                return
             except Exception:
-                django.setup()
-            from netbox_chat.models import ChangeRecord
-            ChangeRecord.objects.create(**row)
+                _ORM_AVAILABLE = False
+        try:
+            _write_db(row)
             _WRITER = _default_writer
         except Exception as e:
-            # plugin not installed / DB unavailable: stop trying for this process
             _WRITER = False
             if not _WRITER_FAILED_LOGGED:
                 log.debug(f"change log writer unavailable: {e}")

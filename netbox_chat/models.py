@@ -90,6 +90,8 @@ class ChangeRecord(models.Model):
     def __str__(self):
         return f"{self.created_at:%Y-%m-%d %H:%M} {self.category}/{self.action} {self.device}"
 
+
+class UserAIConfig(models.Model):
     """Per-user AI configuration storing encrypted API key."""
     
     user = models.OneToOneField(
