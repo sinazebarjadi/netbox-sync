@@ -1,0 +1,111 @@
+{% extends 'base/layout.html' %}
+
+{% block title %}Change Log{% endblock %}
+
+{% block content %}
+<div class="container-fluid mt-3">
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <h2 class="mb-0"><i class="mdi mdi-history"></i> تغییرات اتوماسیون</h2>
+    <a class="btn btn-sm btn-outline-primary"
+       href="{% url 'plugins:netbox_chat:changelog_export' %}?{{ query_without_page }}">
+      <i class="mdi mdi-download"></i> خروجی CSV
+    </a>
+  </div>
+
+  <form method="get" class="card card-body mb-3">
+    <div class="row g-2 align-items-end">
+      <div class="col-md-2">
+        <label class="form-label small mb-0">از تاریخ</label>
+        <input type="date" name="from" value="{{ request.GET.from|default:'' }}" class="form-control form-control-sm">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small mb-0">تا تاریخ</label>
+        <input type="date" name="to" value="{{ request.GET.to|default:'' }}" class="form-control form-control-sm">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small mb-0">دسته</label>
+        <select name="category" class="form-select form-select-sm">
+          <option value="">همه</option>
+          {% for value, label in category_choices %}
+            <option value="{{ value }}" {% if request.GET.category == value %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small mb-0">تجهیز</label>
+        <input type="text" name="device" value="{{ request.GET.device|default:'' }}" class="form-control form-control-sm" placeholder="نام دستگاه">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label small mb-0">جستجو</label>
+        <input type="text" name="q" value="{{ request.GET.q|default:'' }}" class="form-control form-control-sm" placeholder="سریال، پورت، IP…">
+      </div>
+      <div class="col-md-2 d-flex gap-1">
+        <button class="btn btn-sm btn-primary flex-grow-1" type="submit">فیلتر</button>
+        <a class="btn btn-sm btn-outline-secondary" href="{% url 'plugins:netbox_chat:changelog' %}">پاک</a>
+      </div>
+    </div>
+  </form>
+
+  <div class="card">
+    <div class="card-header d-flex justify-content-between">
+      <span>{{ total }} رکورد</span>
+      {% if page_obj.paginator.num_pages > 1 %}
+        <span class="text-muted small">صفحه {{ page_obj.number }} از {{ page_obj.paginator.num_pages }}</span>
+      {% endif %}
+    </div>
+    <div class="table-responsive">
+      <table class="table table-sm table-hover mb-0 align-middle">
+        <thead>
+          <tr>
+            <th>زمان (تهران)</th>
+            <th>دسته</th>
+            <th>تغییر</th>
+            <th>تجهیز</th>
+            <th>مقصد / همسایه</th>
+            <th>آیتم</th>
+            <th>قبل → بعد</th>
+            <th>جزئیات</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in records %}
+          <tr>
+            <td class="text-nowrap">{{ r.local_time|date:"Y-m-d H:i:s" }}</td>
+            <td><span class="badge text-bg-secondary">{{ r.category_label }}</span></td>
+            <td>{{ r.action }}</td>
+            <td>
+              {% if r.device_url %}<a href="{{ r.device_url }}">{{ r.device }}</a>
+              {% else %}{{ r.device }}{% endif %}
+            </td>
+            <td>{{ r.peer_device|default:"" }}</td>
+            <td>{{ r.object_desc }}</td>
+            <td class="small">
+              {% if r.before %}<span class="text-muted">{{ r.before }}</span> {% endif %}
+              {% if r.before or r.after %}→{% endif %}
+              {% if r.after %}<span>{{ r.after }}</span>{% endif %}
+            </td>
+            <td class="small text-muted">
+              {% if r.details_json %}<details><summary>…</summary><code>{{ r.details_json }}</code></details>{% endif %}
+            </td>
+          </tr>
+          {% empty %}
+          <tr><td colspan="8" class="text-center text-muted py-4">هنوز تغییری ثبت نشده است.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if page_obj.paginator.num_pages > 1 %}
+    <div class="card-footer d-flex justify-content-between">
+      {% if page_obj.has_previous %}
+        <a class="btn btn-sm btn-outline-secondary"
+           href="?{{ query_without_page }}&page={{ page_obj.previous_page_number }}">قبلی</a>
+      {% else %}<span></span>{% endif %}
+      {% if page_obj.has_next %}
+        <a class="btn btn-sm btn-outline-secondary"
+           href="?{{ query_without_page }}&page={{ page_obj.next_page_number }}">بعدی</a>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
