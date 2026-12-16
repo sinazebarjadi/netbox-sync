@@ -283,9 +283,18 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
         }])
 
     dev = api.dcim.devices.get(id=dev_id)
-    current = getattr(getattr(dev, "primary_ip4", None), "id", None) if dev else None
+    old_primary = getattr(dev, "primary_ip4", None) if dev else None
+    current = getattr(old_primary, "id", None)
     if current != ip_id:
         api.dcim.devices.update([{"id": dev_id, "primary_ip4": ip_id}])
+        change_log.record(
+            "ip", "changed",
+            (getattr(dev, "name", None) or f"device-{dev_id}"),
+            device_id=dev_id,
+            object_desc=f"management IP {ip}",
+            before=str(getattr(old_primary, "address", "") or ""),
+            after=str(ip),
+            details={"ip_id": ip_id})
     return ip_id
 
 
@@ -591,6 +600,10 @@ def _mark_offline(dev_id, dev_name, cf_key, label):
             "id": dev_id, "status": "offline",
             "custom_fields": {cf_key: False},
         }])
+        change_log.record("status", "offline", dev_name, device_id=dev_id,
+                          object_desc=f"{label} offline",
+                          after="offline",
+                          details={"family": label})
         log("WARN", f"  {label} marked offline: {dev_name} (id={dev_id})")
     except Exception as e:
         log("ERROR", f"  Could not mark {label} offline {dev_name}: {e}")
@@ -1321,6 +1334,10 @@ def _check_offline(ip, live_ips, dev_id, dev_name, mark_fn, label):
     if ip in live_ips:
         if ip in _scan_fail_counts:
             _scan_fail_counts.pop(ip, None)
+            change_log.record("status", "online", dev_name, device_id=dev_id,
+                              object_desc=f"{label} reachable again",
+                              before="offline", after="active",
+                              details={"ip": ip, "family": label})
         return
     misses = _scan_fail_counts.get(ip, 0) + 1
     _scan_fail_counts[ip] = misses
