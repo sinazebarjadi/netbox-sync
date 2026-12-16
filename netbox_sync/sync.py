@@ -1293,6 +1293,18 @@ def run_sync():
         except Exception as e:
             log("ERROR", f"  vCenter sync failed: {e}")
 
+    # ── Chat history retention (30 days) ─────────────────────────────────────
+    try:
+        from netbox_sync.chat_retention import prune_chat_history
+        res = prune_chat_history()
+        if res.get("messages") or res.get("sessions"):
+            log("INFO", f"  chat retention: removed {res['messages']} message(s), "
+                        f"{res['sessions']} empty old session(s)")
+        elif res.get("error"):
+            log("WARN", f"  chat retention skipped: {res['error']}")
+    except Exception as e:
+        log("WARN", f"  chat retention failed: {e}")
+
     log("INFO", "Unified sync complete")
     log("INFO", "=" * 60)
     print_summary(found)

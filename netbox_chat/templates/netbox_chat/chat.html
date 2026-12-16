@@ -78,6 +78,7 @@
                         <small class="text-muted" id="historyInfo"></small>
                     </div>
                     <form id="chatForm" class="d-flex gap-2">
+                        {% csrf_token %}
                         <input type="text"
                                id="userInput"
                                class="form-control"
@@ -225,7 +226,7 @@ renameBtn.addEventListener('click', async function() {
     try {
         const resp = await fetch(`/plugins/ai-chat/api/sessions/${currentSessionId}/rename/`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() },
             body: JSON.stringify({ title: newTitle.trim() })
         });
         if (resp.ok) {
@@ -242,7 +243,7 @@ deleteBtn.addEventListener('click', async function() {
     try {
         const resp = await fetch(`/plugins/ai-chat/api/sessions/${currentSessionId}/delete/`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') }
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() }
         });
         if (resp.ok) {
             startNewChat();
@@ -361,7 +362,7 @@ chatForm.addEventListener('submit', async function(e) {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'X-CSRFToken': getCookie('csrftoken')
+                'X-CSRFToken': getCsrfToken()
             },
             body: JSON.stringify(body)
         });
@@ -527,6 +528,13 @@ function addTypingIndicator() {
 function removeTypingIndicator(id) {
     const el = document.getElementById(id);
     if (el) el.remove();
+}
+
+function getCsrfToken() {
+    // NetBox sets CSRF_COOKIE_HTTPONLY=True, so JS cannot read the cookie.
+    // The token rendered into the form is the only accessible copy.
+    const el = document.querySelector('#chatForm [name=csrfmiddlewaretoken]');
+    return el ? el.value : getCookie('csrftoken');
 }
 
 function getCookie(name) {
