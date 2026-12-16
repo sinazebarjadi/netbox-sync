@@ -182,3 +182,70 @@ def test_warehouse_duplicate_copy_is_removed_for_live_serial(monkeypatch):
     nbx.sync_inventory(7, {"S1": _item("S1")}, live_device_ids={7})
     assert ep.deleted_ids == [10]
     assert [i.id for i in ep._alive()] == [11]
+
+
+# ── change-log recording ────────────────────────────────────────────────────
+
+def _setup_recording(monkeypatch, ep, warehouse_id=99):
+    import netbox_sync.change_log as cl
+    rows = []
+    cl._WRITER = rows.append
+    cl._reset_for_tests()
+
+    class Dev:
+        def __init__(self, name):
+            self.name = name
+
+    api = SimpleNamespace(dcim=SimpleNamespace(
+        inventory_items=ep,
+        devices=SimpleNamespace(get=lambda id=None, **kw: Dev(f"host-{id}")),
+    ))
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    monkeypatch.setattr(nbx, "get_or_create_manufacturer", lambda name: 5)
+    monkeypatch.setattr(nbx, "_get_or_create_warehouse_device", lambda api: warehouse_id)
+    return cl, rows
+
+
+def test_inventory_move_is_recorded(monkeypatch):
+    old = Rec(1, "S1", 8)
+    old.device.name = "host-8"
+    ep = InvEP([old]).attach()
+    cl, rows = _setup_recording(monkeypatch, ep)
+    try:
+        nbx.sync_inventory(7, {"S1": _item("S1")}, live_device_ids={7})
+    finally:
+        cl._WRITER = None
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["category"] == "inventory" and row["action"] == "moved"
+    assert row["device"] == "host-7" and row["peer_device"] == "host-8"
+    assert row["before"] == "host-8" and row["after"] == "host-7"
+    assert "S1" in row["object_desc"]
+
+
+def test_stale_inventory_move_to_warehouse_is_recorded(monkeypatch):
+    cur = Rec(2, "S2", 7)
+    cur.device.name = "host-7"
+    ep = InvEP([cur]).attach()
+    cl, rows = _setup_recording(monkeypatch, ep)
+    try:
+        nbx.sync_inventory(7, {}, live_device_ids={7})
+    finally:
+        cl._WRITER = None
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["category"] == "inventory" and row["action"] == "removed"
+    assert row["after"] == "Warehouse-Stock-HQ"
+    assert row["device"] == "host-7"
+
+
+def test_unchanged_inventory_records_nothing(monkeypatch):
+    cur = Rec(3, "S3", 7)
+    cur.device.name = "host-7"
+    ep = InvEP([cur]).attach()
+    cl, rows = _setup_recording(monkeypatch, ep)
+    try:
+        nbx.sync_inventory(7, {"S3": _item("S3")}, live_device_ids={7})
+    finally:
+        cl._WRITER = None
+    assert rows == []

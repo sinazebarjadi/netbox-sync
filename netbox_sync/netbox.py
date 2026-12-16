@@ -16,6 +16,7 @@ from netbox_sync.config import (NETBOX_URL, NETBOX_TOKEN, _env_bool,
 from netbox_sync.models import (SERVER_MODEL_MAP, STORAGE_MODEL_MAP,
                                 SWITCH_MODEL_MAP, CISCO_MODEL_MAP,
                                 FORTIGATE_MODEL_MAP)
+from netbox_sync import change_log
 from netbox_sync.utils import (slugify, normalize_model, resolve_site,
                                _invalid_serial, _mgmt_prefixlen,
                                plan_inventory_dedupe)
@@ -1665,8 +1666,21 @@ def _move_inventory_items(api, item_ids, assignments, batch=1000):
         return False
 
 
+def _device_name(api, dev_id):
+    """Human name of a device for the change log (falls back to the id)."""
+    try:
+        rec = api.dcim.devices.get(id=dev_id)
+        name = getattr(rec, "name", None)
+        if name:
+            return name
+    except Exception:
+        pass
+    return f"device-{dev_id}"
+
+
 def sync_inventory(dev_id, new_inventory, live_device_ids=None):
     api = get_netbox()
+    dev_name = _device_name(api, dev_id)
     # Single fetch — group this device's existing items by serial
     by_serial = {}
     for item in api.dcim.inventory_items.filter(device_id=dev_id):
@@ -1701,6 +1715,12 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
             for item in items:
                 if item is not keep:
                     item.delete()
+                    change_log.record(
+                        "inventory", "removed", dev_name, device_id=dev_id,
+                        object_desc=f"{getattr(item, 'name', None) or 'Item'} "
+                                    f"serial={s}",
+                        before=dev_name, after=dev_name,
+                        details={"reason": "duplicate", "item_id": item.id})
             by_serial[s] = [keep]
 
     warehouse_id = _get_or_create_warehouse_device(api)
@@ -1712,7 +1732,7 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
     moved_serials = [s for s, items in by_serial.items()
                      if items and s not in new_serials]
     if moved_serials:
-        move_payload, drop_dupes = {}, []
+        move_payload, drop_dupes, move_meta = {}, [], {}
         for s in moved_serials:
             it = by_serial[s][0]
             copies = [r for r in records_by_serial.get(s, [])
@@ -1723,9 +1743,10 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
                 drop_dupes.append((s, it))
                 by_serial[s] = []
                 continue
+            label = getattr(it, "name", None) or "Item"
             move_payload[it.id] = {
                 "device": warehouse_id,
-                "name": getattr(it, "name", None) or "Item",
+                "name": label,
                 "manufacturer": getattr(getattr(it, "manufacturer", None), "id", None),
                 "part_id": getattr(it, "part_id", None) or "",
                 "serial": getattr(it, "serial", None) or s,
@@ -1733,8 +1754,16 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
                 **({"role": getattr(getattr(it, "role", None), "id", None)}
                    if getattr(getattr(it, "role", None), "id", None) else {}),
             }
+            move_meta[it.id] = (s, label)
         if move_payload and _move_inventory_items(api, list(move_payload), move_payload):
             moved_ids = set(move_payload)
+            for iid in moved_ids:
+                serial, label = move_meta[iid]
+                change_log.record(
+                    "inventory", "removed", dev_name, device_id=dev_id,
+                    object_desc=f"{label} serial={serial}",
+                    before=dev_name, after="Warehouse-Stock-HQ",
+                    details={"item_id": iid, "to_warehouse": True})
             for s in list(by_serial):
                 items = by_serial.get(s) or []
                 if items and items[0].id in moved_ids:
@@ -1744,6 +1773,11 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
         for s, it in drop_dupes:
             try:
                 it.delete()
+                change_log.record(
+                    "inventory", "removed", dev_name, device_id=dev_id,
+                    object_desc=f"{getattr(it, 'name', None) or 'Item'} serial={s}",
+                    before=dev_name, after="Warehouse-Stock-HQ",
+                    details={"reason": "duplicate-warehouse", "item_id": it.id})
                 log("INFO", f"  inventory duplicate serial {s} removed from "
                             f"device id={dev_id} (already in Warehouse-Stock-HQ)")
             except Exception as e:
@@ -1762,6 +1796,7 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
 
     # Bulk write: one HTTP call per operation regardless of item count
     updates, creates, moves, deletes = [], [], {}, []
+    moves_meta = {}
     for serial, item in new_inventory.items():
         mfr_id = get_or_create_manufacturer(item.get("manufacturer"))
         payload = {
@@ -1806,23 +1841,48 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
                 deletes.append(rec)
         if keep is not None:
             moves[keep.id] = payload
-            if _rec_device_id(keep) == warehouse_id:
+            src_id = _rec_device_id(keep)
+            if src_id == warehouse_id:
+                src_name = "Warehouse-Stock-HQ"
+            else:
+                src_name = (getattr(getattr(keep, "device", None), "name", None)
+                            or (dev_name if src_id == dev_id else f"device-{src_id}"))
+            moves_meta[keep.id] = (src_name, serial, payload.get("name") or "Item")
+            if src_id == warehouse_id:
                 log("INFO", f"  inventory item {serial} restored from "
                             f"Warehouse-Stock-HQ to device id={dev_id}")
             else:
                 log("INFO", f"  inventory item {serial} moved from device id="
-                            f"{_rec_device_id(keep)} to device id={dev_id}")
+                            f"{src_id} to device id={dev_id}")
         else:
             creates.append(payload)
     if updates:
         api.dcim.inventory_items.update(updates)
     if moves:
-        _move_inventory_items(api, list(moves), {k: {"id": k, **v} for k, v in moves.items()})
+        if _move_inventory_items(api, list(moves),
+                                 {k: {"id": k, **v} for k, v in moves.items()}):
+            for iid, (src_name, serial, label) in moves_meta.items():
+                change_log.record(
+                    "inventory", "moved", dev_name, device_id=dev_id,
+                    peer_device=src_name,
+                    object_desc=f"{label} serial={serial}",
+                    before=src_name, after=dev_name,
+                    details={"item_id": iid})
     if creates:
         api.dcim.inventory_items.create(creates)
     for rec in deletes:
         try:
             rec.delete()
+            rid = _rec_device_id(rec)
+            owner = (getattr(getattr(rec, "device", None), "name", None)
+                     or (dev_name if rid == dev_id else f"device-{rid}"))
+            change_log.record(
+                "inventory", "removed", owner,
+                device_id=rid if isinstance(rid, int) else None,
+                object_desc=f"{getattr(rec, 'name', None) or 'Item'} "
+                            f"serial={getattr(rec, 'serial', None) or '?'}",
+                before=owner, after=owner,
+                details={"reason": "duplicate", "item_id": getattr(rec, "id", None)})
             log("INFO", f"  inventory duplicate serial {rec.serial} "
                         f"(id={rec.id}) deleted")
         except Exception as e:

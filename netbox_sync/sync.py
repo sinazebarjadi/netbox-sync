@@ -89,6 +89,7 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
 from netbox_sync.scanner import scan_all
 from netbox_sync.utils import resolve_site, identity_mac
 from netbox_sync.netbox import get_netbox, ensure_device_interface
+from netbox_sync import change_log
 
 
 def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
@@ -340,6 +341,7 @@ def _live_device_ids(api, live_ips, cf_ip_field, cf_enabled_field):
 
 
 def run_sync():
+    change_log.start_run()
     log("INFO", "=" * 60)
     log("INFO", "Unified sync started (servers + storage + SAN + Cisco switches)")
     log("INFO", "=" * 60)
