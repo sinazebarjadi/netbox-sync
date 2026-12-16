@@ -13,6 +13,7 @@ from .skills_prompt import get_system_prompt
 from .utils import (StreamAccumulator, parse_sse_line, parse_tool_arguments,
                     interface_name_variants, decode_stream_line,
                     _declared_charset, repair_mojibake)
+from .fastpath import is_lookup_token, format_device_card, permission_message
 
 logger = logging.getLogger('netbox_chat')
 
@@ -450,6 +451,28 @@ class NetBoxChatAPI:
         return model.objects.restrict(self.user, 'view')
 
     @staticmethod
+    def _denied(result, *stems):
+        """Attach permission-denied stems to a tool result (deduplicated)."""
+        if not isinstance(result, dict):
+            return result
+        current = list(result.get("permission_denied") or [])
+        for stem in stems:
+            if stem and stem not in current:
+                current.append(stem)
+        if current:
+            result["permission_denied"] = current
+        return result
+
+    def _hidden(self, model, **filters):
+        """True when matching data exists but the current user may not view it."""
+        try:
+            if not model.objects.filter(**filters).exists():
+                return False
+            return not self._qs(model).filter(**filters).exists()
+        except Exception:
+            return False
+
+    @staticmethod
     def _brief(obj, fields):
         return {f: str(getattr(obj, f, '') or '') for f in fields}
 
@@ -547,14 +570,25 @@ class NetBoxChatAPI:
                 'assigned_object_type').first()
             if ip and ip.assigned_object:
                 device = getattr(ip.assigned_object, 'device', None)
-        component_matches = []
         if not device:
             component_matches = self._component_matches(identifier)
             for d in self._devices_for_components(component_matches):
                 device = d
                 break
         if not device:
-            return {"error": f"Device not found: {identifier}"}
+            from dcim.models import Device as DevModel, InventoryItem
+            denied = []
+            if (self._hidden(DevModel, name__icontains=identifier) or
+                    self._hidden(DevModel, serial__icontains=identifier) or
+                    self._hidden(DevModel, asset_tag__icontains=identifier) or
+                    self._hidden(DevModel, serial__iexact=identifier)):
+                denied.append("dcim.device")
+            if self._hidden(InventoryItem, serial__icontains=identifier):
+                denied.append("dcim.inventoryitem")
+            if self._hidden(IPAddress, address__istartswith=identifier):
+                denied.append("ipam.ipaddress")
+            result = {"error": f"Device not found: {identifier}"}
+            return self._denied(result, *denied) if denied else result
         result = self._device_card(device)
         if component_matches:
             result["component_matches"] = component_matches
@@ -595,6 +629,17 @@ class NetBoxChatAPI:
                 for d in devices
             ],
         }
+        if total == 0 and not devices:
+            from dcim.models import Device as DevModel, InventoryItem
+            denied = []
+            if (self._hidden(DevModel, name__icontains=query) or
+                    self._hidden(DevModel, serial__icontains=query) or
+                    self._hidden(DevModel, asset_tag__icontains=query)):
+                denied.append("dcim.device")
+            if self._hidden(InventoryItem, serial__icontains=query):
+                denied.append("dcim.inventoryitem")
+            if denied:
+                return self._denied(result, *denied)
         if component_matches:
             result["component_matches"] = component_matches
         return result
@@ -605,18 +650,25 @@ class NetBoxChatAPI:
         qs = self._qs(Rack).select_related('site').annotate(_device_count=Count('devices'))
         if site:
             qs = qs.filter(site__name__icontains=site)
-        return {"count": qs.count(), "racks": [
+        count = qs.count()
+        rows = [
             {"name": r.name, "site": str(r.site), "u_height": r.u_height,
              "devices": getattr(r, '_device_count', None)}
             for r in qs[:100]
-        ]}
+        ]
+        result = {"count": count, "racks": rows}
+        if count == 0 and Rack.objects.exists():
+            self._denied(result, "dcim.rack")
+        return result
 
     def _tool_netbox_rack_inventory(self, rack, **kw):
         from dcim.models import Rack, Device
         rack_obj = self._qs(Rack).filter(name__iexact=rack).first() \
             or self._qs(Rack).filter(name__icontains=rack).first()
         if not rack_obj:
-            return {"error": f"Rack not found: {rack}"}
+            denied = ["dcim.rack"] if self._hidden(Rack, name__iexact=rack) else []
+            result = {"error": f"Rack not found: {rack}"}
+            return self._denied(result, *denied) if denied else result
         devices = self._qs(Device).filter(rack=rack_obj).select_related(
             'role', 'device_type').order_by('-position')
         return {
@@ -657,21 +709,31 @@ class NetBoxChatAPI:
             qs = qs.filter(site__name__icontains=site)
         if group:
             qs = qs.filter(group__name__icontains=group)
-        return {"count": qs.count(), "vlans": [
+        count = qs.count()
+        rows = [
             {"vid": v.vid, "name": v.name, "site": str(v.site) if v.site else None,
              "group": str(v.group) if v.group else None, "status": v.get_status_display()}
             for v in qs[:200]
-        ]}
+        ]
+        result = {"count": count, "vlans": rows}
+        if count == 0 and VLAN.objects.exists():
+            self._denied(result, "ipam.vlan")
+        return result
 
     def _tool_netbox_list_sites(self, **kw):
         from dcim.models import Site
         qs = self._qs(Site)
-        return {"count": qs.count(), "sites": [
+        count = qs.count()
+        rows = [
             {"name": s.name, "slug": s.slug, "status": s.get_status_display(),
              "region": str(s.region) if s.region else None,
              "description": (s.description or '')[:100]}
             for s in qs[:200]
-        ]}
+        ]
+        result = {"count": count, "sites": rows}
+        if count == 0 and Site.objects.exists():
+            self._denied(result, "dcim.site")
+        return result
 
     def _tool_netbox_ip_lookup(self, ip, **kw):
         from ipam.models import IPAddress
@@ -679,7 +741,12 @@ class NetBoxChatAPI:
         obj = self._qs(IPAddress).filter(address=addr).first() \
             or self._qs(IPAddress).filter(address__istartswith=ip).first()
         if not obj:
-            return {"error": f"IP not found: {ip}"}
+            denied = []
+            if self._hidden(IPAddress, address=addr) or \
+                    self._hidden(IPAddress, address__istartswith=ip):
+                denied.append("ipam.ipaddress")
+            result = {"error": f"IP not found: {ip}"}
+            return self._denied(result, *denied) if denied else result
         assigned = obj.assigned_object
         device = getattr(assigned, 'device', None) or getattr(assigned, 'parent_object', None)
         return {
@@ -697,7 +764,11 @@ class NetBoxChatAPI:
         qs = self._qs(VLAN).select_related('site', 'group')
         obj = qs.filter(vid=int(vlan)).first() if str(vlan).isdigit() else qs.filter(name__icontains=vlan).first()
         if not obj:
-            return {"error": f"VLAN not found: {vlan}"}
+            filters = ({"vid": int(vlan)} if str(vlan).isdigit()
+                       else {"name__icontains": vlan})
+            denied = ["ipam.vlan"] if self._hidden(VLAN, **filters) else []
+            result = {"error": f"VLAN not found: {vlan}"}
+            return self._denied(result, *denied) if denied else result
         from ipam.models import Prefix
         prefixes = self._qs(Prefix).filter(vlan=obj)
         return {
@@ -744,28 +815,42 @@ class NetBoxChatAPI:
 
     def _tool_netbox_interface_details(self, device, **kw):
         from dcim.models import Device, Interface
+        from ipam.models import IPAddress
+        from django.contrib.contenttypes.models import ContentType
         dev = self._qs(Device).filter(name__iexact=device).first() \
             or self._qs(Device).filter(name__icontains=device).first()
         if not dev:
             return {"error": f"Device not found: {device}"}
-        qs = self._qs(Interface).filter(device=dev).prefetch_related('ip_addresses')
+        ct = ContentType.objects.get_for_model(Interface)
+        qs = self._qs(Interface).filter(device=dev)
         total = qs.count()
-        return {
-            "device": dev.name,
-            "interface_count": total,
-            "interfaces": [
+        denied = False
+        interfaces = []
+        for i in qs[:200]:
+            ips = [str(ip.address) for ip in self._qs(IPAddress).filter(
+                assigned_object_type=ct, assigned_object_id=i.id)]
+            try:
+                if i.ip_addresses.count() > len(ips):
+                    denied = True
+            except Exception:
+                pass
+            interfaces.append(
                 {"name": i.name, "type": i.get_type_display() if i.type else None,
                  "enabled": i.enabled, "description": (i.description or '')[:100],
-                 "ips": [str(ip.address) for ip in i.ip_addresses.all()]}
-                for i in qs[:200]
-            ],
-        }
+                 "ips": ips})
+        result = {"device": dev.name, "interface_count": total,
+                  "interfaces": interfaces}
+        if denied:
+            self._denied(result, "ipam.ipaddress")
+        return result
 
     def _tool_netbox_prefix_full(self, prefix, **kw):
         from ipam.models import Prefix, IPAddress
         pfx = self._qs(Prefix).filter(prefix=prefix).first()
         if not pfx:
-            return {"error": f"Prefix not found: {prefix}"}
+            denied = ["ipam.prefix"] if self._hidden(Prefix, prefix=prefix) else []
+            result = {"error": f"Prefix not found: {prefix}"}
+            return self._denied(result, *denied) if denied else result
         ips = self._qs(IPAddress).filter(address__net_contained_or_equal=str(pfx.prefix))
         return {
             "prefix": str(pfx.prefix),
@@ -812,7 +897,9 @@ class NetBoxChatAPI:
         s = self._qs(Site).filter(name__iexact=site).first() \
             or self._qs(Site).filter(name__icontains=site).first()
         if not s:
-            return {"error": f"Site not found: {site}"}
+            denied = ["dcim.site"] if self._hidden(Site, name__icontains=site) else []
+            result = {"error": f"Site not found: {site}"}
+            return self._denied(result, *denied) if denied else result
         racks = self._qs(Rack).filter(site=s)
         devices = self._qs(Device).filter(site=s)
         role_rows = (devices.values('role__name')
@@ -911,11 +998,20 @@ class NetBoxChatAPI:
 
     def _device_interfaces(self, device, limit=150):
         from dcim.models import Interface
-        qs = self._qs(Interface).filter(device=device).prefetch_related('ip_addresses')
+        from ipam.models import IPAddress
+        from django.contrib.contenttypes.models import ContentType
+        ct = ContentType.objects.get_for_model(Interface)
+        qs = self._qs(Interface).filter(device=device)
         total = qs.count()
-        out = []
+        out, denied = [], False
         for i in qs[:limit]:
-            ips = [str(ip.address) for ip in i.ip_addresses.all()]
+            ips = [str(ip.address) for ip in self._qs(IPAddress).filter(
+                assigned_object_type=ct, assigned_object_id=i.id)]
+            try:
+                if i.ip_addresses.count() > len(ips):
+                    denied = True
+            except Exception:
+                pass
             mac = getattr(i, 'mac_address', None)
             out.append({
                 "name": i.name,
@@ -925,7 +1021,7 @@ class NetBoxChatAPI:
                 "ips": ips,
                 "description": (i.description or '')[:100],
             })
-        return out, total
+        return out, total, denied
 
     def _cable_end_label(self, term):
         """Human label for one CableTermination: 'Device:iface' or fallback."""
@@ -972,11 +1068,13 @@ class NetBoxChatAPI:
         if not device:
             return {"error": f"Device not found: {identifier}"}
         result = self._device_card(device)
-        interfaces, iface_total = self._device_interfaces(device)
+        interfaces, iface_total, ip_denied = self._device_interfaces(device)
         result["interface_count"] = iface_total
         result["interfaces"] = interfaces
         result["cables"] = self._device_cables(device)
         result["power"] = self._device_power_ports(device)
+        if ip_denied:
+            self._denied(result, "ipam.ipaddress")
         return result
 
     def _tool_netbox_rack_full(self, rack, site=None, **kw):
@@ -986,7 +1084,9 @@ class NetBoxChatAPI:
             qs = qs.filter(site__name__icontains=site)
         r = qs.first() or qs.filter(name__icontains=rack).first()
         if not r:
-            return {"error": f"Rack not found: {rack}"}
+            denied = ["dcim.rack"] if self._hidden(Rack, name__iexact=rack) else []
+            result = {"error": f"Rack not found: {rack}"}
+            return self._denied(result, *denied) if denied else result
         devices = self._qs(r.devices.model).filter(rack=r).select_related('role', 'device_type').order_by('-position')
         feeds = self._qs(PowerFeed).filter(rack=r)
         return {
@@ -1010,7 +1110,10 @@ class NetBoxChatAPI:
         from ipam.models import IPAddress, Prefix
         addr = self._qs(IPAddress).filter(address__istartswith=ip).select_related('vrf').first()
         if not addr:
-            return {"error": f"IP not found: {ip}"}
+            denied = ["ipam.ipaddress"] if (
+                self._hidden(IPAddress, address__istartswith=ip)) else []
+            result = {"error": f"IP not found: {ip}"}
+            return self._denied(result, *denied) if denied else result
         result = {
             "address": str(addr.address),
             "status": addr.get_status_display(),
@@ -1219,17 +1322,34 @@ class NetBoxChatAPI:
     def _tool_netbox_get_vm(self, name, **kw):
         vm = self._resolve_vm(name)
         if not vm:
-            return {"error": f"VM not found: {name}"}
+            denied = (["virtualization.virtualmachine"]
+                      if self._hidden(VirtualMachine, name__iexact=name) else [])
+            result = {"error": f"VM not found: {name}"}
+            return self._denied(result, *denied) if denied else result
         return self._vm_card(vm)
 
     def _tool_netbox_vm_full(self, name, **kw):
         vm = self._resolve_vm(name)
         if not vm:
-            return {"error": f"VM not found: {name}"}
+            denied = (["virtualization.virtualmachine"]
+                      if self._hidden(VirtualMachine, name__iexact=name) else [])
+            result = {"error": f"VM not found: {name}"}
+            return self._denied(result, *denied) if denied else result
         card = self._vm_card(vm)
+        from ipam.models import IPAddress
+        from django.contrib.contenttypes.models import ContentType
+        from virtualization.models import VMInterface
+        ct = ContentType.objects.get_for_model(VMInterface)
+        denied = False
         ifaces = []
         for it in vm.interfaces.all():
-            ips = [str(ip.address) for ip in it.ip_addresses.all()]
+            ips = [str(ip.address) for ip in self._qs(IPAddress).filter(
+                assigned_object_type=ct, assigned_object_id=it.id)]
+            try:
+                if it.ip_addresses.count() > len(ips):
+                    denied = True
+            except Exception:
+                pass
             ifaces.append({
                 "name": it.name, "mac": str(it.mac_address) if it.mac_address else None,
                 "enabled": it.enabled, "ips": ips,
@@ -1425,10 +1545,31 @@ class NetBoxChatAPI:
             except Exception:
                 result_data = {}
             if isinstance(result_data, dict) and "error" in result_data:
-                return f"متأسفانه اطلاعاتی پیدا نشد: {result_data['error']}"
+                msg = f"متأسفانه اطلاعاتی پیدا نشد: {result_data['error']}"
+                if result_data.get("permission_denied"):
+                    msg += "\n\n" + permission_message(result_data["permission_denied"])
+                return msg
             return ("نتایج جستجو:\n```json\n"
                     f"{json.dumps(result_data, indent=2, ensure_ascii=False)}\n```")
         return "نتایج:\n" + "\n---\n".join(tool_outputs)
+
+    def _fast_lookup(self, message, tool_results):
+        """Instant answer for a bare identifier when the prefetch found it.
+
+        Safe: only a successful get_device result (or an explicit permission
+        denial) short-circuits the LLM; anything else falls through to AI.
+        """
+        if not is_lookup_token(message) or len(tool_results) != 1:
+            return None
+        try:
+            data = json.loads(tool_results[0].get("content") or "{}")
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("name") or data.get("permission_denied"):
+            return format_device_card(data)
+        return None
 
     def chat(self, message, session=None, history=None):
         """Send chat message to Snapp AI with multi-round tool calling."""
@@ -1438,6 +1579,14 @@ class NetBoxChatAPI:
         logger.info(f"Chat request from {self.user.username} (session={getattr(session, 'id', None)}): {message[:100]}")
         session, messages, tool_results, tool_calls_trace, tool_cache = \
             self._chat_prepare(message, session=session, history=history)
+
+        fast = self._fast_lookup(message, tool_results)
+        if fast:
+            logger.info("Fast lookup answered without an AI round-trip")
+            self._save_message("assistant", fast,
+                               tool_calls=tool_calls_trace or None, session=session)
+            return {"response": fast, "session_id": session.id,
+                    "session_title": session.title}
 
         try:
             rounds = 0
@@ -1517,6 +1666,16 @@ class NetBoxChatAPI:
         except Exception as e:
             logger.exception("Unexpected error preparing chat")
             yield {"type": "error", "error": f"Unexpected error: {e}"}
+            return
+
+        fast = self._fast_lookup(message, tool_results)
+        if fast:
+            logger.info("Fast lookup answered without an AI round-trip")
+            self._save_message("assistant", fast,
+                               tool_calls=tool_calls_trace or None, session=session)
+            yield {"type": "token", "text": fast}
+            yield {"type": "done", "response": fast,
+                   "session_id": session.id, "session_title": session.title}
             return
         try:
             rounds = 0
