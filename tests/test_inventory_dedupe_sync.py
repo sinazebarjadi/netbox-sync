@@ -10,6 +10,7 @@ import pytest
 
 import netbox_sync.netbox as nbx
 from netbox_sync import utils as u
+import netbox_sync.change_log as cl
 
 
 @pytest.fixture(autouse=True)
@@ -248,4 +249,25 @@ def test_unchanged_inventory_records_nothing(monkeypatch):
         nbx.sync_inventory(7, {"S3": _item("S3")}, live_device_ids={7})
     finally:
         cl._WRITER = None
+    assert rows == []
+
+
+def test_duplicate_deletions_are_not_recorded(monkeypatch):
+    """Removing duplicate serial copies is internal housekeeping, not an
+    inventory change: it must never appear in the change log."""
+    old = Rec(1, "S1", 7, "2026-01-01T00:00:00Z")   # older same-device copy
+    new = Rec(2, "S1", 7, "2026-02-01T00:00:00Z")   # freshest copy survives
+    wh = Rec(3, "S2", 99)                            # stale warehouse copy
+    live = Rec(4, "S2", 7)                           # live copy on scanned device
+    for r in (old, new, wh, live):
+        r.device.name = "host-7" if r.device.id == 7 else "Warehouse-Stock-HQ"
+    ep = InvEP([old, new, wh, live]).attach()
+    cl, rows = _setup_recording(monkeypatch, ep)
+    try:
+        nbx.sync_inventory(7, {"S1": _item("S1"), "S2": _item("S2")},
+                           live_device_ids={7})
+    finally:
+        cl._WRITER = None
+    # duplicates were deleted, but nothing is logged
+    assert 1 in ep.deleted_ids and 3 in ep.deleted_ids
     assert rows == []

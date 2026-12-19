@@ -1769,12 +1769,6 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
             for item in items:
                 if item is not keep:
                     item.delete()
-                    change_log.record(
-                        "inventory", "removed", dev_name, device_id=dev_id,
-                        object_desc=f"{getattr(item, 'name', None) or 'Item'} "
-                                    f"serial={s}",
-                        before=dev_name, after=dev_name,
-                        details={"reason": "duplicate", "item_id": item.id})
             by_serial[s] = [keep]
 
     warehouse_id = _get_or_create_warehouse_device(api)
@@ -1827,11 +1821,6 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
         for s, it in drop_dupes:
             try:
                 it.delete()
-                change_log.record(
-                    "inventory", "removed", dev_name, device_id=dev_id,
-                    object_desc=f"{getattr(it, 'name', None) or 'Item'} serial={s}",
-                    before=dev_name, after="Warehouse-Stock-HQ",
-                    details={"reason": "duplicate-warehouse", "item_id": it.id})
                 log("INFO", f"  inventory duplicate serial {s} removed from "
                             f"device id={dev_id} (already in Warehouse-Stock-HQ)")
             except Exception as e:
@@ -1927,16 +1916,6 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
     for rec in deletes:
         try:
             rec.delete()
-            rid = _rec_device_id(rec)
-            owner = (getattr(getattr(rec, "device", None), "name", None)
-                     or (dev_name if rid == dev_id else f"device-{rid}"))
-            change_log.record(
-                "inventory", "removed", owner,
-                device_id=rid if isinstance(rid, int) else None,
-                object_desc=f"{getattr(rec, 'name', None) or 'Item'} "
-                            f"serial={getattr(rec, 'serial', None) or '?'}",
-                before=owner, after=owner,
-                details={"reason": "duplicate", "item_id": getattr(rec, "id", None)})
             log("INFO", f"  inventory duplicate serial {rec.serial} "
                         f"(id={rec.id}) deleted")
         except Exception as e:
