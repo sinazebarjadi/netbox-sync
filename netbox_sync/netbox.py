@@ -186,6 +186,20 @@ def _get_or_create_mgmt_iface(api, dev_id):
         "description": "netbox-sync: management interface",
     })
 
+def _is_usable_mgmt_ip(value):
+    """False for placeholder/broadcast addresses some cameras/NVRs report."""
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(str(value).split("/")[0])
+    except ValueError:
+        return False
+    if addr.is_unspecified or addr.is_multicast or addr.is_loopback:
+        return False
+    if addr.version == 4 and int(str(addr).split(".")[-1]) in (0, 255):
+        return False
+    return True
+
+
 def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
     """Create/update the management IP in IPAM, assign it to the device's
     carrier interface, and set it as primary IPv4. NetBox REJECTS primary_ip4
@@ -193,6 +207,10 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
     is iface_name when given (real SVI/subinterface), else the synthetic
     mgmt interface. Existing IPAM records are reused unchanged (any mask);
     an IP already assigned to ANOTHER device is left alone."""
+    if not _is_usable_mgmt_ip(ip):
+        log("DEBUG", f"  management IP {ip!r} is a placeholder/network "
+                     f"address — skipping for device id={dev_id}")
+        return None
     api = get_netbox()
     existing = list(api.ipam.ip_addresses.filter(address=str(ip)))
     if existing:
@@ -287,14 +305,25 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
     current = getattr(old_primary, "id", None)
     if current != ip_id:
         api.dcim.devices.update([{"id": dev_id, "primary_ip4": ip_id}])
-        change_log.record(
-            "ip", "changed",
-            (getattr(dev, "name", None) or f"device-{dev_id}"),
-            device_id=dev_id,
-            object_desc=f"management IP {ip}",
-            before=str(getattr(old_primary, "address", "") or ""),
-            after=str(ip),
-            details={"ip_id": ip_id})
+        # Only log a real, applied change: some devices (cameras with a
+        # placeholder IP) reject/ignore the assignment and would otherwise
+        # produce the same "change" on every nightly run.
+        try:
+            fresh = api.dcim.devices.get(id=dev_id)
+            applied = getattr(getattr(fresh, "primary_ip4", None), "address", None)
+        except Exception:
+            applied = None
+        before_text = str(getattr(old_primary, "address", "") or "")
+        if applied and str(applied).split("/")[0] == str(ip).split("/")[0] \
+                and str(applied) != before_text:
+            change_log.record(
+                "ip", "changed",
+                (getattr(dev, "name", None) or f"device-{dev_id}"),
+                device_id=dev_id,
+                object_desc=f"management IP {ip}",
+                before=before_text,
+                after=str(applied),
+                details={"ip_id": ip_id})
     return ip_id
 
 
@@ -596,14 +625,22 @@ def ensure_fortigate_device(probe, ha=None):
 
 def _mark_offline(dev_id, dev_name, cf_key, label):
     try:
-        get_netbox().dcim.devices.update([{
+        api = get_netbox()
+        previous = None
+        try:
+            rec = api.dcim.devices.get(id=dev_id)
+            previous = getattr(rec, "status", None)
+        except Exception:
+            pass
+        api.dcim.devices.update([{
             "id": dev_id, "status": "offline",
             "custom_fields": {cf_key: False},
         }])
-        change_log.record("status", "offline", dev_name, device_id=dev_id,
-                          object_desc=f"{label} offline",
-                          after="offline",
-                          details={"family": label})
+        if previous != "offline":
+            change_log.record("status", "offline", dev_name, device_id=dev_id,
+                              object_desc=f"{label} offline",
+                              after="offline",
+                              details={"family": label})
         log("WARN", f"  {label} marked offline: {dev_name} (id={dev_id})")
     except Exception as e:
         log("ERROR", f"  Could not mark {label} offline {dev_name}: {e}")

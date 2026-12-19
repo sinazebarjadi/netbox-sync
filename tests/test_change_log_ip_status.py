@@ -15,14 +15,34 @@ def _capture(monkeypatch):
 def test_mark_offline_is_recorded(monkeypatch):
     rows = _capture(monkeypatch)
     updates = []
+    dev = SimpleNamespace(status="active")
     api = SimpleNamespace(dcim=SimpleNamespace(
-        devices=SimpleNamespace(update=lambda p: updates.extend(p))))
+        devices=SimpleNamespace(update=lambda p: updates.extend(p),
+                                get=lambda **kw: dev)))
     monkeypatch.setattr(nb, "get_netbox", lambda: api)
     nb._mark_offline(5, "host-5", "redfish_enabled", "Server")
     assert len(rows) == 1
     r = rows[0]
     assert (r["category"], r["action"]) == ("status", "offline")
     assert r["device"] == "host-5" and r["device_id"] == 5
+
+
+def test_mark_offline_already_offline_records_nothing(monkeypatch):
+    rows = _capture(monkeypatch)
+    dev = SimpleNamespace(status="offline")
+    api = SimpleNamespace(dcim=SimpleNamespace(
+        devices=SimpleNamespace(update=lambda p: None, get=lambda **kw: dev)))
+    monkeypatch.setattr(nb, "get_netbox", lambda: api)
+    nb._mark_offline(5, "host-5", "redfish_enabled", "Server")
+    assert rows == []
+
+
+def test_unusable_ip_is_not_recorded(monkeypatch):
+    rows = _capture(monkeypatch)
+    api = SimpleNamespace()
+    monkeypatch.setattr(nb, "get_netbox", lambda: api)
+    assert nb.ensure_primary_ip(7, "192.168.0.0", "host-7") is None
+    assert rows == []
 
 
 def test_device_seen_again_is_recorded_online(monkeypatch):
@@ -41,21 +61,31 @@ def test_primary_ip_change_is_recorded(monkeypatch):
     ip_rec = SimpleNamespace(id=10, assigned_object_id=None,
                              assigned_object_type=None)
     iface = SimpleNamespace(id=11)
-    dev = SimpleNamespace(name="host-7",
-                          primary_ip4=SimpleNamespace(address="10.0.0.1/32"))
+    dev = {"name": "host-7",
+           "primary_ip4": SimpleNamespace(id=9, address="10.0.0.1/32")}
     device_updates = []
+
+    def do_update(payloads):
+        for p in payloads:
+            if "primary_ip4" in p:
+                dev["primary_ip4"] = SimpleNamespace(id=p["primary_ip4"],
+                                                     address="10.0.0.2/32")
+        device_updates.extend(payloads)
+
     api = SimpleNamespace(
         ipam=SimpleNamespace(ip_addresses=SimpleNamespace(
             filter=lambda **kw: [ip_rec],
             update=lambda p: None)),
         dcim=SimpleNamespace(
             interfaces=SimpleNamespace(get=lambda **kw: iface),
-            devices=SimpleNamespace(get=lambda **kw: dev,
-                                    update=lambda p: device_updates.extend(p))))
+            devices=SimpleNamespace(
+                get=lambda **kw: SimpleNamespace(
+                    name=dev["name"], primary_ip4=dev["primary_ip4"]),
+                update=do_update)))
     monkeypatch.setattr(nb, "get_netbox", lambda: api)
     nb.ensure_primary_ip(7, "10.0.0.2", "host-7")
     assert len(rows) == 1
     r = rows[0]
     assert (r["category"], r["action"]) == ("ip", "changed")
-    assert r["before"] == "10.0.0.1/32" and r["after"] == "10.0.0.2"
+    assert r["before"] == "10.0.0.1/32" and r["after"] == "10.0.0.2/32"
     assert r["device"] == "host-7"
