@@ -1,12 +1,49 @@
 """Reusable collector and typed mapping configuration objects."""
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
+import re
 import uuid
 
-from django.core.exceptions import ValidationError
-from django.db import models
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.db import OperationalError, ProgrammingError, models
 from django.utils import timezone
 
 from .config_schema import FAMILY_SPECS, PUBLIC_SPECS, _normalize_valid
+
+COLLECTOR_FAMILY_CHOICES = tuple(
+    (key, specs["range"].category) for key, specs in FAMILY_SPECS.items()
+) + (("vcenter", "vCenter"),)
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
+
+
+def _validate_vcenter_hosts(raw_hosts):
+    if raw_hosts is None:
+        return []
+    if isinstance(raw_hosts, str):
+        items = [part.strip() for part in raw_hosts.replace(";", ",").split(",") if part.strip()]
+    elif isinstance(raw_hosts, (list, tuple)):
+        items = [str(item or "").strip() for item in raw_hosts if str(item or "").strip()]
+    else:
+        raise ValueError("Enter a valid vCenter hostname or IPv4 address.")
+    normalized = []
+    for item in items:
+        host = item
+        if "://" in host:
+            host = host.split("://", 1)[1]
+        host = host.split("/", 1)[0].strip()
+        if not host:
+            raise ValueError("Enter a valid vCenter hostname or IPv4 address.")
+        try:
+            addr = ip_address(host)
+            if addr.version != 4:
+                raise ValueError("Only IPv4 addresses or hostnames are supported for vCenter.")
+            canonical = str(addr)
+        except ValueError:
+            if not _HOSTNAME_RE.match(host) or "/" in host:
+                raise ValueError(f"'{item}' is not a valid vCenter hostname or IPv4 address.")
+            canonical = host.lower()
+        if canonical not in normalized:
+            normalized.append(canonical)
+    return normalized
 
 
 CREDENTIAL_KINDS = (
@@ -26,8 +63,7 @@ MAPPING_KINDS = (
 class SyncCollectorProfile(models.Model):
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     name = models.CharField(max_length=100, unique=True)
-    family = models.CharField(max_length=40, choices=tuple(
-        (key, specs["range"].category) for key, specs in FAMILY_SPECS.items()))
+    family = models.CharField(max_length=40, choices=COLLECTOR_FAMILY_CHOICES)
     enabled = models.BooleanField(default=True)
     credential = models.ForeignKey("SyncCredential", on_delete=models.PROTECT,
                                    related_name="collector_profiles")
@@ -41,11 +77,78 @@ class SyncCollectorProfile(models.Model):
     class Meta:
         ordering = ("created_at", "uuid")
 
+    @property
+    def options(self):
+        if hasattr(self, "_options_cache"):
+            return self._options_cache
+        if not self.pk:
+            self._options_cache = {}
+            return self._options_cache
+        try:
+            self._options_cache = dict(self.source_options.options or {})
+        except (ObjectDoesNotExist, OperationalError, ProgrammingError):
+            self._options_cache = {}
+        return self._options_cache
+
+    @options.setter
+    def options(self, value):
+        self._options_cache = dict(value or {})
+        self._options_dirty = True
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        if getattr(self, "_options_dirty", False) or getattr(self, "_options_cache", None):
+            try:
+                SyncCollectorSourceOptions.objects.update_or_create(
+                    profile=self, defaults={"options": dict(self._options_cache or {})})
+                self._options_dirty = False
+            except (OperationalError, ProgrammingError):
+                pass
+
     def clean(self):
         errors = {}
+        self.options = dict(self.options or {})
+        self.additional_ports = dict(self.additional_ports or {})
         if self.credential_id and self.credential.kind != "username_password":
             errors["credential"] = "Select a compatible username and password credential."
-        if self.family:
+        if self.family == "vcenter":
+            try:
+                self.addresses = _validate_vcenter_hosts(self.addresses)
+            except ValueError as exc:
+                errors["addresses"] = str(exc)
+            try:
+                port = int(self.primary_port)
+                if not (1 <= port <= 65535):
+                    raise ValueError
+                self.primary_port = port
+            except (TypeError, ValueError):
+                errors["primary_port"] = "Enter a valid primary port."
+            if self.additional_ports:
+                errors["additional_ports"] = "Select only supported collector ports."
+            if self.enabled and not self.addresses:
+                errors["addresses"] = "Add a vCenter hostname or IPv4 address, or disable this source."
+            raw_dc_map = self.options.get("dc_site_map", "")
+            if raw_dc_map:
+                try:
+                    pairs = _normalize_valid(PUBLIC_SPECS["VCENTER_DC_SITE_MAP"], raw_dc_map)
+                    self.options["dc_site_map"] = [[str(k).strip(), str(v).strip()] for k, v in pairs]
+                except (TypeError, ValueError) as exc:
+                    errors["options"] = str(exc)
+            else:
+                self.options["dc_site_map"] = []
+            for flag in ("cabling_enabled", "ethernet_enabled", "ilo_enabled"):
+                self.options[flag] = bool(self.options.get(flag, True))
+            if self.enabled and not errors.get("addresses"):
+                others = SyncCollectorProfile.objects.filter(family="vcenter", enabled=True)
+                if self.pk:
+                    others = others.exclude(pk=self.pk)
+                hosts = {host.lower() for host in self.addresses}
+                for other in others:
+                    if hosts & {str(h).lower() for h in (other.addresses or [])}:
+                        errors["addresses"] = (
+                            f"This vCenter host overlaps enabled collector '{other.name}'.")
+                        break
+        elif self.family:
             specs = FAMILY_SPECS.get(self.family)
             if specs:
                 base = specs["range"]
@@ -72,21 +175,17 @@ class SyncCollectorProfile(models.Model):
                         self.additional_ports[name] = _normalize_valid(spec, value)
                     except (TypeError, ValueError):
                         errors["additional_ports"] = "Enter valid collector ports."
+                if self.family == "san_switch" and "strict_host_key" in self.options:
+                    self.options["strict_host_key"] = bool(self.options["strict_host_key"])
+                if self.family == "storage" and self.options.get("auth_hash"):
+                    if self.options["auth_hash"] not in ("md5", "sha256"):
+                        errors["options"] = "Select either md5 or sha256 storage authentication hash."
             networks = [ip_network(address) for address in self.addresses]
             others = SyncCollectorProfile.objects.filter(family=self.family, enabled=True)
             if self.pk:
                 others = others.exclude(pk=self.pk)
             if self.enabled:
                 for other in others:
-                    if self.credential.kind != "username_password":
-                        continue
-                    if (other.credential_id != self.credential_id
-                            or other.primary_port != self.primary_port
-                            or other.additional_ports != self.additional_ports):
-                        errors["credential"] = (
-                            "Enabled profiles for one collector type must share the same credential "
-                            "and port settings.")
-                        break
                     if any(network.overlaps(ip_network(address))
                            for network in networks for address in other.addresses):
                         errors["addresses"] = (
@@ -104,6 +203,7 @@ class SyncCollectorProfile(models.Model):
                 self.credential.current_version.uuid) if self.credential.current_version_id else None,
             "addresses": list(self.addresses), "primary_port": self.primary_port,
             "additional_ports": dict(self.additional_ports),
+            "options": dict(self.options or {}),
         }
 
     def __str__(self):
@@ -111,6 +211,13 @@ class SyncCollectorProfile(models.Model):
 
     def __bool__(self):
         return self.pk is not None
+
+
+class SyncCollectorSourceOptions(models.Model):
+    profile = models.OneToOneField(
+        SyncCollectorProfile, on_delete=models.CASCADE, related_name="source_options",
+    )
+    options = models.JSONField(default=dict, blank=True)
 
 
 class SyncMapping(models.Model):

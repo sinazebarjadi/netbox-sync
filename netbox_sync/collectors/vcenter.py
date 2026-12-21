@@ -5,6 +5,8 @@ TLS context, pulls every VirtualMachine, and normalizes it to a plain dict
 for the NetBox writer (netbox_sync.vcenter_sync). Never powers or modifies
 anything.
 """
+import json
+import os
 import ssl
 
 from pyVim.connect import Disconnect, SmartConnect
@@ -17,10 +19,52 @@ _SSL_CTX.check_hostname = False
 _SSL_CTX.verify_mode = ssl.CERT_NONE
 
 
-def connect(host):
+def configured_vcenters():
+    """Return list of (name, host, port, user, password, options) dicts."""
+    raw = os.getenv("NETBOX_SYNC_VCENTERS_JSON")
+    if raw:
+        try:
+            items = json.loads(raw)
+            if isinstance(items, list):
+                out = []
+                for item in items:
+                    if not isinstance(item, dict) or not item.get("host"):
+                        continue
+                    out.append({
+                        "name": str(item.get("name") or item["host"]),
+                        "host": str(item["host"]),
+                        "port": int(item.get("port") or 443),
+                        "username": item.get("username") or VCENTER_USER,
+                        "password": item.get("password") or VCENTER_PASS,
+                        "dc_site_map": item.get("dc_site_map") or [],
+                        "cabling_enabled": bool(item.get("cabling_enabled", True)),
+                        "ethernet_enabled": bool(item.get("ethernet_enabled", True)),
+                        "ilo_enabled": bool(item.get("ilo_enabled", True)),
+                    })
+                if out:
+                    return out
+        except Exception as exc:
+            log("WARN", f"Failed to parse NETBOX_SYNC_VCENTERS_JSON: {exc}")
+    return [
+        {
+            "name": name,
+            "host": host,
+            "port": 443,
+            "username": VCENTER_USER,
+            "password": VCENTER_PASS,
+            "dc_site_map": [],
+            "cabling_enabled": True,
+            "ethernet_enabled": True,
+            "ilo_enabled": True,
+        }
+        for name, host in VCENTERS
+    ]
+
+
+def connect(host, *, user=None, pwd=None, port=443):
     """SmartConnect to a vCenter; returns the ServiceInstance."""
-    return SmartConnect(host=host, user=VCENTER_USER, pwd=VCENTER_PASS,
-                        sslContext=_SSL_CTX, port=443, connectionPoolTimeout=15)
+    return SmartConnect(host=host, user=user or VCENTER_USER, pwd=pwd or VCENTER_PASS,
+                        sslContext=_SSL_CTX, port=int(port or 443), connectionPoolTimeout=15)
 
 
 def _datacenter_of(vm):
@@ -153,9 +197,10 @@ def extract_vm(vm, datacenter, vcenter):
 def collect_all():
     """Return {vcenter_name: [extract_vm(...), ...]} for all configured vCenters."""
     result = {}
-    for name, host in VCENTERS:
+    for entry in configured_vcenters():
+        name, host = entry["name"], entry["host"]
         try:
-            si = connect(host)
+            si = connect(host, user=entry["username"], pwd=entry["password"], port=entry["port"])
         except Exception as e:
             log("ERROR", f"vCenter {name} ({host}) connect failed: {e}")
             result[name] = []
@@ -248,9 +293,10 @@ def _host_serial(host):
 def collect_host_adapters():
     """Return [extract_host_adapters(...), ...] for every host in all vCenters."""
     out = []
-    for name, host in VCENTERS:
+    for entry in configured_vcenters():
+        name, host = entry["name"], entry["host"]
         try:
-            si = connect(host)
+            si = connect(host, user=entry["username"], pwd=entry["password"], port=entry["port"])
         except Exception as e:
             log("ERROR", f"vCenter {name} ({host}) connect failed: {e}")
             continue
@@ -301,9 +347,10 @@ def collect_host_port_map():
     exactly which physical switch port each vmnic is connected to.
     """
     out = {}
-    for name, host in VCENTERS:
+    for entry in configured_vcenters():
+        name, host = entry["name"], entry["host"]
         try:
-            si = connect(host)
+            si = connect(host, user=entry["username"], pwd=entry["password"], port=entry["port"])
         except Exception as e:
             log("ERROR", f"vCenter {name} ({host}) connect failed: {e}")
             continue

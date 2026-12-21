@@ -57,19 +57,31 @@ _DC_SITE_MAP = dict(_DEFAULT_DC_SITE_MAP)
 
 
 def _load_dc_site_map():
-    """Parse VCENTER_DC_SITE_MAP ("dc:Site,...") over the built-in default."""
+    """Parse VCENTER_DC_SITE_MAP ("dc:Site,...") and per-vCenter overrides over defaults."""
+    import json
+    import os
     from netbox_sync.config import VCENTER_DC_SITE_MAP as raw
-    if not raw:
-        return dict(_DEFAULT_DC_SITE_MAP)
     out = dict(_DEFAULT_DC_SITE_MAP)
-    for pair in str(raw).split(","):
-        pair = pair.strip()
-        if ":" not in pair:
-            continue
-        key, site = pair.split(":", 1)
-        key, site = key.strip().lower(), site.strip()
-        if key and site:
-            out[key] = site
+    if raw:
+        for pair in str(raw).split(","):
+            pair = pair.strip()
+            if ":" not in pair:
+                continue
+            key, site = pair.split(":", 1)
+            key, site = key.strip().lower(), site.strip()
+            if key and site:
+                out[key] = site
+    raw_vc = os.getenv("NETBOX_SYNC_VCENTERS_JSON")
+    if raw_vc:
+        try:
+            for item in json.loads(raw_vc):
+                for pair in item.get("dc_site_map") or []:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        k, s = str(pair[0]).strip().lower(), str(pair[1]).strip()
+                        if k and s:
+                            out[k] = s
+        except Exception:
+            pass
     return out
 
 

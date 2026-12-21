@@ -1,32 +1,118 @@
 {% extends "base/layout.html" %}
 {% load static %}
-{% block title %}Synchronization configuration history{% endblock %}
-{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+
+{% block title %}NetBox Sync &mdash; Revision History{% endblock %}
+
+{% block head %}
+  <link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">
+{% endblock %}
+
 {% block content %}
-<main class="control-center" aria-labelledby="history-title">
-  <h1 id="history-title">Configuration history</h1>
-  <p class="control-center-note">Immutable revisions contain public settings and credential presence only. Applying an older revision creates a new revision.</p>
-  {% for item in history %}
-    <section class="control-center-fieldset" aria-labelledby="revision-{{ item.revision.number }}">
-      <h2 id="revision-{{ item.revision.number }}">Revision {{ item.revision.number }} — {{ item.revision.get_status_display }}</h2>
-      <p>{{ item.revision.created_at }} · {{ item.revision.get_source_display }} · {{ item.revision.created_by|default:"System" }}</p>
-      {% if item.diff %}
-        <dl>{% for name, values in item.diff.items %}<dt><code>{{ name }}</code></dt><dd>From {{ values.left }} to {{ values.right }}</dd>{% endfor %}</dl>
-      {% else %}<p>No public setting changes from the preceding revision.</p>{% endif %}
-      {% for event in item.events %}<p>{{ event.created_at }} — {{ event.message }}</p>{% endfor %}
-      <div class="control-center-actions">
-        <form method="post" action="{% url 'plugins:netbox_sync_plugin:clone_revision' item.revision.uuid %}">
-          {% csrf_token %}<input type="hidden" name="confirm" value="yes">
-          <button class="btn btn-outline-secondary" type="submit">Apply as a new revision</button>
-        </form>
-        {% if item.revision.status == "pending" or item.revision.status == "failed" %}
-          <form method="post" action="{% url 'plugins:netbox_sync_plugin:retry_activation' item.revision.uuid %}">
-            {% csrf_token %}<input type="hidden" name="confirm" value="yes">
-            <button class="btn btn-outline-primary" type="submit">Retry worker activation</button>
-          </form>
-        {% endif %}
+<main class="nbx-shell control-center" aria-labelledby="history-title">
+  {% include "netbox_sync_plugin/control_center_shell.html" %}
+
+  <div class="nbx-toolbar">
+    <nav class="nbx-subtabs" aria-label="Diagnostics and Audit">
+      <a class="nbx-subtab" href="{% url 'plugins:netbox_sync_plugin:connection_tests' %}">Live Connectivity Probes</a>
+      <a class="nbx-subtab" href="{% url 'plugins:netbox_sync_plugin:configuration_history' %}" aria-current="page">Revision History &amp; Backup</a>
+    </nav>
+    {% if export_url %}
+      <a class="nbx-btn" href="{{ export_url }}">Export Redacted Config JSON</a>
+    {% endif %}
+  </div>
+
+  {% if messages %}
+    <ul class="nbx-alert-list" aria-live="polite">
+      {% for message in messages %}
+        <li class="nbx-alert{% if message.tags %} nbx-alert--{{ message.tags }}{% endif %}">{{ message }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  <section class="nbx-card nbx-card--flush">
+    <div class="nbx-card-header">
+      <div>
+        <h2 id="history-title">Configuration Revisions</h2>
+        <p class="nbx-card-sub">Immutable configuration snapshots with human-readable change diffs and worker activation tracking.</p>
       </div>
-    </section>
-  {% empty %}<p>No managed configuration revisions exist.</p>{% endfor %}
+    </div>
+
+    {% if history %}
+      <div style="display: grid; gap: 0.75rem; padding: 1rem;">
+        {% for entry in history %}
+          <article class="nbx-card" style="background: var(--nbx-surface-alt); box-shadow: none;">
+            <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem;">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;">
+                <strong class="nbx-mono">Revision #{{ entry.revision.number }}</strong>
+                <span class="nbx-pill {% if entry.revision.status == 'active' %}nbx-pill--ok{% elif entry.revision.status == 'failed' %}nbx-pill--err{% elif entry.revision.status == 'pending' %}nbx-pill--warn{% else %}nbx-pill--muted{% endif %}">
+                  {{ entry.revision.status }}
+                </span>
+                <span style="font-size: 0.76rem; color: var(--nbx-muted);">
+                  via {{ entry.revision.source }} &bull; {{ entry.revision.created_at }} &bull; {{ entry.revision.created_by|default:"system" }} &bull; {{ entry.revision.credential_names|length }} credential(s) configured
+                </span>
+              </div>
+
+              <div style="display: inline-flex; flex-wrap: wrap; gap: 0.4rem;">
+                <form method="post" action="{% url 'plugins:netbox_sync_plugin:clone_revision' entry.revision.uuid %}" data-inline-confirm-wrap>
+                  {% csrf_token %}
+                  <input type="hidden" name="confirm" value="yes">
+                  <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-open>Clone Revision</button>
+                  <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+                    <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm Clone</button>
+                    <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+                  </span>
+                </form>
+                <form method="post" action="{% url 'plugins:netbox_sync_plugin:retry_activation' entry.revision.uuid %}" data-inline-confirm-wrap>
+                  {% csrf_token %}
+                  <input type="hidden" name="confirm" value="yes">
+                  <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-open>Retry Activation</button>
+                  <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+                    <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm Retry</button>
+                    <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+                  </span>
+                </form>
+              </div>
+            </div>
+
+            {% if entry.friendly_diffs %}
+              <div style="display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.7rem;">
+                {% for item in entry.friendly_diffs %}
+                  <span class="nbx-diff-row nbx-diff-row--{{ item.kind }}">
+                    {% if item.kind == "added" %}+{% elif item.kind == "removed" %}-{% else %}~{% endif %}
+                    {{ item.label }} ({{ item.key }}): {{ item.left }} &rarr; {{ item.right }}
+                  </span>
+                {% endfor %}
+              </div>
+            {% else %}
+              <div style="margin-top: 0.6rem; font-size: 0.76rem; color: var(--nbx-muted);">No public setting changes vs previous revision (credential rotation or clone).</div>
+            {% endif %}
+
+            {% if entry.events %}
+              <ul style="margin: 0.65rem 0 0; padding-left: 1.1rem; font-size: 0.75rem; color: var(--nbx-muted);">
+                {% for event in entry.events %}
+                  <li><span class="nbx-mono">{{ event.created_at }}</span> &mdash; {{ event.message }}</li>
+                {% endfor %}
+              </ul>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="sync-empty">No configuration revisions recorded yet.</p>
+    {% endif %}
+  </section>
+
+  <section class="nbx-card">
+    <h2 class="nbx-card-title">Management CLI Operations</h2>
+    <p class="nbx-card-sub">
+      Server-side maintenance commands available to administrators:
+    </p>
+    <pre class="nbx-mono" style="margin: 0.65rem 0 0; padding: 0.65rem 0.8rem; border-radius: 6px; border: 1px solid var(--nbx-border); background: var(--nbx-surface-alt); font-size: 0.76rem; overflow-x: auto;">python manage.py netbox_sync rotate-credentials
+python manage.py netbox_sync schedule</pre>
+  </section>
 </main>
+{% endblock %}
+
+{% block javascript %}
+  <script src="{% static 'netbox_sync_plugin/control-center.js' %}" defer></script>
 {% endblock %}

@@ -146,7 +146,9 @@ def test_template_uses_local_assets_accessible_chart_and_confirmed_csrf_post():
     assert "operations.js" in template and "operations.css" in template
     assert "https://" not in template and "fetch(" not in script
     assert "createElementNS" in script
-    assert "#dce4de" in stylesheet and "prefers-reduced-motion" in stylesheet
+    base_css = Path("netbox_sync_plugin/static/netbox_sync_plugin/control-center.css").read_text(encoding="utf-8")
+    assert "var(--nbx-" in stylesheet and "prefers-reduced-motion" in stylesheet
+    assert '[data-bs-theme="dark"]' in base_css
 
 
 def test_navigation_exposes_operations_only_with_history_permission():

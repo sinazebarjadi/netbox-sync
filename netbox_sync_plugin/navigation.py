@@ -23,10 +23,10 @@ def _configuration_item(name, text):
 
 menu_items = (
     _OPERATIONS,
-    _configuration_item("general_settings", "General settings"),
-    _configuration_item("collectors", "Collectors"),
+    _configuration_item("general_settings", "Settings"),
+    _configuration_item("collectors", "Sources"),
     _configuration_item("mappings", "Mappings"),
     _configuration_item("credentials", "Credentials"),
-    _configuration_item("connection_tests", "Connection tests"),
-    _configuration_item("configuration_history", "Configuration history"),
+    _configuration_item("connection_tests", "Diagnostics"),
+    _configuration_item("configuration_history", "History"),
 )

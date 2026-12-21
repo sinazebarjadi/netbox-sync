@@ -1,29 +1,97 @@
 {% extends "base/layout.html" %}
 {% load static configuration %}
 
-{% block title %}{{ title|default:"Synchronization settings" }}{% endblock %}
-{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+{% block title %}NetBox Sync &mdash; {{ title }}{% endblock %}
+
+{% block head %}
+  <link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">
+{% endblock %}
 
 {% block content %}
-<main class="control-center" aria-labelledby="configuration-title">
-  <h1 id="configuration-title">{{ title|default:"Synchronization settings" }}</h1>
-  {% include "netbox_sync_plugin/catalog_navigation.html" with resource="general_settings" %}
-  <p class="control-center-note" role="status">{{ applies_message|default:"Changes apply to future synchronization runs; they are not yet live until activation is confirmed." }}</p>
-  <form method="post" class="control-center-form">
+<main class="nbx-shell control-center" aria-labelledby="config-title">
+  {% include "netbox_sync_plugin/catalog_navigation.html" %}
+
+  {% if messages %}
+    <ul class="nbx-alert-list" aria-live="polite">
+      {% for message in messages %}
+        <li class="nbx-alert{% if message.tags %} nbx-alert--{{ message.tags }}{% endif %}">{{ message }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if form.errors %}
+    <div class="nbx-alert nbx-alert--error">Review highlighted settings below and confirm before applying.</div>
+    {% if form.non_field_errors %}
+      <div class="nbx-alert nbx-alert--error">{{ form.non_field_errors }}</div>
+    {% endif %}
+  {% endif %}
+
+  <form method="post" style="display: grid; gap: 1rem;">
     {% csrf_token %}
-    {{ form.base_revision_id }}
-    {{ form.non_field_errors }}
-    {% for legend, names in form.fieldsets %}
-      <fieldset class="control-center-fieldset">
-        <legend>{{ legend }}</legend>
-        {% for name in names %}
-          {% with field=form|configuration_field:name %}
-            {% if field %}{% include "netbox_sync_plugin/configuration_field.html" %}{% endif %}
-          {% endwith %}
+    {% if revision %}<input type="hidden" name="base_revision_id" value="{{ revision.uuid }}">{% endif %}
+
+    <div class="nbx-settings-layout">
+      <aside class="nbx-settings-nav" data-settings-nav aria-label="Settings Categories">
+        {% for heading, names in form.fieldsets %}
+          <button type="button" class="nbx-settings-nav-btn{% if forloop.first %} is-active{% endif %}" data-settings-tab="sec-{{ forloop.counter }}">
+            <span>{{ heading }}</span>
+            <span class="nbx-tab-badge">{{ names|length }}</span>
+          </button>
         {% endfor %}
-      </fieldset>
-    {% endfor %}
-    <button type="submit" class="btn btn-primary">Save configuration</button>
+      </aside>
+
+      <div class="nbx-card" style="display: grid; gap: 1rem;">
+        <p class="nbx-card-sub" style="margin: 0;">Edits are not yet live until saved; each saved revision applies only after worker activation.</p>
+        {% for heading, names in form.fieldsets %}
+          <section class="is-hidden" data-settings-pane="sec-{{ forloop.counter }}" aria-label="{{ heading }}">
+            <fieldset class="nbx-settings-fieldset" style="border: 0; padding: 0; margin: 0;">
+            <div style="border-bottom: 1px solid var(--nbx-border); padding-bottom: 0.65rem; margin-bottom: 0.9rem;">
+              <h2 class="nbx-card-title">{{ heading }}</h2>
+              {% if heading == "Virtualization and host cabling" %}
+                <p class="nbx-card-sub">
+                  Multi-vCenter endpoints are best managed as separate sources in
+                  <a href="{% url 'plugins:netbox_sync_plugin:collectors' %}?family=vcenter" style="color: var(--nbx-accent);">Sources &rarr; vCenter</a>.
+                  Defaults below govern global host cabling and fallback options.
+                </p>
+              {% endif %}
+            </div>
+            <div class="nbx-form-grid">
+              {% for name in names %}
+                {% with field=form|configuration_field:name %}
+                  {% if field %}
+                    <div class="nbx-field{% if field.errors %} nbx-field-error{% endif %}">
+                      {% if field.field.widget.input_type == "checkbox" %}
+                        <label for="{{ field.id_for_label }}" style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer; padding-top: 0.35rem;">
+                          {{ field }} {{ field.label }}
+                        </label>
+                      {% else %}
+                        <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                        {{ field }}
+                      {% endif %}
+                      {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+                      {{ field.errors }}
+                    </div>
+                  {% endif %}
+                {% endwith %}
+              {% endfor %}
+            </div>
+            </fieldset>
+          </section>
+        {% endfor %}
+
+        <div class="nbx-confirm-box" style="margin-top: 0.5rem;">
+          <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
+            <input type="checkbox" name="confirm" value="yes">
+            Confirm saving configuration revision and dispatching worker activation
+          </label>
+          <button type="submit" class="nbx-btn nbx-btn--primary">Apply &amp; Activate Settings</button>
+        </div>
+      </div>
+    </div>
   </form>
 </main>
+{% endblock %}
+
+{% block javascript %}
+  <script src="{% static 'netbox_sync_plugin/control-center.js' %}" defer></script>
 {% endblock %}

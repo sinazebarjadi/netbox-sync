@@ -158,11 +158,11 @@ from .configuration_models import (  # noqa: E402
     SyncConfigurationRevision, SyncConfigurationState, SyncConnectionTest,
     SyncCredential, SyncCredentialVersion,
 )
-from .catalog_models import SyncCollectorProfile, SyncMapping  # noqa: E402
+from .catalog_models import SyncCollectorProfile, SyncCollectorSourceOptions, SyncMapping  # noqa: E402
 
 __all__ = [
     "SyncState", "SyncRun", "SyncFamilyResult", "SyncIssue",
-    "SyncCollectorProfile", "SyncMapping",
+    "SyncCollectorProfile", "SyncCollectorSourceOptions", "SyncMapping",
     "SyncConfigurationRevision", "SyncConfigurationState", "SyncCredential",
     "SyncCredentialVersion", "SyncConfigurationActivation",
     "SyncConfigurationEvent", "SyncConnectionTest",

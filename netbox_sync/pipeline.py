@@ -50,7 +50,9 @@ def run_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
 
     if mode == "vcenter":
         from netbox_sync.vcenter_sync import sync_vcenter_all
-        if not os.getenv("VCENTERS") or not (os.getenv("VCENTER_USER") and os.getenv("VCENTER_PASS")):
+        has_json_vc = bool(os.getenv("NETBOX_SYNC_VCENTERS_JSON"))
+        has_env_vc = bool(os.getenv("VCENTERS") and os.getenv("VCENTER_USER") and os.getenv("VCENTER_PASS"))
+        if not has_json_vc and not has_env_vc:
             message = "VCENTERS, VCENTER_USER, and VCENTER_PASS are required for vCenter synchronization"
             result.failures.append({"stage": "vcenter", "message": message})
             result.summary = sanitize_text(f"Synchronization failed: vcenter: {message}")

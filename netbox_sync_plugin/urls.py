@@ -7,6 +7,7 @@ app_name = "netbox_sync_plugin"
 
 urlpatterns = [
     path("operations/", views.OperationsView.as_view(), name="operations"),
+    path("operations/status/", views.OperationsStatusView.as_view(), name="operations_status"),
     path("run/", views.RunSyncView.as_view(), name="run"),
     path("sync-device/", views.SyncSingleDeviceView.as_view(), name="sync_device"),
     path("runs/<int:run_id>/cancel/", cancellation_views.CancelSyncView.as_view(), name="cancel"),
@@ -22,12 +23,15 @@ urlpatterns = [
     path("settings/collectors/add/", catalog_views.CollectorObjectView.as_view(), name="collector_add"),
     path("settings/collectors/<uuid:object_uuid>/edit/", catalog_views.CollectorObjectView.as_view(), name="collector_edit"),
     path("settings/collectors/<uuid:object_uuid>/delete/", catalog_views.CollectorDeleteView.as_view(), name="collector_delete"),
+    path("settings/collectors/<uuid:object_uuid>/run/", views.RunSourceView.as_view(), name="collector_run"),
     path("settings/mappings/add/", catalog_views.MappingObjectView.as_view(), name="mapping_add"),
     path("settings/mappings/<uuid:object_uuid>/edit/", catalog_views.MappingObjectView.as_view(), name="mapping_edit"),
     path("settings/mappings/<uuid:object_uuid>/delete/", catalog_views.MappingDeleteView.as_view(), name="mapping_delete"),
     path("settings/import/", configuration_views.ImportConfigurationView.as_view(), name="import_configuration"),
     path("settings/history/", configuration_views.ConfigurationHistoryView.as_view(), name="configuration_history"),
+    path("settings/history/export/", configuration_views.ExportConfigurationView.as_view(), name="export_configuration"),
     path("settings/history/<uuid:revision_uuid>/clone/", configuration_views.CloneRevisionView.as_view(), name="clone_revision"),
     path("settings/history/<uuid:revision_uuid>/retry/", configuration_views.RetryActivationView.as_view(), name="retry_activation"),
     path("tests/", tests_views.ConnectionTestView.as_view(), name="connection_tests"),
+    path("tests/status/", tests_views.ConnectionTestStatusView.as_view(), name="connection_tests_status"),
 ]

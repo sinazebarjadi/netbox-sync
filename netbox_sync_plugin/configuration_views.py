@@ -1,23 +1,28 @@
 """Superuser-only native configuration pages; all writes use confirmed POST."""
+import json
 import os
 
 from django.contrib import messages
 from django.contrib.auth.mixins import AccessMixin
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import transaction
-from django.http import Http404, HttpResponseRedirect
+from django.http import Http404, HttpResponse, HttpResponseRedirect
 from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
+from django.utils import timezone
 from django.views.generic import FormView, TemplateView, View
 
+from .config_schema import redacted
 from .configuration import (
     ConfigurationService, ConfigurationValidationError, environment_import_guidance,
     queue_activation,
 )
+from .configuration_forms import FRIENDLY_LABELS
 from .credentials import CredentialError, CredentialStore
 from .forms import CollectorsForm, CredentialsForm, GeneralSettingsForm, MappingsForm
 from .models import SyncConfigurationRevision, SyncCredential
+from .ui_context import control_center_context
 
 
 def configuration_url(name):
@@ -110,7 +115,9 @@ class GeneralSettingsView(ConfigurationFormView):
     success_name = "general_settings"
 
     def get_context_data(self, **kwargs):
-        return super().get_context_data(title="General settings", **kwargs)
+        context = super().get_context_data(title="Settings", **kwargs)
+        context.update(control_center_context(self.request, active_tab="settings"))
+        return context
 
 
 class CollectorsView(ConfigurationFormView):
@@ -160,12 +167,15 @@ class ImportConfigurationView(SuperuserRequiredMixin, TemplateView):
         return super().dispatch(request, *args, **kwargs)
 
     def get_context_data(self, **kwargs):
-        return super().get_context_data(
+        context = super().get_context_data(**kwargs)
+        context.update(control_center_context(self.request, active_tab="settings"))
+        context.update(
             title="Import legacy environment configuration",
             heading="Review legacy environment settings",
             explanation=environment_import_guidance(),
             preview=ConfigurationService.import_preview(os.environ),
             action=configuration_url("import_configuration"), **kwargs)
+        return context
 
     def post(self, request):
         if request.POST.get("confirm") != "yes":
@@ -187,16 +197,83 @@ class ConfigurationHistoryView(SuperuserRequiredMixin, TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
+        context.update(control_center_context(self.request, active_tab="audit", audit_subtab="history"))
         revisions = list(SyncConfigurationRevision.objects.select_related("created_by").all()[:100])
-        context.update(revisions=revisions, current=ConfigurationService().current(),
-                       history=[{"revision": revision, "events": revision.events.all(),
-                                 "diff": self.diff_for(revision)} for revision in revisions])
+        history = []
+        for revision in revisions:
+            diff = self.diff_for(revision)
+            history.append({
+                "revision": revision,
+                "events": revision.events.all(),
+                "diff": diff,
+                "friendly_diffs": self.friendly_diffs(diff),
+            })
+        context.update(
+            revisions=revisions,
+            current=ConfigurationService().current(),
+            export_url=configuration_url("export_configuration"),
+            history=history,
+        )
         return context
+
+    @staticmethod
+    def _format_diff_value(value):
+        if isinstance(value, dict) and "configured" in value and len(value) == 1:
+            return "Configured (write-only)" if value["configured"] else "Unset"
+        if isinstance(value, bool):
+            return "Enabled" if value else "Disabled"
+        if isinstance(value, list):
+            if not value:
+                return "None"
+            if len(value) <= 4 and all(not isinstance(item, (list, dict)) for item in value):
+                return ", ".join(str(item) for item in value)
+            if len(value) <= 3:
+                return ", ".join(
+                    " -> ".join(str(part) for part in item) if isinstance(item, (list, tuple)) else str(item)
+                    for item in value
+                )
+            return f"{len(value)} entries"
+        if value in ("", None):
+            return "Empty"
+        return str(value)
+
+    @classmethod
+    def friendly_diffs(cls, diff):
+        rows = []
+        for key, pair in diff.items():
+            left = cls._format_diff_value(pair.get("left"))
+            right = cls._format_diff_value(pair.get("right"))
+            label = FRIENDLY_LABELS.get(key) or key.replace("_", " ").title()
+            kind = "added" if left in ("Empty", "None", "Unset") and right not in ("Empty", "None", "Unset") else (
+                "removed" if right in ("Empty", "None", "Unset") and left not in ("Empty", "None", "Unset") else "changed"
+            )
+            rows.append({"key": key, "label": label, "kind": kind, "left": left, "right": right})
+        return rows
 
     @staticmethod
     def diff_for(revision):
         previous = SyncConfigurationRevision.objects.filter(number__lt=revision.number).order_by("-number").first()
         return ConfigurationService.diff(previous.payload if previous else {}, revision.payload)
+
+
+class ExportConfigurationView(SuperuserRequiredMixin, View):
+    http_method_names = ("get", "options")
+
+    def get(self, request):
+        current = ConfigurationService().current()
+        payload = {
+            "exported_at": timezone.now().isoformat(),
+            "revision_number": current.number if current else None,
+            "revision_uuid": str(current.uuid) if current else None,
+            "settings": redacted(current.payload) if current else {},
+            "catalog": current.catalog_payload if current else {},
+        }
+        response = HttpResponse(
+            json.dumps(payload, indent=2, sort_keys=True),
+            content_type="application/json; charset=utf-8",
+        )
+        response["Content-Disposition"] = 'attachment; filename="netbox-sync-config-redacted.json"'
+        return response
 
 
 class RevisionActionView(SuperuserRequiredMixin, View):

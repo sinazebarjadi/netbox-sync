@@ -1,25 +1,277 @@
 {% extends "base/layout.html" %}
 {% load static %}
-{% block title %}Synchronization {{ title }}{% endblock %}
-{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+
+{% block title %}NetBox Sync &mdash; {{ title }}{% endblock %}
+
+{% block head %}
+  <link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">
+{% endblock %}
+
 {% block content %}
-<main class="control-center" aria-labelledby="catalog-title">
-  <div class="control-center-toolbar">
-    <div><h1 id="catalog-title">{{ title }}</h1><p class="control-center-note">Independent objects. Changes to collectors and mappings apply after revision activation.</p></div>
-    <a class="btn btn-primary" href="{{ add_url }}">+ Add {% if resource == "credentials" %}credential{% elif resource == "collectors" %}collector{% else %}mapping{% endif %}</a>
-  </div>
-  {% include "netbox_sync_plugin/catalog_navigation.html" %}
-  {% if messages %}<ul class="control-center-messages" aria-live="polite">{% for message in messages %}<li>{{ message }}</li>{% endfor %}</ul>{% endif %}
-  {% if settings_url %}<p><a href="{{ settings_url }}">Select NetBox and AssetExplorer API credentials</a></p>{% endif %}
-  {% if resource == "mappings" %}<nav class="control-center-tabs" aria-label="Mapping categories">{% for key, label in mapping_kinds.items %}<a href="?kind={{ key }}"{% if selected_kind == key %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>{% endif %}
-  <div class="control-center-preview" role="region" tabindex="0" aria-label="{{ title }} object list">
-    <table class="table table-hover control-center-table"><thead><tr>{% for column in columns %}<th>{{ column }}</th>{% endfor %}<th>Actions</th></tr></thead>
-      <tbody>{% for row in rows %}<tr>{% for value in row.values %}<td>{{ value }}</td>{% endfor %}<td class="control-center-actions">
-        {% if resource == "credentials" and row.editable %}<a href="{% url 'plugins:netbox_sync_plugin:credential_edit' row.object.uuid %}">Edit</a><a href="{% url 'plugins:netbox_sync_plugin:credential_rotate' row.object.uuid %}">Rotate</a>{% endif %}
-        {% if resource == "collectors" %}<a href="{% url 'plugins:netbox_sync_plugin:collector_edit' row.object.uuid %}">Edit</a>{% endif %}
-        {% if resource == "mappings" %}<a href="{% url 'plugins:netbox_sync_plugin:mapping_edit' row.object.uuid %}">Edit</a>{% endif %}
-        {% if row.editable %}{% if resource == "credentials" %}<form method="post" action="{% url 'plugins:netbox_sync_plugin:credential_delete' row.object.uuid %}"{% elif resource == "collectors" %}<form method="post" action="{% url 'plugins:netbox_sync_plugin:collector_delete' row.object.uuid %}"{% else %}<form method="post" action="{% url 'plugins:netbox_sync_plugin:mapping_delete' row.object.uuid %}"{% endif %} class="control-center-inline">{% csrf_token %}<input type="hidden" name="confirm" value="yes"><button type="submit" class="btn btn-link">Delete</button></form>{% endif %}
-      </td></tr>{% empty %}<tr><td colspan="{{ columns|length|add:1 }}">No objects yet. Add one to get started.</td></tr>{% endfor %}</tbody></table>
-  </div>
+<main class="nbx-shell control-center" aria-labelledby="catalog-title">
+  {% include "netbox_sync_plugin/control_center_shell.html" %}
+
+  {% if messages %}
+    <ul class="nbx-alert-list" aria-live="polite">
+      {% for message in messages %}
+        <li class="nbx-alert{% if message.tags %} nbx-alert--{{ message.tags }}{% endif %}">{{ message }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  <section class="nbx-card nbx-card--flush">
+    <div class="nbx-card-header">
+      <div>
+        <h2 id="catalog-title">
+          {% if resource == "collectors" %}Sources &amp; Discovery Targets
+          {% elif resource == "credentials" %}Credentials Vault
+          {% else %}Site, Role &amp; Power Mappings{% endif %}
+        </h2>
+        <p class="nbx-card-sub">
+          {% if resource == "collectors" %}
+            Manage Redfish BMCs, switches, storage, NVRs, and multiple vCenter sources with independent credentials.
+          {% elif resource == "credentials" %}
+            Write-only encrypted credentials. Click any row to edit its name or rotate its secret.
+          {% else %}
+            Configure matching priority and site/role mapping rules evaluated during sync.
+          {% endif %}
+        </p>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;">
+        {% if resource == "collectors" %}
+          <select id="source-family-filter" aria-label="Filter by source family"
+                  style="padding: 0.38rem 0.65rem; border-radius: 6px; border: 1px solid var(--nbx-border); background: var(--nbx-surface-alt); color: var(--nbx-text); font-size: 0.8rem;">
+            <option value="all">All Families ({{ rows|length }})</option>
+            {% for key, label in family_choices %}
+              <option value="{{ key }}">{{ label }}</option>
+            {% endfor %}
+          </select>
+          <a class="nbx-btn" href="{{ add_url }}?family=vcenter">+ Add vCenter</a>
+        {% endif %}
+        <a class="nbx-btn nbx-btn--primary" href="{{ add_url }}">
+          + Add {% if resource == "credentials" %}credential{% elif resource == "collectors" %}source{% else %}mapping{% endif %}
+        </a>
+      </div>
+    </div>
+
+    {% if resource == "mappings" %}
+      <div style="padding: 0.75rem 1.15rem; border-bottom: 1px solid var(--nbx-border);">
+        <nav class="nbx-subtabs" aria-label="Mapping categories">
+          {% for key, label in mapping_kinds.items %}
+            <a class="nbx-subtab" href="?kind={{ key }}"{% if selected_kind == key %} aria-current="page"{% endif %}>{{ label }}</a>
+          {% endfor %}
+        </nav>
+      </div>
+    {% endif %}
+
+    {% if rows %}
+      <div class="nbx-table-wrap">
+        <table class="nbx-table">
+          {% if resource == "collectors" %}
+            <thead>
+              <tr>
+                <th>Source Name</th>
+                <th>Family</th>
+                <th>Endpoints / Targets</th>
+                <th>Port &amp; Options</th>
+                <th>Credential</th>
+                <th>Status</th>
+                <th style="text-align: right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in rows %}
+                <tr data-source-family="{{ row.object.family }}">
+                  <td style="font-weight: 600;">{{ row.object.name }}</td>
+                  <td>
+                    <span class="nbx-pill {% if row.object.family == 'vcenter' %}nbx-pill--info{% else %}nbx-pill--muted{% endif %}">
+                      {{ row.family_label }}
+                    </span>
+                  </td>
+                  <td>
+                    <div class="nbx-chip-list">
+                      {% for addr in row.object.addresses|slice:":4" %}
+                        <span class="nbx-chip">{{ addr }}</span>
+                      {% empty %}
+                        <span style="color: var(--nbx-muted); font-size: 0.76rem;">No targets</span>
+                      {% endfor %}
+                      {% if row.object.addresses|length > 4 %}
+                        <span class="nbx-chip">+{{ row.object.addresses|length|add:"-4" }} more</span>
+                      {% endif %}
+                    </div>
+                  </td>
+                  <td class="nbx-mono" style="font-size: 0.76rem; color: var(--nbx-muted);">{{ row.ports_summary }}</td>
+                  <td class="nbx-mono">{{ row.object.credential.name }}</td>
+                  <td>
+                    {% if row.object.enabled %}
+                      <span class="nbx-pill nbx-pill--ok">Enabled</span>
+                    {% else %}
+                      <span class="nbx-pill nbx-pill--muted">Disabled</span>
+                    {% endif %}
+                  </td>
+                  <td style="text-align: right; white-space: nowrap;">
+                    <div style="display: inline-flex; flex-wrap: wrap; gap: 0.35rem; justify-content: flex-end; align-items: center;">
+                      {% if row.object.enabled and row.object.addresses %}
+                        <form method="post" action="{{ row.run_url }}" style="display: inline;" data-inline-confirm-wrap>
+                          {% csrf_token %}
+                          <input type="hidden" name="confirm" value="yes">
+                          <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-open>Run Now</button>
+                          <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+                            <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Run</button>
+                            <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+                          </span>
+                        </form>
+                      {% endif %}
+                      <a class="nbx-btn nbx-btn--sm" href="{{ row.test_url }}">Test</a>
+                      <a class="nbx-btn nbx-btn--sm" href="{{ row.edit_url }}">Edit</a>
+                      <form method="post" action="{{ row.delete_url }}" style="display: inline;" data-inline-confirm-wrap>
+                        {% csrf_token %}
+                        <input type="hidden" name="confirm" value="yes">
+                        <button type="button" class="nbx-btn nbx-btn--danger nbx-btn--sm" data-inline-confirm-open>Delete</button>
+                        <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+                          <button type="submit" class="nbx-btn nbx-btn--danger nbx-btn--sm">Confirm</button>
+                          <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+                        </span>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+
+          {% elif resource == "credentials" %}
+            <thead>
+              <tr>
+                <th>Credential Name</th>
+                <th>Type</th>
+                <th>Secret Status</th>
+                <th>Bound To</th>
+                <th style="text-align: right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in rows %}
+                <tr class="nbx-row-clickable" data-row-href="{{ row.edit_url }}">
+                  <td class="nbx-mono" style="font-weight: 600;">
+                    <a href="{{ row.edit_url }}" style="color: inherit; text-decoration: none;">{{ row.object.name }}</a>
+                  </td>
+                  <td><span class="nbx-pill nbx-pill--muted">{{ row.kind_label }}</span></td>
+                  <td>
+                    {% if row.object.current_version_id %}
+                      <span class="nbx-pill nbx-pill--ok">Stored (write-only)</span>
+                    {% else %}
+                      <span class="nbx-pill nbx-pill--warn">Empty</span>
+                    {% endif %}
+                  </td>
+                  <td style="color: var(--nbx-muted);">{{ row.used_by }}</td>
+                  <td style="text-align: right; white-space: nowrap;">
+                    <div style="display: inline-flex; gap: 0.35rem; align-items: center;">
+                      {% if row.editable %}
+                        <a class="nbx-btn nbx-btn--sm" href="{{ row.edit_url }}">Edit</a>
+                      {% endif %}
+                      <a class="nbx-btn nbx-btn--sm" href="{{ row.rotate_url }}">Rotate</a>
+                      <form method="post" action="{{ row.delete_url }}" style="display: inline;" data-inline-confirm-wrap>
+                        {% csrf_token %}
+                        <input type="hidden" name="confirm" value="yes">
+                        <button type="button" class="nbx-btn nbx-btn--danger nbx-btn--sm" data-inline-confirm-open>Delete</button>
+                        <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+                          <button type="submit" class="nbx-btn nbx-btn--danger nbx-btn--sm">Confirm</button>
+                          <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+                        </span>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+
+          {% else %}
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Key</th>
+                <th>Value</th>
+                <th>Order</th>
+                <th>Status</th>
+                <th style="text-align: right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in rows %}
+                <tr class="nbx-row-clickable" data-row-href="{{ row.edit_url }}">
+                  <td style="font-weight: 600;">{{ row.object.name }}</td>
+                  <td class="nbx-mono">{{ row.object.key }}</td>
+                  <td class="nbx-mono">{{ row.object.value }}</td>
+                  <td class="nbx-mono">{{ row.object.position }}</td>
+                  <td>
+                    <span class="nbx-pill {% if row.object.enabled %}nbx-pill--ok{% else %}nbx-pill--muted{% endif %}">
+                      {% if row.object.enabled %}Enabled{% else %}Disabled{% endif %}
+                    </span>
+                  </td>
+                  <td style="text-align: right; white-space: nowrap;">
+                    <div style="display: inline-flex; gap: 0.35rem; align-items: center;">
+                      <a class="nbx-btn nbx-btn--sm" href="{{ row.edit_url }}">Edit</a>
+                      <form method="post" action="{{ row.delete_url }}" style="display: inline;" data-inline-confirm-wrap>
+                        {% csrf_token %}
+                        <input type="hidden" name="confirm" value="yes">
+                        <button type="button" class="nbx-btn nbx-btn--danger nbx-btn--sm" data-inline-confirm-open>Delete</button>
+                        <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+                          <button type="submit" class="nbx-btn nbx-btn--danger nbx-btn--sm">Confirm</button>
+                          <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+                        </span>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          {% endif %}
+        </table>
+      </div>
+    {% else %}
+      <p class="sync-empty">
+        No {% if resource == "collectors" %}sources{% else %}{{ resource }}{% endif %} configured yet. Click the button above to create one.
+      </p>
+    {% endif %}
+  </section>
+
+  {% if resource == "credentials" and general_credentials_form %}
+    <section class="nbx-card">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.85rem;">
+        <div>
+          <h2 class="nbx-card-title">API Credential Bindings</h2>
+          <p class="nbx-card-sub">Select which stored API credentials power NetBox and AssetExplorer integrations.</p>
+        </div>
+        <a class="nbx-btn nbx-btn--sm" href="{{ general_credentials_url }}">Open Full Binding Form</a>
+      </div>
+      <form method="post" action="{{ general_credentials_url }}" style="display: grid; gap: 0.9rem;">
+        {% csrf_token %}
+        <div class="nbx-form-grid">
+          {% for field in general_credentials_form %}
+            {% if field.name != "vcenter_credential" %}
+              <div class="nbx-field{% if field.errors %} nbx-field-error{% endif %}">
+                <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                {{ field }}
+                {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+                {{ field.errors }}
+              </div>
+            {% endif %}
+          {% endfor %}
+        </div>
+        <div class="nbx-confirm-box">
+          <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
+            <input type="checkbox" name="confirm" value="yes">
+            Confirm updating API credential bindings and queue worker activation
+          </label>
+          <button type="submit" class="nbx-btn nbx-btn--primary">Save Bindings</button>
+        </div>
+      </form>
+    </section>
+  {% endif %}
 </main>
+{% endblock %}
+
+{% block javascript %}
+  <script src="{% static 'netbox_sync_plugin/control-center.js' %}" defer></script>
 {% endblock %}
