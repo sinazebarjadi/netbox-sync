@@ -1,0 +1,23 @@
+{% extends "base/layout.html" %}
+{% load static %}
+{% block title %}Synchronization collectors{% endblock %}
+{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+{% block content %}
+<main class="control-center" aria-labelledby="collectors-title">
+  <h1 id="collectors-title">Collectors</h1>
+  <p class="control-center-note" role="status">{{ applies_message|default:"Changes apply to future runs; disabled collectors are not yet live until the revision is activated." }}</p>
+  <form method="post" class="control-center-form">
+    {% csrf_token %}
+    {{ form.base_revision_id }}
+    {{ form.non_field_errors }}
+    {% for family, fields in form.collector_fieldsets %}
+      <fieldset class="control-center-fieldset" data-collector-group>
+        <legend>{{ family }}</legend>
+        {% for field in fields %}{% include "netbox_sync_plugin/configuration_field.html" %}{% endfor %}
+      </fieldset>
+    {% endfor %}
+    <button type="submit" class="btn btn-primary">Save collectors</button>
+  </form>
+</main>
+{% endblock %}
+{% block javascript %}<script src="{% static 'netbox_sync_plugin/control-center.js' %}" defer></script>{% endblock %}

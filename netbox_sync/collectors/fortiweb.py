@@ -33,13 +33,14 @@ class FortiWebSession:
     """FortiWeb /api/v2.0 client. get(path) returns the envelope's 'results'
     (dict or list) and raises on transport errors, non-2xx, or errcode."""
 
-    def __init__(self, ip, port=None, timeout=20):
+    def __init__(self, ip, port=None, timeout=20, credentials=None):
         self.base = f"https://{ip}:{port or FORTIWEB_PORT}"
         self.timeout = timeout
         self.s = requests.Session()
         self.s.verify = False
+        self.username, self.password = credentials or (FORTIWEB_USER, FORTIWEB_PASS)
         self.s.headers.update({
-            "Authorization": _auth_header(FORTIWEB_USER, FORTIWEB_PASS),
+            "Authorization": _auth_header(self.username, self.password),
             "Content-Type": "application/json",
         })
 
@@ -55,6 +56,9 @@ class FortiWebSession:
             raise RuntimeError(f"FortiWeb {path} error: "
                                f"{body.get('message') or body.get('errcode')}")
         return body.get("results") if isinstance(body, dict) else body
+
+    def close(self):
+        self.s.close()
 
 # ── parsers ──────────────────────────────────────────────────────────────────
 

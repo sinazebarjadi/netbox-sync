@@ -1,15 +1,14 @@
-"""sync_single_device must pass collected stack data to ensure_cisco_device.
+"""single_device must pass collected stack data to ensure_cisco_device.
 
 Regression: the single-device path called ensure_fn(probe) without the
 collector's `stack`, so a 2-member stack synced as ONE device instead of one
 device per chassis member. The nightly path passes stack=data.get("stack").
 """
-import sync_single_device as ssd
+import netbox_sync.single_device as ssd
 
 
-def _run_main(monkeypatch, argv, collect_data, ensure_calls):
-    """Drive ssd.main() with faked probe/collect/ensure for the cisco family."""
-    monkeypatch.setattr(ssd, "_validate_config", lambda: None)
+def _run_single(monkeypatch, collect_data, ensure_calls):
+    """Drive ssd.sync_single_device() with faked probe/collect/ensure for cisco."""
     monkeypatch.setattr(ssd, "get_netbox", lambda: object())
     monkeypatch.setattr(ssd, "ensure_custom_fields", lambda: None)
     monkeypatch.setattr(ssd, "ensure_primary_ip", lambda *a, **k: None)
@@ -32,9 +31,7 @@ def _run_main(monkeypatch, argv, collect_data, ensure_calls):
     # cisco family entry: (probe, collect, ensure)
     monkeypatch.setitem(ssd.FAMILIES, "cisco", (fake_probe, fake_collect, fake_ensure))
 
-    monkeypatch.setattr("sys.argv", ["sync_single_device.py", "1.2.3.4", "--type", "cisco"])
-    rc = ssd.main()
-    return rc
+    return ssd.sync_single_device("1.2.3.4", family="cisco")
 
 
 def test_cisco_single_device_passes_stack(monkeypatch):
@@ -44,7 +41,7 @@ def test_cisco_single_device_passes_stack(monkeypatch):
     ]
     data = {"inventory": {}, "stack": stack}
     calls = []
-    rc = _run_main(monkeypatch, None, data, calls)
+    rc = _run_single(monkeypatch, data, calls)
     assert rc == 0
     assert len(calls) == 1
     # stack MUST be forwarded so ensure_cisco_device creates one device/member
@@ -55,7 +52,7 @@ def test_cisco_single_device_no_stack(monkeypatch):
     """A non-stack switch: stack=None (or absent) is forwarded as-is."""
     data = {"inventory": {}}  # no "stack" key
     calls = []
-    rc = _run_main(monkeypatch, None, data, calls)
+    rc = _run_single(monkeypatch, data, calls)
     assert rc == 0
     assert len(calls) == 1
     assert calls[0]["stack"] is None
@@ -75,9 +72,6 @@ def test_cisco_single_device_syncs_interfaces(monkeypatch):
     calls = []
     synced = {}
 
-    # ssd imported the name directly; patch it there. Also stub the pieces
-    # that touch the network (VLAN group, SVI/primary, IPAM) — only the
-    # interface sync matters for this regression.
     monkeypatch.setattr(ssd, "sync_cisco_interfaces",
                         lambda dev_id, p: synced.__setitem__("ifaces", (dev_id, list(p))))
     monkeypatch.setattr(ssd, "sync_interface_vlans", lambda *a, **k: None)
@@ -88,7 +82,7 @@ def test_cisco_single_device_syncs_interfaces(monkeypatch):
     monkeypatch.setattr(ssd, "ensure_vlan_group", lambda *a, **k: 1)
     monkeypatch.setattr(ssd, "sync_cisco_vlans", lambda *a, **k: {})
 
-    rc = _run_main(monkeypatch, None, data, calls)
+    rc = _run_single(monkeypatch, data, calls)
     assert rc == 0
     assert synced.get("ifaces") is not None, "sync_cisco_interfaces was never called"
     dev_id, got_ports = synced["ifaces"]

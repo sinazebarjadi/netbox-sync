@@ -1,0 +1,32 @@
+{% extends "base/layout.html" %}
+{% load static configuration %}
+{% block title %}Synchronization mappings{% endblock %}
+{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+{% block content %}
+<main class="control-center" aria-labelledby="mappings-title">
+  <h1 id="mappings-title">Mappings</h1>
+  <p class="control-center-note" role="status">{{ applies_message|default:"Ordered mapping changes apply to future runs; they are not yet live until the revision is activated." }}</p>
+  <form method="post" class="control-center-form">
+    {% csrf_token %}
+    {{ form.base_revision_id }}
+    {{ form.non_field_errors }}
+    {% for legend, names in form.fieldsets %}
+      <fieldset class="control-center-fieldset">
+        <legend>{{ legend }}</legend>
+        {% for name in names %}
+          {% with field=form|configuration_field:name %}
+            {% if name == "SITE_KEYWORD_MAP" or name == "SITE_IP_MAP" or name == "POWER_DEFAULT_WATTS_JSON" %}
+              {% include "netbox_sync_plugin/configuration_field.html" %}
+              <p class="control-center-help">Ordered comma-separated key:value rows; power overrides use a JSON object. Changes are validated on the server.</p>
+            {% else %}
+              {% include "netbox_sync_plugin/configuration_field.html" %}
+            {% endif %}
+          {% endwith %}
+        {% endfor %}
+      </fieldset>
+    {% endfor %}
+    <button type="submit" class="btn btn-primary">Save mappings</button>
+  </form>
+</main>
+{% endblock %}
+{% block javascript %}<script src="{% static 'netbox_sync_plugin/control-center.js' %}" defer></script>{% endblock %}

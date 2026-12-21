@@ -20,18 +20,19 @@ class UniFiSession:
     when the account is a dedicated local admin; the legacy endpoint is the
     de-facto standard for automation.)"""
 
-    def __init__(self, ip, port=UNIFI_PORT, timeout=20):
+    def __init__(self, ip, port=UNIFI_PORT, timeout=20, credentials=None):
         self.ip = ip
         self.port = port
         self.timeout = timeout
         self.base = f"https://{ip}:{port}"
         self.session = requests.Session()
         self.session.verify = False
+        self.username, self.password = credentials or (UNIFI_USER, UNIFI_PASS)
 
     def login(self):
         r = self.session.post(
             f"{self.base}/api/login",
-            json={"username": UNIFI_USER, "password": UNIFI_PASS,
+            json={"username": self.username, "password": self.password,
                   "remember": True},
             timeout=self.timeout)
         if r.status_code != 200:
@@ -61,6 +62,8 @@ class UniFiSession:
             self.session.post(f"{self.base}/api/logout", timeout=5)
         except Exception:
             pass
+        finally:
+            self.session.close()
 
 # ── parsers ──────────────────────────────────────────────────────────────────
 

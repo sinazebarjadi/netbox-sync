@@ -1,0 +1,22 @@
+{% extends "base/layout.html" %}
+{% load static %}
+{% block title %}{{ title }}{% endblock %}
+{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+{% block content %}
+<main class="control-center" aria-labelledby="catalog-form-title">
+  <h1 id="catalog-form-title">{{ title }}</h1>
+  {% include "netbox_sync_plugin/catalog_navigation.html" %}
+  <p class="control-center-note">Save this object to create a pending configuration revision. Nothing runs automatically.</p>
+  <form method="post" class="control-center-form control-center-object-form">
+    {% csrf_token %}{{ form.non_field_errors }}
+    <div class="control-center-form-grid">{% for field in form %}{% include "netbox_sync_plugin/configuration_field.html" %}{% endfor %}</div>
+    {% if address_formset %}<fieldset class="control-center-fieldset"><legend>IPv4 addresses and ranges</legend>
+      {{ address_formset.management_form }}{{ address_formset.non_form_errors }}
+      <div class="control-center-addresses">{% for row in address_formset %}<div class="control-center-address-row">{{ row.as_div }}</div>{% endfor %}</div>
+      <button type="submit" class="btn btn-secondary" name="add_address" value="1" formnovalidate>+ Add address or range</button>
+    </fieldset>{% endif %}
+    <label class="control-center-confirm"><input type="checkbox" name="confirm" value="yes" required> I confirm this configuration change for future runs.</label>
+    <button type="submit" class="btn btn-primary">Save object</button>
+  </form>
+</main>
+{% endblock %}

@@ -36,11 +36,11 @@ def test_site_ip_map_parsing_and_sort(monkeypatch):
     import importlib
     monkeypatch.setenv(
         "SITE_IP_MAP",
-        "10.31.0.0/16:HQ,10.31.1.0/24:Branch,bad-entry,10.0.0.0/8:Net")
+        "172.31.0.0/16:HQ,172.31.1.0/24:Branch,bad-entry,10.0.0.0/8:Net")
     importlib.reload(cfg)
     assert [(str(n), s) for n, s in cfg.SITE_IP_MAP] == [
-        ("10.31.1.0/24", "Branch"),   # /24 beats /16 beats /8 (longest first)
-        ("10.31.0.0/16", "HQ"),
+        ("172.31.1.0/24", "Branch"),   # /24 beats /16 beats /8 (longest first)
+        ("172.31.0.0/16", "HQ"),
         ("10.0.0.0/8", "Net"),
     ]
     monkeypatch.setenv("SITE_IP_MAP", "not-a-cidr:X")
@@ -122,29 +122,29 @@ def _site_map(monkeypatch, entries):
 
 
 def test_resolve_site_ip_match_beats_keyword(monkeypatch):
-    _site_map(monkeypatch, [("10.31.0.0/16", "HQ")])
+    _site_map(monkeypatch, [("172.31.0.0/16", "HQ")])
     monkeypatch.setattr(mod, "SITE_KEYWORD_MAP", [("sw", "KeywordSite")])
-    assert mod.resolve_site("sw-01", "10.31.5.10") == "HQ"
+    assert mod.resolve_site("sw-01", "172.31.5.10") == "HQ"
 
 
 def test_resolve_site_longest_prefix_wins(monkeypatch):
     # list arrives pre-sorted from config (most specific first)
-    _site_map(monkeypatch, [("10.31.1.0/24", "Branch"),
-                            ("10.31.0.0/16", "HQ")])
-    assert mod.resolve_site("x", "10.31.1.55") == "Branch"
-    assert mod.resolve_site("x", "10.31.9.55") == "HQ"
+    _site_map(monkeypatch, [("172.31.1.0/24", "Branch"),
+                            ("172.31.0.0/16", "HQ")])
+    assert mod.resolve_site("x", "172.31.1.55") == "Branch"
+    assert mod.resolve_site("x", "172.31.9.55") == "HQ"
 
 
 def test_resolve_site_falls_back_to_keyword_then_unknown(monkeypatch):
     _site_map(monkeypatch, [("10.0.0.0/8", "Other")])
     monkeypatch.setattr(mod, "SITE_KEYWORD_MAP", [("dc1", "Datacenter1")])
     monkeypatch.setattr(mod, "SITE_UNKNOWN", "Default")
-    assert mod.resolve_site("srv-dc1-01", "10.31.1.55") == "Datacenter1"
-    assert mod.resolve_site("srv-01", "10.31.1.55") == "Default"
+    assert mod.resolve_site("srv-dc1-01", "172.31.1.55") == "Datacenter1"
+    assert mod.resolve_site("srv-01", "172.31.1.55") == "Default"
 
 
 def test_resolve_site_tolerates_bad_ip(monkeypatch):
-    _site_map(monkeypatch, [("10.31.0.0/16", "HQ")])
+    _site_map(monkeypatch, [("172.31.0.0/16", "HQ")])
     monkeypatch.setattr(mod, "SITE_UNKNOWN", "Default")
     assert mod.resolve_site("x", "not-an-ip") == "Default"
     assert mod.resolve_site("x", None) == "Default"
@@ -231,14 +231,14 @@ git commit -m "Resolve sites by IP range with hostname keyword fallback"
 
 ```dotenv
 # Optional: comma-separated "cidr:SiteName" pairs, checked BEFORE SITE_KEYWORD_MAP.
-# Longest prefix wins. e.g. "10.31.0.0/16:HQ,10.31.1.0/24:Branch-F10"
+# Longest prefix wins. e.g. "172.31.0.0/16:HQ,172.31.1.0/24:Branch-F10"
 # SITE_IP_MAP=192.0.2.0/27:Site1,198.51.100.0/27:Site2
 ```
 
 - [ ] **Step 2: README env table (EN)** — after the `SITE_KEYWORD_MAP` row add:
 
 ```markdown
-| `SITE_IP_MAP` | ❌ | — | Comma-separated `cidr:SiteName` pairs. A device whose IP falls inside the CIDR is assigned that site; **longest prefix wins**. Checked **before** `SITE_KEYWORD_MAP`. e.g. `10.31.0.0/16:HQ,10.31.1.0/24:Branch`. |
+| `SITE_IP_MAP` | ❌ | — | Comma-separated `cidr:SiteName` pairs. A device whose IP falls inside the CIDR is assigned that site; **longest prefix wins**. Checked **before** `SITE_KEYWORD_MAP`. e.g. `172.31.0.0/16:HQ,172.31.1.0/24:Branch`. |
 ```
 
 Also change the `SITE_KEYWORD_MAP` description's first sentence to: "Comma-separated `keyword:SiteName` pairs — used as fallback when no `SITE_IP_MAP` range matches."
@@ -246,7 +246,7 @@ Also change the `SITE_KEYWORD_MAP` description's first sentence to: "Comma-separ
 - [ ] **Step 3: README env table (FA)** — mirror:
 
 ```markdown
-| `SITE_IP_MAP` | ❌ | — | جفت‌های `cidr:SiteName` جداشده با کاما. دستگاهی که IP آن داخل CIDR باشد به آن سایت اختصاص می‌یابد؛ **طولانی‌ترین پیشوند برنده است**. **قبل از** `SITE_KEYWORD_MAP` بررسی می‌شود. مثال: `10.31.0.0/16:HQ,10.31.1.0/24:Branch`. |
+| `SITE_IP_MAP` | ❌ | — | جفت‌های `cidr:SiteName` جداشده با کاما. دستگاهی که IP آن داخل CIDR باشد به آن سایت اختصاص می‌یابد؛ **طولانی‌ترین پیشوند برنده است**. **قبل از** `SITE_KEYWORD_MAP` بررسی می‌شود. مثال: `172.31.0.0/16:HQ,172.31.1.0/24:Branch`. |
 ```
 
 And prepend to the FA `SITE_KEYWORD_MAP` description: «جفت‌های `keyword:SiteName` جداشده با کاما — وقتی استفاده می‌شود که هیچ بازه‌ای در `SITE_IP_MAP` مطابقت نداشته باشد.»

@@ -6,14 +6,14 @@
 
 ---
 
-## 1. Verified facts (live, 2026-08-05, console 10.31.5.67:8443)
+## 1. Verified facts (live, 2026-08-05, console 172.31.5.67:8443)
 
 - Console: **UniFi OS 10.2.105**, multi-site: **28 sites** (`/api/self/sites`), **118 APs** (all `U7PG2`) across 25 sites.
 - **Auth that works:** legacy `POST /api/login {username, password}` → `unifises` session cookie (200 rc=ok). The newer `/api/auth/login` returns 401 on this console; `/api/v1/auth/login` is login-required too but the legacy flow is what works here. Internet research (Art of WiFi's UniFi API guide) confirms: the internal Network Application API with a **dedicated local admin account** is the de-facto standard for automation (cloud UI.com accounts break on MFA).
 - **Devices** (`/api/s/<site>/stat/device`): `mac`, `name`, `model` (`U7PG2`), `serial` (MAC without colons), `ip`, `version` (firmware), `state`, `adopted`, `site_id`, `uptime`, `hw_caps`, `board_rev`.
 - **WLANs** (`/api/s/<site>/rest/wlanconf`): `name`, `security`, `wpa_mode`, `wpa_enc`, `pmf_mode`, `enabled`, `hide_ssid`, `is_guest`, `networkconf_id`, `site_id`, `wlan_band(s)`, `minrate`, `dtim`.
 - **Networks** (`/api/s/<site>/rest/networkconf`): LAN/VLAN configs with `vlan` ids (for WLAN→VLAN linkage).
-- **Sites** (`/api/self/sites` and `/api/stat/sites`): `name`, `desc` (human names: ExamplePay, Site-West, Site-Uni, HQ-Server Room, hq-f6, HQ-General, Cities-* …).
+- **Sites** (`/api/self/sites` and `/api/stat/sites`): `name`, `desc` (human names: ExamplePay, Site-West, Site-Uni, HQ-Server Room, HQ-F6, HQ-General, Cities-* …).
 
 ## 2. Design
 
@@ -28,7 +28,7 @@
 
 **WLANs** — **reuse the Ruckus Wireless LAN machinery**: `sync_wireless_lans` + `sweep_wireless_lans` (marker `netbox-sync: <console name>`). Auth mapping: `security`/`wpa_mode` → open / wpa-personal / wpa-enterprise (guest WLANs noted in description). VLAN linkage: `networkconf_id` → `/api/s/<site>/rest/networkconf` `vlan` id → resolved against the site's groups (unique match → link; else create in a per-site UniFi group? No — reuse existing resolution: unique match → link; otherwise per-device group keyed by console+site name).
 
-**Site mapping** — AP NetBox site = the **standard `resolve_site` resolution (SITE_IP_MAP longest-prefix on the AP's IP, then keyword, then default)** — identical to every other family. The UniFi site `desc` is kept only in `wap_group`. WLAN→VLAN resolution sites are derived per UniFi site from the **majority of its APs' resolved sites** (a UniFi site with no APs gets no VLAN bindings). ~~Exact name match on desc, else `resolve_site` fallback~~ (superseded 2026-08-05: desc-based sites were wrong — most APs belong to HQ/SiteF per SITE_IP_MAP).
+**Site mapping** — AP NetBox site = the **standard `resolve_site` resolution (SITE_IP_MAP longest-prefix on the AP's IP, then keyword, then default)** — identical to every other family. The UniFi site `desc` is kept only in `wap_group`. WLAN→VLAN resolution sites are derived per UniFi site from the **majority of its APs' resolved sites** (a UniFi site with no APs gets no VLAN bindings). ~~Exact name match on desc, else `resolve_site` fallback~~ (superseded 2026-08-05: desc-based sites were wrong — most APs belong to HQ/NXP per SITE_IP_MAP).
 
 **Config** — `UNIFI_RANGES` (console IPs, empty = disabled), `UNIFI_USER/PASS`, `UNIFI_PORT` (8443); creds validated only when ranges set.
 

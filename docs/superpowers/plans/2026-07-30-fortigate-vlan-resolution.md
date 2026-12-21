@@ -32,7 +32,7 @@
 
 ```python
 IFCONFIG_A = """AP MGMT\tLink encap:Ethernet  HWaddr 00:09:0F:09:00:24
-\tinet addr:10.31.2.1  Bcast:10.31.2.255  Mask:255.255.255.0
+\tinet addr:172.31.2.1  Bcast:172.31.2.255  Mask:255.255.255.0
 
 PartnerNet\tLink encap:Ethernet  HWaddr 00:09:0F:09:00:26
 \tinet addr:203.0.113.184  Bcast:203.0.113.191  Mask:255.255.255.240

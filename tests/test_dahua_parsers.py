@@ -10,19 +10,19 @@ updateSerial=NVR6XX-4KS2
 
 REMOTE_DEVICES = """table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.Name=
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.Enable=true
-table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.Address=10.168.252.25
+table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.Address=192.168.252.25
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.Mac=
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.SerialNo=DS-2CD1143G0-I20211208AAWRJ21084244
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.DeviceType=DS-2CD1143G0-I
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.Vendor=Onvif
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_0.Version=V5.7.1 build 211102
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_1.Enable=true
-table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_1.Address=10.168.252.26
+table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_1.Address=192.168.252.26
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_1.Mac=ff:ff:ff:ff:ff:ff
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_1.SerialNo=DS-2CD1143G0-I20211208AAWRJ21084253
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_1.DeviceType=DS-2CD1143G0-I
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_2.Enable=false
-table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_2.Address=10.168.252.28
+table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_2.Address=192.168.252.28
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_2.Mac=b4:0b:44:12:ab:cd
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_2.SerialNo=IPC-UNKNOWN-123
 table.RemoteDevice.uuid:System_CONFIG_NETCAMERA_INFO_2.DeviceType=IPCamera
@@ -64,7 +64,7 @@ def test_parse_remote_devices():
     # slot 3 has no Address -> skipped
     assert [c["channel"] for c in cams] == [1, 2, 3]
     c1, c2, c3 = cams
-    assert c1["ip"] == "10.168.252.25"
+    assert c1["ip"] == "192.168.252.25"
     # serial is normalized: extract actual hardware serial after AWR marker
     assert c1["serial"] == "J21084244"
     assert c1["model"] == "DS-2CD1143G0-I"

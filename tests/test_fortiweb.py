@@ -30,7 +30,7 @@ STATUS_RESULTS_NO_HOSTNAME = {
 }
 
 IFACE_RESULTS = [
-    {"name": "mgmt1", "type": "physical", "ip": "10.168.1.99/24"},
+    {"name": "mgmt1", "type": "physical", "ip": "192.168.1.99/24"},
     {"name": "port1", "type": "physical", "ip": "0.0.0.0/0"},
     {"name": "port2", "type": "physical", "ip": "0.0.0.0/0"},
     {"name": "vlan100", "type": "vlan", "ip": "10.0.0.1/24"},
@@ -148,7 +148,7 @@ def test_ensure_fortiweb_creates_and_matches_by_serial(monkeypatch):
                      if getattr(d, "serial", None) == serial), None)
     monkeypatch.setattr(nbx, "find_device", _find)
 
-    probe = {"ip": "10.168.60.252", "serial": "FV-1KET122900XXX",
+    probe = {"ip": "192.168.60.252", "serial": "FV-1KET122900XXX",
              "model": "FortiWeb 1000E", "hostname": "FortiWeb-ExampleDC",
              "manufacturer": "Fortinet", "firmware": "7.2.12"}
     extra = {"op_mode": "Reverse Proxy", "ha_status": "Standalone",
@@ -159,7 +159,7 @@ def test_ensure_fortiweb_creates_and_matches_by_serial(monkeypatch):
     assert payload["name"] == "FortiWeb-ExampleDC"
     assert payload["serial"] == "FV-1KET122900XXX"
     cf = payload["custom_fields"]
-    assert cf["fortiweb_ip"] == "10.168.60.252"
+    assert cf["fortiweb_ip"] == "192.168.60.252"
     assert cf["fortiweb_enabled"] is True
     assert cf["fortiweb_model"] == "FortiWeb 1000E"
     assert cf["fortiweb_mode"] == "Reverse Proxy"
@@ -183,7 +183,7 @@ def test_ensure_fortiweb_hostname_fallback(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
 
     # probe fallback hostname (factory box, hostName unset)
-    probe = {"ip": "10.168.19.130", "serial": "FV-1KFS124000XXX",
+    probe = {"ip": "192.168.19.130", "serial": "FV-1KFS124000XXX",
              "model": "FortiWeb 1000F", "hostname": "fortiweb-192-168-19-130",
              "manufacturer": "Fortinet", "firmware": "7.2.12"}
     nbx.ensure_fortiweb_device(probe, {})
@@ -222,7 +222,7 @@ def test_ensure_fortiweb_adopts_existing_serial_regardless_of_role(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
 
-    probe = {"ip": "10.168.60.252", "serial": "FV-1KET122900XXX",
+    probe = {"ip": "192.168.60.252", "serial": "FV-1KET122900XXX",
              "model": "FortiWeb 1000E", "hostname": "FortiWeb-ExampleDC",
              "manufacturer": "Fortinet", "firmware": "7.2.12"}
     dev_id = nbx.ensure_fortiweb_device(probe, {"op_mode": "Reverse Proxy"})
@@ -233,7 +233,7 @@ def test_ensure_fortiweb_adopts_existing_serial_regardless_of_role(monkeypatch):
     upd = devices_ep.updated[-1]
     assert upd["id"] == 10228
     assert upd["role"] == 12                            # role corrected to WAF
-    assert upd["custom_fields"]["fortiweb_ip"] == "10.168.60.252"
+    assert upd["custom_fields"]["fortiweb_ip"] == "192.168.60.252"
     # AE fields preserved (update merges; we never clear them)
     assert upd["custom_fields"].get("ae_department") is None or \
            existing.custom_fields.get("ae_department") == "ICT"
@@ -271,7 +271,7 @@ HA_MEMBERS = [
 
 def test_ensure_fortiweb_ha_creates_two_devices_shared_ip(monkeypatch):
     devices_ep, ips_ep, ifaces_ep = _ha_setup(monkeypatch)
-    probe = {"ip": "10.168.19.130", "serial": "FV-1KFS124000XXX",
+    probe = {"ip": "192.168.19.130", "serial": "FV-1KFS124000XXX",
              "model": "FortiWeb 1000F", "hostname": "FortiWeb-ExampleISP",
              "manufacturer": "Fortinet", "firmware": "7.2.12"}
     extra = {"op_mode": "Reverse Proxy", "ha_status": "Active-Passive",
@@ -289,7 +289,7 @@ def test_ensure_fortiweb_ha_creates_two_devices_shared_ip(monkeypatch):
     assert names["FV-1KFS124000YYY"] == "FortiWeb-ExampleISP-HA2"
     # both share the same mgmt IP in fortiweb_ip
     for p in devices_ep.created:
-        assert p["custom_fields"]["fortiweb_ip"] == "10.168.19.130"
+        assert p["custom_fields"]["fortiweb_ip"] == "192.168.19.130"
     # roles
     role_by_serial = {p["serial"]: p["custom_fields"]["fortiweb_ha_role"]
                       for p in devices_ep.created}
@@ -300,14 +300,14 @@ def test_ensure_fortiweb_ha_creates_two_devices_shared_ip(monkeypatch):
                               if getattr(p, "serial", None) == "FV-1KFS124000XXX").id
     # two IP address records for the same IP string (primary active + secondary vrrp)
     addr_strs = [p["address"] for p in ips_ep.created]
-    assert all(a.startswith("10.168.19.130") for a in addr_strs)
+    assert all(a.startswith("192.168.19.130") for a in addr_strs)
     roles = [getattr(p.get("role"), "value", p.get("role")) for p in ips_ep.created]
     assert "vrrp" in roles
 
 
 def test_ensure_fortiweb_ha_idempotent(monkeypatch):
     devices_ep, ips_ep, ifaces_ep = _ha_setup(monkeypatch)
-    probe = {"ip": "10.168.19.130", "serial": "FV-1KFS124000XXX",
+    probe = {"ip": "192.168.19.130", "serial": "FV-1KFS124000XXX",
              "model": "FortiWeb 1000F", "hostname": "FortiWeb-ExampleISP",
              "manufacturer": "Fortinet", "firmware": "7.2.12"}
     extra = {"op_mode": "Reverse Proxy", "ha_status": "Active-Passive",
@@ -319,7 +319,7 @@ def test_ensure_fortiweb_ha_idempotent(monkeypatch):
 
 def test_ensure_fortiweb_standalone_single_device(monkeypatch):
     devices_ep, ips_ep, ifaces_ep = _ha_setup(monkeypatch)
-    probe = {"ip": "10.168.60.252", "serial": "FV-1KET122900XXX",
+    probe = {"ip": "192.168.60.252", "serial": "FV-1KET122900XXX",
              "model": "FortiWeb 1000E", "hostname": "FortiWeb-ExampleDC",
              "manufacturer": "Fortinet", "firmware": "7.2.12"}
     extra = {"op_mode": "Reverse Proxy", "ha_status": "Standalone",

@@ -178,8 +178,8 @@ def scan_all():
 
     # ── Cisco FTDs via FMC (REST API, opt-in family) ────────────────────────
     # Each range IP is an FMC appliance; its managed FTDs are the targets.
+    used_ips = used_ips | {h["ip"] for h in all_found["fortiwebs"]}
     if FMC_RANGES:
-        used_ips = used_ips | {h["ip"] for h in all_found["fortiwebs"]}
         all_fmc_ips = expand_ranges(FMC_RANGES)
         fmc_ips = [ip for ip in all_fmc_ips if ip not in used_ips]
         if fmc_ips:
@@ -198,8 +198,8 @@ def scan_all():
         log("INFO", "FMC ranges not configured — skipping FTD scan.")
 
     # ── Ruckus ZoneDirectors (SSH, opt-in family) ───────────────────────────
+    used_ips = used_ips | {h["ip"] for h in all_found["ftds"]}
     if RUCKUS_RANGES:
-        used_ips = used_ips | {h["ip"] for h in all_found["fortigates"]}
         all_ruckus_ips = expand_ranges(RUCKUS_RANGES)
         ruckus_ips = [ip for ip in all_ruckus_ips if ip not in used_ips]
         if ruckus_ips:
@@ -218,8 +218,8 @@ def scan_all():
         log("INFO", "Ruckus ranges not configured — skipping Ruckus scan.")
 
     # ── UniFi OS consoles (HTTPS API, opt-in family) ────────────────────────
+    used_ips = used_ips | {h["ip"] for h in all_found["ruckus"]}
     if UNIFI_RANGES:
-        used_ips = used_ips | {h["ip"] for h in all_found["ruckus"]}
         all_unifi_ips = expand_ranges(UNIFI_RANGES)
         unifi_ips = [ip for ip in all_unifi_ips if ip not in used_ips]
         skipped_unifi = len(all_unifi_ips) - len(unifi_ips)
@@ -241,6 +241,7 @@ def scan_all():
         log("INFO", "UniFi ranges not configured — skipping UniFi scan.")
 
     # ── Dahua NVRs (HTTP CGI, opt-in family) ────────────────────────────────
+    used_ips = used_ips | {h["ip"] for h in all_found["unifi"]}
     if DAHUA_RANGES:
         all_dahua_ips = expand_ranges(DAHUA_RANGES)
         dahua_ips = [ip for ip in all_dahua_ips if ip not in used_ips]
@@ -263,8 +264,8 @@ def scan_all():
         log("INFO", "Dahua ranges not configured — skipping Dahua scan.")
 
     # ── Uniview NVRs (HTTP LAPI, opt-in family) ──────────────────────────────
+    used_ips = used_ips | {h["ip"] for h in all_found["dahua_nvrs"]}
     if UNV_RANGES:
-        used_ips = used_ips | {h["ip"] for h in all_found["dahua_nvrs"]}
         all_unv_ips = expand_ranges(UNV_RANGES)
         unv_ips = [ip for ip in all_unv_ips if ip not in used_ips]
         skipped_unv = len(all_unv_ips) - len(unv_ips)
@@ -286,11 +287,8 @@ def scan_all():
         log("INFO", "Uniview ranges not configured — skipping Uniview scan.")
 
     # ── Hikvision NVRs (HTTP ISAPI, opt-in family) ──────────────────────────
+    used_ips = used_ips | {h["ip"] for h in all_found["unv_nvrs"]}
     if HIKVISION_RANGES:
-        used_ips = used_ips | {h["ip"] for h in all_found["ruckus"]} \
-                          | {h["ip"] for h in all_found["unifi"]} \
-                          | {h["ip"] for h in all_found["dahua_nvrs"]} \
-                          | {h["ip"] for h in all_found["unv_nvrs"]}
         all_nvr_ips = expand_ranges(HIKVISION_RANGES)
         nvr_ips = [ip for ip in all_nvr_ips if ip not in used_ips]
         if nvr_ips:

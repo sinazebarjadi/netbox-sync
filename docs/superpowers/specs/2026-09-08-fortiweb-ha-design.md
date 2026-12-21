@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Verified facts (live, 2026-09-08, ExampleISP 10.168.19.130)
+## 1. Verified facts (live, 2026-09-08, ExampleISP 192.168.19.130)
 
 `GET /api/v2.0/system/status.systemstatus` on an HA node returns a `cluster_members` list:
 

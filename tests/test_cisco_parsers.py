@@ -286,14 +286,14 @@ def test_expand_vlan_list():
 
 IP_BRIEF = """Interface              IP-Address      OK? Method Status                Protocol
 Vlan1                  unassigned      YES NVRAM  administratively down down
-Vlan50                 10.31.1.103    YES NVRAM  up                    up
+Vlan50                 172.31.1.103    YES NVRAM  up                    up
 GigabitEthernet1/0/1   unassigned      YES unset  up                    up
 """
 
 
 def test_parse_ip_interface_brief():
     out = mod._parse_ip_interface_brief(IP_BRIEF)
-    assert out == {"Vlan50": "10.31.1.103"}
+    assert out == {"Vlan50": "172.31.1.103"}
 
 
 def test_mac_to_cisco():

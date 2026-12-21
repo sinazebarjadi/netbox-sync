@@ -32,25 +32,27 @@ class RuckusSession:
     """Paramiko interactive shell for the ZoneDirector CLI: two-step login
     ('Please login:'/'Password:') then 'enable' for privileged mode."""
 
-    def __init__(self, ip, timeout=20):
+    def __init__(self, ip, timeout=20, credentials=None, *, port=None):
         self.ip = ip
+        self.port = port or RUCKUS_PORT
         self.timeout = timeout
         self.client = None
         self.chan = None
+        self.username, self.password = credentials or (RUCKUS_USER, RUCKUS_PASS)
 
     def login(self):
         self.client = paramiko.SSHClient()
         self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self.client.connect(hostname=self.ip, port=RUCKUS_PORT,
-                            username=RUCKUS_USER, password=RUCKUS_PASS,
+        self.client.connect(hostname=self.ip, port=self.port,
+                            username=self.username, password=self.password,
                             timeout=self.timeout, allow_agent=False,
                             look_for_keys=False)
         self.chan = self.client.invoke_shell()
         self.chan.settimeout(self.timeout)
         self._until("login:")
-        self.chan.send(RUCKUS_USER + "\n")
+        self.chan.send(self.username + "\n")
         self._until("Password:")
-        self.chan.send(RUCKUS_PASS + "\n")
+        self.chan.send(self.password + "\n")
         self._read_idle()
         self.chan.send("enable\n")
         self._until("#")

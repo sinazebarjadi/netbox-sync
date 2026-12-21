@@ -13,7 +13,7 @@ from tests.test_netbox_sync import FakeEndpoint, FakeRecord, _fake_api
 
 def _asset(**kw):
     base = {
-        "id": "32", "name": "host-04", "org_serial_number": "6CU8474XXX",
+        "id": "32", "name": "BR-HOST-04", "org_serial_number": "6CU8474XXX",
         "manufacturer": "HP", "asset_tag": "91010140",
         "state": {"name": "In Use"},
         "department": {"name": "ICT"},
@@ -327,13 +327,13 @@ def test_name_collision_adopts_blank_serial_device(monkeypatch):
     """Blank-serial device in NetBox + AE asset with serial: the name fallback
     matches FIRST (before any create), so only the asset tag syncs and the
     create/adopt path is never reached — no duplicate, no serial hijack."""
-    existing = FakeRecord(21, name="host-06", serial="", site_id=33,
+    existing = FakeRecord(21, name="BR-HOST-06", serial="", site_id=33,
                           role_id=7, asset_tag=None, custom_fields={})
     ep = _CollisionEndpoint([existing], fail_payload={"__all__": [
         "Device name must be unique per site."]})
     _patch_helpers(monkeypatch, ep)
     _patch_fetch(monkeypatch, [_normalize(_asset(
-        name="host-06", org_serial_number="MXQ6280XXX"))])
+        name="BR-HOST-06", org_serial_number="MXQ6280XXX"))])
     ae_sync.sync_assetexplorer()
     assert ep.create_calls == 0                       # never creates
     assert ep.updated and ep.updated[0]["id"] == 21
@@ -345,13 +345,13 @@ def test_name_collision_adopts_blank_serial_device(monkeypatch):
 
 def test_name_collision_with_different_serial_is_skipped(monkeypatch):
     """Same name but a real different serial -> never hijack; counted as failure."""
-    existing = FakeRecord(21, name="host-06", serial="OTHER123", site_id=33,
+    existing = FakeRecord(21, name="BR-HOST-06", serial="OTHER123", site_id=33,
                           role_id=7, asset_tag=None, custom_fields={})
     ep = _CollisionEndpoint([existing], fail_payload={"__all__": [
         "Device name must be unique per site."]})
     _patch_helpers(monkeypatch, ep)
     _patch_fetch(monkeypatch, [_normalize(_asset(
-        name="host-06", org_serial_number="MXQ6280XXX"))])
+        name="BR-HOST-06", org_serial_number="MXQ6280XXX"))])
     ae_sync.sync_assetexplorer()
     assert not any(u.get("serial") == "MXQ6280XXX" for u in ep.updated)
 
@@ -380,11 +380,11 @@ def test_tag_conflict_on_update_is_warn_not_failure(monkeypatch, capsys):
 def test_name_fallback_syncs_tag_when_serial_missing_in_netbox(monkeypatch):
     """AE has serial MXQ6280XXX but the NetBox device has blank serial —
     serial lookup misses, name fallback matches, asset tag synced, no create."""
-    existing = FakeRecord(21, name="host-06", serial="", asset_tag=None,
+    existing = FakeRecord(21, name="BR-HOST-06", serial="", asset_tag=None,
                           site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([existing])
     _patch_helpers(monkeypatch, ep)
-    rec = _normalize(_asset(name="host-06",
+    rec = _normalize(_asset(name="BR-HOST-06",
                             org_serial_number="MXQ6280XXX"))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
@@ -455,12 +455,12 @@ def test_me_duplicate_serial_name_agreement_wins(monkeypatch):
     """Two ME assets share a serial; the one whose name matches the NetBox
     device is used, the other is skipped — no guessing."""
     dev = FakeRecord(9, serial="784558765606", name="F1-W-AP", asset_tag=None,
-                     site=SimpleNamespace(name="SiteD"), custom_fields={})
+                     site=SimpleNamespace(name="Pardis"), custom_fields={})
     ep = FakeEndpoint([dev])
     _patch_helpers(monkeypatch, ep)
     rec_match = _normalize(_asset(name="F1-W-AP", org_serial_number="784558765606",
                                   asset_tag="44510300"))
-    rec_other = _normalize(_asset(name="SiteD-SW", org_serial_number="784558765606",
+    rec_other = _normalize(_asset(name="Pardis-SW", org_serial_number="784558765606",
                                   asset_tag="44550003"))
     _patch_fetch(monkeypatch, [rec_match, rec_other])
     ae_sync.sync_assetexplorer()
@@ -473,10 +473,10 @@ def test_me_duplicate_serial_no_name_match_skips_both(monkeypatch, capsys):
     """Two ME assets share a serial and neither name matches the NetBox device
     -> both skipped, tag never written."""
     dev = FakeRecord(9, serial="784558765606", name="F1-W-AP", asset_tag=None,
-                     site=SimpleNamespace(name="SiteD"), custom_fields={})
+                     site=SimpleNamespace(name="Pardis"), custom_fields={})
     ep = FakeEndpoint([dev])
     _patch_helpers(monkeypatch, ep)
-    rec_a = _normalize(_asset(name="SiteD-SW", org_serial_number="784558765606",
+    rec_a = _normalize(_asset(name="Pardis-SW", org_serial_number="784558765606",
                               asset_tag="44510300"))
     rec_b = _normalize(_asset(name="784558765606", org_serial_number="784558765606",
                               asset_tag="44550003"))
@@ -511,21 +511,21 @@ def test_serial_less_and_nameless_match_skips_cleanly(monkeypatch):
 # ── serial-conflict: stale serial on the wrong-named device ─────────────────
 
 def test_serial_held_by_different_name_uses_name_fallback(monkeypatch, capsys):
-    """NetBox has serial MXQ7140XXX on 'host-101' but AE says that serial
-    belongs to 'host-103'. Must NOT update host-101's tag; must
-    fall through to name matching and find the real host-103."""
-    wrong = FakeRecord(1, name="host-101", serial="MXQ7140XXX",
+    """NetBox has serial MXQ7140XXX on 'BR-Host-101' but AE says that serial
+    belongs to 'BR-HOST-103'. Must NOT update BR-Host-101's tag; must
+    fall through to name matching and find the real BR-HOST-103."""
+    wrong = FakeRecord(1, name="BR-Host-101", serial="MXQ7140XXX",
                        asset_tag="91010149",
                        site=SimpleNamespace(name="ExampleISP"),
                        custom_fields={"ae_department": "ICT"})
-    right = FakeRecord(2, name="host-103", serial="", asset_tag=None,
+    right = FakeRecord(2, name="BR-Host-103", serial="", asset_tag=None,
                        site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([wrong, right])
     _patch_helpers(monkeypatch, ep)
     # AE has BOTH records — that's how the stale serial is detected
-    rec_wrong = _normalize(_asset(name="host-101", org_serial_number="USE6287XXX",
+    rec_wrong = _normalize(_asset(name="BR-HOST-101", org_serial_number="USE6287XXX",
                                   asset_tag="91010149"))
-    rec_right = _normalize(_asset(name="host-103", org_serial_number="MXQ7140XXX",
+    rec_right = _normalize(_asset(name="BR-HOST-103", org_serial_number="MXQ7140XXX",
                                   asset_tag="91010148"))
     _patch_fetch(monkeypatch, [rec_wrong, rec_right])
     ae_sync.sync_assetexplorer()
@@ -544,20 +544,20 @@ def test_serial_conflict_warns_and_does_not_hijack(monkeypatch, capsys):
     """AE says serial X belongs to name A, but NetBox has serial X on name B
     and AE also has name B with a DIFFERENT serial -> stale serial in NetBox.
     The tag for name A must NOT be written to device B."""
-    wrong = FakeRecord(1, name="host-101", serial="MXQ7140XXX",
+    wrong = FakeRecord(1, name="BR-Host-101", serial="MXQ7140XXX",
                        asset_tag="91010149",
                        site=SimpleNamespace(name="ExampleISP"), custom_fields={})
     ep = FakeEndpoint([wrong])
     _patch_helpers(monkeypatch, ep)
-    # AE: host-101 has serial USE6287XXX (the real one), and
-    #     host-103 has serial MXQ7140XXX (which NetBox wrongly holds on 101)
-    rec_a = _normalize(_asset(name="host-101", org_serial_number="USE6287XXX",
+    # AE: BR-HOST-101 has serial USE6287XXX (the real one), and
+    #     BR-HOST-103 has serial MXQ7140XXX (which NetBox wrongly holds on 101)
+    rec_a = _normalize(_asset(name="BR-HOST-101", org_serial_number="USE6287XXX",
                               asset_tag="91010149"))
-    rec_b = _normalize(_asset(name="host-103", org_serial_number="MXQ7140XXX",
+    rec_b = _normalize(_asset(name="BR-HOST-103", org_serial_number="MXQ7140XXX",
                               asset_tag="91010148"))
     _patch_fetch(monkeypatch, [rec_a, rec_b])
     ae_sync.sync_assetexplorer()
-    # device id=1 must NOT get tag 91010148 (that belongs to host-103)
+    # device id=1 must NOT get tag 91010148 (that belongs to BR-HOST-103)
     assert not any(u.get("asset_tag") == "91010148" for u in ep.updated)
     assert "stale serial" in capsys.readouterr().out
 

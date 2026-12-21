@@ -1,0 +1,80 @@
+{% extends "base/layout.html" %}
+{% load static %}
+
+{% block title %}Synchronization connection tests{% endblock %}
+{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+
+{% block content %}
+<main class="control-center" aria-labelledby="connection-tests-title">
+  <h1 id="connection-tests-title">Connection tests</h1>
+  <p class="control-center-note">Connection tests run on the worker against one explicitly saved endpoint. They do not scan ranges, discover devices, or change inventory. Credentials remain write-only.</p>
+
+  {% if notice %}<div class="alert alert-info" role="status">{{ notice }}</div>{% endif %}
+  <form method="post" class="control-center-form">
+    {% csrf_token %}
+    {{ form.non_field_errors }}
+    <fieldset class="control-center-fieldset">
+      <legend>Queue a read-only check</legend>
+      <div class="control-center-field">
+        <label for="{{ form.target.id_for_label }}">{{ form.target.label }}</label>
+        {{ form.target }}
+        {{ form.target.errors }}
+      </div>
+      <div class="control-center-field">
+        <label for="{{ form.address.id_for_label }}">{{ form.address.label }}</label>
+        {{ form.address }}
+        <p id="{{ form.address.id_for_label }}-help" class="control-center-help">{{ form.address.help_text }}</p>
+        {{ form.address.errors }}
+      </div>
+      <div class="form-check">
+        <input class="form-check-input" type="checkbox" name="confirm" value="yes" id="id_confirm" required>
+        <label class="form-check-label" for="id_confirm">I confirm this read-only check against the selected saved endpoint.</label>
+      </div>
+      <button type="submit" class="btn btn-primary">Queue connection test</button>
+    </fieldset>
+  </form>
+
+  <section class="control-center-fieldset" aria-labelledby="test-history-title">
+    <h2 id="test-history-title">Test history</h2>
+    <form method="get" class="control-center-history-controls">
+      <label for="connection-target-filter">Connection</label>
+      <select id="connection-target-filter" name="target">
+        <option value="">All connections</option>
+        {% for name, label in form.target.field.choices %}
+          <option value="{{ name }}" {% if selected_target == name %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+      <label for="connection-status-filter">Status</label>
+      <select id="connection-status-filter" name="status">
+        <option value="">All statuses</option>
+        {% for status in statuses %}<option value="{{ status }}" {% if selected_status == status %}selected{% endif %}>{{ status|title }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="btn btn-outline-secondary">Filter history</button>
+    </form>
+    <div class="table-responsive">
+      <table class="table">
+        <thead><tr><th>ID</th><th>Connection</th><th>Selected endpoint</th><th>Status</th><th>Duration</th><th>Result</th></tr></thead>
+        <tbody>
+          {% for check in checks %}
+            <tr>
+              <td>{{ check.pk }}</td><td>{{ check.target }}</td>
+              <td>{{ check.addresses|join:", "|default:"Saved API URL" }}</td>
+              <td>{{ check.get_status_display }}</td>
+              <td>{{ check.durations.total_seconds|default:"Pending" }}</td>
+              <td>{{ check.summary|default:"Waiting for worker execution" }}</td>
+            </tr>
+          {% empty %}<tr><td colspan="6">No connection tests have been queued.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="control-center-note">Reload this page to see updated worker status. No automatic refresh is required.</p>
+  </section>
+
+  <section class="control-center-fieldset" aria-labelledby="test-activity-title">
+    <h2 id="test-activity-title">Recent activity</h2>
+    {% for event in history %}
+      <p>{{ event.created_at }} · {{ event.actor|default:"System" }} · {{ event.message }}</p>
+    {% empty %}<p>No connection-test activity has been recorded.</p>{% endfor %}
+  </section>
+</main>
+{% endblock %}

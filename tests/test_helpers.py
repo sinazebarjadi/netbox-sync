@@ -79,17 +79,17 @@ def _site_map(monkeypatch, entries):
 
 
 def test_resolve_site_ip_match_beats_keyword(monkeypatch):
-    _site_map(monkeypatch, [("10.31.0.0/16", "HQ")])
+    _site_map(monkeypatch, [("172.31.0.0/16", "HQ")])
     monkeypatch.setattr(mod, "SITE_KEYWORD_MAP", [("sw", "KeywordSite")])
-    assert mod.resolve_site("sw-01", "10.31.5.10") == "HQ"
+    assert mod.resolve_site("sw-01", "172.31.5.10") == "HQ"
 
 
 def test_resolve_site_longest_prefix_wins(monkeypatch):
     # list arrives pre-sorted from config (most specific first)
-    _site_map(monkeypatch, [("10.31.1.0/24", "Branch"),
-                            ("10.31.0.0/16", "HQ")])
-    assert mod.resolve_site("x", "10.31.1.55") == "Branch"
-    assert mod.resolve_site("x", "10.31.9.55") == "HQ"
+    _site_map(monkeypatch, [("172.31.1.0/24", "Branch"),
+                            ("172.31.0.0/16", "HQ")])
+    assert mod.resolve_site("x", "172.31.1.55") == "Branch"
+    assert mod.resolve_site("x", "172.31.9.55") == "HQ"
 
 
 def test_resolve_site_falls_back_to_keyword_then_unknown(monkeypatch):
@@ -103,7 +103,7 @@ def test_resolve_site_falls_back_to_keyword_then_unknown(monkeypatch):
 
 
 def test_resolve_site_tolerates_bad_ip(monkeypatch):
-    _site_map(monkeypatch, [("10.31.0.0/16", "HQ")])
+    _site_map(monkeypatch, [("172.31.0.0/16", "HQ")])
     monkeypatch.setattr(mod, "SITE_UNKNOWN", "Default")
     assert mod.resolve_site("x", "not-an-ip") == "Default"
     assert mod.resolve_site("x", None) == "Default"

@@ -418,17 +418,18 @@ class CiscoSwitchSession:
     """Thin netmiko wrapper for Catalyst IOS/IOS-XE. netmiko owns prompt
     detection, paging (`terminal length 0`) and privilege handling."""
 
-    def __init__(self, ip, port=None, timeout=20):
+    def __init__(self, ip, port=None, timeout=20, credentials=None):
         self.ip = ip
         self.port = port or CISCO_PORT
         self.timeout = timeout
         self.conn = None
+        self.username, self.password = credentials or (CISCO_USER, CISCO_PASS)
 
     def login(self):
         self.conn = ConnectHandler(
             device_type="cisco_ios",
             host=self.ip, port=self.port,
-            username=CISCO_USER, password=CISCO_PASS,
+            username=self.username, password=self.password,
             conn_timeout=self.timeout, auth_timeout=self.timeout,
             banner_timeout=self.timeout,
         )

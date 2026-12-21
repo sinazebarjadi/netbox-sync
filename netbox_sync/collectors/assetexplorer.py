@@ -43,6 +43,19 @@ AE_STATE_TO_STATUS = {
 }
 
 
+def ae_read_assets(url=None, api_key=None, row_count=200, start_index=1, timeout=60):
+    """Issue one existing AssetExplorer list read with independently selectable auth."""
+    url = AE_URL if url is None else url
+    api_key = AE_API_KEY if api_key is None else api_key
+    if not (url and api_key):
+        raise RuntimeError("AssetExplorer is not configured.")
+    return requests.get(
+        f"{url.rstrip('/')}/api/v3/assets", headers={"technician_key": api_key},
+        verify=False, timeout=timeout,
+        params={"input_data": json.dumps(
+            {"list_info": {"row_count": row_count, "start_index": start_index}})})
+
+
 def ae_fetch_assets():
     """Fetch all assets from AssetExplorer -> (records, stats).
 
@@ -53,15 +66,11 @@ def ae_fetch_assets():
         raise RuntimeError("AE_URL / AE_API_KEY not configured in .env")
 
     base = AE_URL.rstrip("/")
-    headers = {"technician_key": AE_API_KEY}
     out = []
     stats = {"fetched": 0, "skipped_no_type": 0, "skipped_no_serial": 0}
     start = 1
     while True:
-        r = requests.get(
-            f"{base}/api/v3/assets", headers=headers, verify=False, timeout=60,
-            params={"input_data": json.dumps(
-                {"list_info": {"row_count": 200, "start_index": start}})})
+        r = ae_read_assets(url=base, api_key=AE_API_KEY, start_index=start)
         r.raise_for_status()
         data = r.json()
         batch = data.get("assets") or []

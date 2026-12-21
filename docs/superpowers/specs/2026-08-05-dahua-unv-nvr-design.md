@@ -10,7 +10,7 @@ primary IP) — the same model as the Hikvision family. Cameras with a usable
 MAC participate in the existing MAC-table camera→switch cabling automatically.
 
 All endpoints below were probed and verified live against the production NVRs
-(Dahua `10.168.252.5`, UNV `10.168.112.66`) on 2026-08-05.
+(Dahua `192.168.252.5`, UNV `192.168.112.66`) on 2026-08-05.
 
 ## Verified facts
 
@@ -144,7 +144,7 @@ All endpoints below were probed and verified live against the production NVRs
   caveats), env tables for `DAHUA_*`/`UNV_*` (EN; Farsi half untouched, as
   before).
 - `.env.example`: Dahua + UNV credential/range blocks.
-- User must add to `.env`: `DAHUA_RANGES=10.168.252.5/32`,
-  `UNV_RANGES=10.168.112.66/32` (creds already present).
+- User must add to `.env`: `DAHUA_RANGES=192.168.252.5/32`,
+  `UNV_RANGES=192.168.112.66/32` (creds already present).
 - Follow-up (not in this spec): Dahua camera MACs/cabling need either
   ONVIF-device MAC reporting or direct camera reachability — out of scope.

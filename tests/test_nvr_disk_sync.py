@@ -73,7 +73,7 @@ def _hdd_rec(nvr_name, nvr_serial):
 
 
 def test_me_hdd_attaches_to_nvr_and_is_idempotent(monkeypatch):
-    parent = FakeRecord(9657, name="nvr-02", serial="FK2666191")
+    parent = FakeRecord(9657, name="HQ-NVR-02", serial="FK2666191")
     devices = FakeEndpoint([parent])
     items = FakeEndpoint([])
     api = _fake_api(devices=devices, inventory_items=items)
@@ -84,10 +84,10 @@ def test_me_hdd_attaches_to_nvr_and_is_idempotent(monkeypatch):
     monkeypatch.setattr(ae_sync, "get_or_create_device_type", lambda *a, **k: 44)
     monkeypatch.setattr(ae_sync, "get_or_create_role", lambda n, *a: 7)
 
-    rec = _hdd_rec("nvr-02", "FK2666191")
+    rec = _hdd_rec("HQ-NVR-02", "FK2666191")
     # Parent must be indexed by serial and name for _ensure_inventory_item
     existing_devices = {"fk2666191": parent}
-    by_name = {"nvr-02": [parent]}
+    by_name = {"hq-nvr-02": [parent]}
     rc = _ensure_inventory_item(api, rec, existing_devices, by_name)
     assert rc == "created"
     assert items.create_calls == 1

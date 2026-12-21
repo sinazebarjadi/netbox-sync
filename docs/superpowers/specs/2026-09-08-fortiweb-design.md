@@ -12,15 +12,15 @@ Two appliances, both answering the FortiWeb REST API:
 
 | IP | hostName | serialNumber | model | firmware | operationMode | haStatus | ifaces |
 |----|----------|--------------|-------|----------|---------------|----------|--------|
-| 10.168.60.252 | `FortiWeb-ExampleDC` | FV-1KET122900XXX | 1000E | 7.2.12 build0437 | Reverse Proxy | Standalone | 17 |
-| 10.168.19.130 | *(unset)* | FV-1KFS124000XXX | 1000F | 7.2.12 build0437 | Reverse Proxy | Active-Passive | 20 |
+| 192.168.60.252 | `FortiWeb-ExampleDC` | FV-1KET122900XXX | 1000E | 7.2.12 build0437 | Reverse Proxy | Standalone | 17 |
+| 192.168.19.130 | *(unset)* | FV-1KFS124000XXX | 1000F | 7.2.12 build0437 | Reverse Proxy | Active-Passive | 20 |
 
 **Auth (per Fortinet KB, confirmed):** FortiWeb has **no dedicated API users**. Every request carries an `Authorization` header = **Base64 of `{"username","password","vdom":"root"}`**. No session, no cookie, no token endpoint. Works with the existing readonly account.
 
 **Endpoints used:**
 - `GET /api/v2.0/system/status.systemstatus` → identity: `hostName`, `serialNumber`, `firmwareVersion` (`"FortiWeb-1000E 7.2.12,build0437(GA),251023"`), `operationMode`, `haStatus`, `systemTime`, up_*, `readonly`.
 - `GET /api/v2.0/system/status.systemresource` → cpu/mem/disk/session (optional health).
-- `GET /api/v2.0/cmdb/system/interface` → interface list (physical ports + mgmt), `ip` as `a.b.c.d/len`, `allowaccess`. The configured mgmt1 IP is a factory default (`10.168.1.99`) on both — the *real* mgmt IP is the probed one.
+- `GET /api/v2.0/cmdb/system/interface` → interface list (physical ports + mgmt), `ip` as `a.b.c.d/len`, `allowaccess`. The configured mgmt1 IP is a factory default (`192.168.1.99`) on both — the *real* mgmt IP is the probed one.
 
 ## 2. Design
 

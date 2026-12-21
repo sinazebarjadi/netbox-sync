@@ -235,8 +235,8 @@ def test_sync_inventory_single_fetch_and_no_per_item_get(monkeypatch):
 # ── ensure_server_device blank-serial adoption (no duplicates) ───────────────
 
 def _server_probe(**over):
-    p = {"serial": "", "manufacturer": "HPE", "hostname": "host-06",
-         "ip": "10.168.19.43", "model": "ProLiant DL380 Gen9"}
+    p = {"serial": "", "manufacturer": "HPE", "hostname": "BR-Host-06",
+         "ip": "192.168.19.43", "model": "ProLiant DL380 Gen9"}
     p.update(over)
     return p
 
@@ -255,7 +255,7 @@ def test_blank_serial_server_adopted_by_bmc_ip(monkeypatch):
     """Hostname AND site both changed, serial blank: the BMC IP is the only
     stable identity — the existing device must be adopted, not duplicated."""
     existing = FakeRecord(11, name="old-hostname", role_id=7, site_id=99,
-                          serial="", custom_fields={"bmc_ip": "10.168.19.43"})
+                          serial="", custom_fields={"bmc_ip": "192.168.19.43"})
     ep = FakeEndpoint([existing])
     _patch_server_helpers(monkeypatch, ep)
 
@@ -268,7 +268,7 @@ def test_blank_serial_server_adopted_by_bmc_ip(monkeypatch):
 def test_blank_serial_server_adopted_by_name_any_site(monkeypatch):
     """Site mapping drifted (Default vs ExampleISP): same name+role elsewhere is
     adopted instead of creating a duplicate."""
-    existing = FakeRecord(12, name="host-06", role_id=7, site_id=99,
+    existing = FakeRecord(12, name="BR-Host-06", role_id=7, site_id=99,
                           serial="", custom_fields={"bmc_ip": "10.9.9.9"})
     ep = FakeEndpoint([existing])
     _patch_server_helpers(monkeypatch, ep)
@@ -282,9 +282,9 @@ def test_blank_serial_server_ambiguous_name_creates(monkeypatch):
     """Two different-site devices share the name and no BMC IP matches —
     ambiguous, so a new device is created rather than merging blindly."""
     ep = FakeEndpoint([
-        FakeRecord(13, name="host-06", role_id=7, site_id=1,
+        FakeRecord(13, name="BR-Host-06", role_id=7, site_id=1,
                    serial="", custom_fields={"bmc_ip": "10.1.1.1"}),
-        FakeRecord(14, name="host-06", role_id=7, site_id=2,
+        FakeRecord(14, name="BR-Host-06", role_id=7, site_id=2,
                    serial="", custom_fields={"bmc_ip": "10.2.2.2"}),
     ])
     _patch_server_helpers(monkeypatch, ep)
@@ -687,9 +687,9 @@ def test_validate_config_dahua_unv_requirements(monkeypatch):
 
 def test_ruckus_ha_map_parsing():
     import netbox_sync.collectors.ruckus as ruckus
-    out = ruckus._parse_ha_map("10.31.2.202:10.31.2.201,10.31.2.200")
-    assert out == {"10.31.2.202": {"primary": "10.31.2.201",
-                                    "secondary": "10.31.2.200"}}
+    out = ruckus._parse_ha_map("172.31.2.202:172.31.2.201,172.31.2.200")
+    assert out == {"172.31.2.202": {"primary": "172.31.2.201",
+                                    "secondary": "172.31.2.200"}}
     out2 = ruckus._parse_ha_map("10.0.0.5:10.0.0.6,10.0.0.7;10.1.0.5:10.1.0.6,10.1.0.7")
     assert out2["10.1.0.5"] == {"primary": "10.1.0.6", "secondary": "10.1.0.7"}
     assert ruckus._parse_ha_map("") == {}
@@ -697,7 +697,7 @@ def test_ruckus_ha_map_parsing():
 
 SYSINFO = """System Overview:
   Name= WLC-Controller_02
-  IP Address= 10.31.2.201
+  IP Address= 172.31.2.201
   IPv6 Address= fc00::2
   MAC Address= 02:00:00:00:00:40
   Uptime= 39d 5h 56m
@@ -711,7 +711,7 @@ SYSINFO = """System Overview:
 def test_parse_sysinfo():
     import netbox_sync.collectors.ruckus as ruckus
     out = ruckus._parse_sysinfo(SYSINFO)
-    assert out == {"name": "WLC-Controller_02", "ip": "10.31.2.201",
+    assert out == {"name": "WLC-Controller_02", "ip": "172.31.2.201",
                    "mac": "02:00:00:00:00:40", "model": "ZD1200",
                    "serial": "352138000XXX", "version": "10.5.1.0 build 276"}
 
@@ -726,9 +726,9 @@ AP_ALL = """AP:
       Group Name= F13
       Network Setting:
         IP Type= Static
-        IP Address= 10.31.2.214
+        IP Address= 172.31.2.214
         Netmask= 255.255.255.0
-        Gateway= 10.31.2.1
+        Gateway= 172.31.2.1
     2:
       MAC Address= 02:00:00:00:00:11
       Model= r350
@@ -737,9 +737,9 @@ AP_ALL = """AP:
       Group Name= IOT-Group
       Network Setting:
         IP Type= Static
-        IP Address= 10.31.2.220
+        IP Address= 172.31.2.220
         Netmask= 255.255.255.0
-        Gateway= 10.31.2.1
+        Gateway= 172.31.2.1
 """
 
 
@@ -770,7 +770,7 @@ def test_ruckus_collect_fetches_ap_serials(monkeypatch):
             return ""
         def logout(self): pass
     monkeypatch.setattr(ruckus, "RuckusSession", FakeSession)
-    data = ruckus.ruckus_collect("10.31.2.202")
+    data = ruckus.ruckus_collect("172.31.2.202")
     assert data["aps"][0]["serial"].startswith("SERIAL-")
     assert all(ap.get("serial") for ap in data["aps"])
 
@@ -781,10 +781,10 @@ def test_parse_ap_all():
     assert len(aps) == 2
     assert aps[0] == {"mac": "02:00:00:00:00:80", "model": "r550",
                       "name": "F13-AP-W", "group": "F13",
-                      "ip": "10.31.2.214", "approved": True}
+                      "ip": "172.31.2.214", "approved": True}
     assert aps[1]["model"] == "r350"
     assert aps[1]["group"] == "IOT-Group"
-    assert aps[1]["ip"] == "10.31.2.220"
+    assert aps[1]["ip"] == "172.31.2.220"
 
 
 def test_unifi_ap_serial_derived_from_mac(monkeypatch):
@@ -1026,10 +1026,10 @@ def test_unifi_parse_sites_devices_wlans_networks():
 
 def test_ruckus_role_and_cluster():
     import netbox_sync.collectors.ruckus as ruckus
-    ha_map = {"10.31.2.202": {"primary": "10.31.2.201", "secondary": "10.31.2.200"}}
-    assert ruckus._ruckus_role_and_cluster("10.31.2.202", ha_map) == ("vip", "10.31.2.202")
-    assert ruckus._ruckus_role_and_cluster("10.31.2.201", ha_map) == ("primary", "10.31.2.202")
-    assert ruckus._ruckus_role_and_cluster("10.31.2.200", ha_map) == ("secondary", "10.31.2.202")
+    ha_map = {"172.31.2.202": {"primary": "172.31.2.201", "secondary": "172.31.2.200"}}
+    assert ruckus._ruckus_role_and_cluster("172.31.2.202", ha_map) == ("vip", "172.31.2.202")
+    assert ruckus._ruckus_role_and_cluster("172.31.2.201", ha_map) == ("primary", "172.31.2.202")
+    assert ruckus._ruckus_role_and_cluster("172.31.2.200", ha_map) == ("secondary", "172.31.2.202")
     assert ruckus._ruckus_role_and_cluster("10.0.0.9", ha_map) == ("standalone", None)
 
 
@@ -1042,21 +1042,21 @@ def test_ensure_ruckus_device_cluster_and_secondary_preserves(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
     monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
 
-    vip_probe = {"ip": "10.31.2.202", "serial": "352138000XXX",
+    vip_probe = {"ip": "172.31.2.202", "serial": "352138000XXX",
                  "model": "ZD1200", "hostname": "WLC-Controller_02",
                  "reported_ip": "10.31.2.201", "mac": "02:00:00:00:00:40",
                  "manufacturer": "Ruckus", "firmware": "10.5.1.0 build 276"}
-    dev_id = nbx.ensure_ruckus_device(vip_probe, "vip", "10.31.2.202")
+    dev_id = nbx.ensure_ruckus_device(vip_probe, "vip", "172.31.2.202")
     payload = devices_ep.created[0]
     assert payload["name"] == "WLC-Controller_02"
     assert payload["serial"] == "352138000XXX"
-    assert payload["custom_fields"]["wlc_vip"] == "10.31.2.202"
+    assert payload["custom_fields"]["wlc_vip"] == "172.31.2.202"
     assert payload["custom_fields"]["wlc_ha_role"] == "vip"
 
     # a probe from the SECONDARY unit must not overwrite cluster identity
-    sec_probe = dict(vip_probe, ip="10.31.2.200",
+    sec_probe = dict(vip_probe, ip="172.31.2.200",
                      serial="999999999999", hostname="Ruckus-Controller_03")
-    dev_id2 = nbx.ensure_ruckus_device(sec_probe, "secondary", "10.31.2.202")
+    dev_id2 = nbx.ensure_ruckus_device(sec_probe, "secondary", "172.31.2.202")
     assert dev_id2 == dev_id
     assert len(devices_ep.created) == 1
     upd = devices_ep.updated[0]
@@ -1159,7 +1159,7 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
          "state": "Ready", "serial": "FCW2148F0RA"},
     ]
     active_id = nbx.ensure_cisco_device({
-        "ip": "10.31.1.3", "serial": "FOC0000TEST",
+        "ip": "172.31.1.3", "serial": "FOC0000TEST",
         "model": "WS-C3850-24T-S", "hostname": "sw-hq-1",
         "manufacturer": "Cisco", "firmware": "16.12.1"}, stack=stack)
 
@@ -1174,10 +1174,10 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
     assert by_serial["FCW2148F0RA"]["custom_fields"]["cisco_stack_role"] == "standby"
     assert by_serial["FOC0000TEST"]["custom_fields"]["cisco_stack_members"] == 2
     for p in devices_ep.created:
-        assert p["custom_fields"]["cisco_ip"] == "10.31.1.3"
+        assert p["custom_fields"]["cisco_ip"] == "172.31.1.3"
     # active via ensure_primary_ip, standby via shared
-    assert primaries == [(active_id, "10.31.1.3")]
-    assert len(shared) == 1 and shared[0][1] == "10.31.1.3"
+    assert primaries == [(active_id, "172.31.1.3")]
+    assert len(shared) == 1 and shared[0][1] == "172.31.1.3"
     # active id returned (interfaces/VLANs/cables attach there)
     assert active_id == next(p for p in devices_ep.items
                              if getattr(p, "serial", None) == "FOC0000TEST").id
@@ -1336,17 +1336,17 @@ def test_ensure_svi_interface_non_vlan_name(monkeypatch):
 
 def test_prefix_from_ip_and_iface_addr():
     import netbox_sync.ipam as ipam
-    assert ipam._prefix_from_ip("10.31.2.1 255.255.255.0") == "10.31.2.0/24"
-    assert ipam._prefix_from_ip("10.200.128.1 255.255.255.0") == "10.200.128.0/24"
+    assert ipam._prefix_from_ip("172.31.2.1 255.255.255.0") == "172.31.2.0/24"
+    assert ipam._prefix_from_ip("10.19.128.1 255.255.255.0") == "10.19.128.0/24"
     assert ipam._prefix_from_ip("203.0.113.184 255.255.255.240") == "203.0.113.176/28"
     assert ipam._prefix_from_ip("0.0.0.0 0.0.0.0") is None
     assert ipam._prefix_from_ip("") is None
     assert ipam._prefix_from_ip(None) is None
-    assert ipam._iface_addr_with_prefixlen("10.31.2.1 255.255.255.0") == \
-        ("10.31.2.1/24", "10.31.2.1")
+    assert ipam._iface_addr_with_prefixlen("172.31.2.1 255.255.255.0") == \
+        ("172.31.2.1/24", "172.31.2.1")
     assert ipam._iface_addr_with_prefixlen("0.0.0.0 0.0.0.0") == (None, None)
     assert ipam._iface_addr_with_prefixlen("") == (None, None)
-    assert ipam._prefix_from_ip("10.200.128.1 255.255.255.0") == "10.200.128.0/24"
+    assert ipam._prefix_from_ip("10.19.128.1 255.255.255.0") == "10.19.128.0/24"
     assert ipam._prefix_from_ip("203.0.113.184 255.255.255.240") == "203.0.113.176/28"
     assert ipam._prefix_from_ip("0.0.0.0 0.0.0.0") is None
     assert ipam._prefix_from_ip("") is None
@@ -1392,18 +1392,18 @@ def test_ensure_prefix_create_refresh_and_manual(monkeypatch):
 def test_parent_prefixes_container_and_sweep(monkeypatch):
     import netbox_sync.ipam as ipam
     monkeypatch.setattr(ipam, "SITE_IP_MAP",
-                        [(ipam.ipaddress.ip_network("10.31.0.0/16"), "HQ")])
+                        [(ipam.ipaddress.ip_network("172.31.0.0/16"), "HQ")])
     api = _prefix_api([])
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 3)
 
     seen = ipam.sync_parent_prefixes()
     created = api.ipam.prefixes.created[0]
-    assert created["prefix"] == "10.31.0.0/16"
+    assert created["prefix"] == "172.31.0.0/16"
     assert created["status"] == "container"
     assert created["scope_id"] == 3
     assert created["scope_type"] == "dcim.site"
-    assert seen == {3: {"10.31.0.0/16"}}
+    assert seen == {3: {"172.31.0.0/16"}}
 
     # entry removed from map -> parent swept
     monkeypatch.setattr(ipam, "SITE_IP_MAP", [])
@@ -1424,11 +1424,11 @@ def test_ensure_host_ip_create_with_mask_and_assignment(monkeypatch):
     api = _host_ip_api([], [svi])
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    ip_id = ipam.ensure_host_ip(7, "10.31.2.1/24", "MGMT54",
+    ip_id = ipam.ensure_host_ip(7, "172.31.2.1/24", "MGMT54",
                                 "FW-DC-01", "AP MGMT")
 
     created = api.ipam.ip_addresses.created[0]
-    assert created["address"] == "10.31.2.1/24"
+    assert created["address"] == "172.31.2.1/24"
     assert created["status"] == "active"
     assert created["description"].startswith("netbox-sync: if ")
     assert created["assigned_object_type"] == "dcim.interface"
@@ -1440,12 +1440,12 @@ def test_ensure_host_ip_create_with_mask_and_assignment(monkeypatch):
 def test_ensure_host_ip_reuses_existing(monkeypatch):
     import netbox_sync.ipam as ipam
     svi = FakeRecord(70, name="MGMT54", device_id=7)
-    existing = FakeRecord(50, address="10.31.2.1",
+    existing = FakeRecord(50, address="172.31.2.1",
                         assigned_object_type=None, assigned_object_id=None)
     api = _host_ip_api([existing], [svi])
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    ip_id = ipam.ensure_host_ip(7, "10.31.2.1/24", "MGMT54",
+    ip_id = ipam.ensure_host_ip(7, "172.31.2.1/24", "MGMT54",
                                 "FW-DC-01", "AP MGMT")
     assert ip_id == 50
     assert api.ipam.ip_addresses.created == []
@@ -1454,12 +1454,12 @@ def test_ensure_host_ip_reuses_existing(monkeypatch):
 
 def test_containing_prefix_longest_match(monkeypatch):
     import netbox_sync.ipam as ipam
-    broad = FakeRecord(50, prefix="10.31.0.0/16")
-    specific = FakeRecord(51, prefix="10.31.2.0/24")
+    broad = FakeRecord(50, prefix="172.31.0.0/16")
+    specific = FakeRecord(51, prefix="172.31.2.0/24")
     api = _host_ip_api([], [], [broad, specific])
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    p = ipam._containing_prefix("10.31.2.44")
+    p = ipam._containing_prefix("172.31.2.44")
     assert p.id == 51
 
     assert ipam._containing_prefix("10.9.9.9") is None
@@ -1485,18 +1485,18 @@ def test_sweep_stale_prefixes(monkeypatch):
 
 def test_sweep_stale_host_ips(monkeypatch):
     import netbox_sync.ipam as ipam
-    seen = FakeRecord(50, address="10.31.2.1/24", device_id=7,
+    seen = FakeRecord(50, address="172.31.2.1/24", device_id=7,
                       description="netbox-sync: if FGT AP MGMT")
-    stale = FakeRecord(51, address="10.31.9.9/24", device_id=7,
+    stale = FakeRecord(51, address="172.31.9.9/24", device_id=7,
                        description="netbox-sync: if FGT OLD")
-    mgmt = FakeRecord(52, address="10.31.5.1/32", device_id=7,
+    mgmt = FakeRecord(52, address="172.31.5.1/32", device_id=7,
                       description="netbox-sync: mgmt")
     manual = FakeRecord(53, address="10.1.1.1/24", device_id=7,
                         description="manual")
     api = _host_ip_api([seen, stale, mgmt, manual], [])
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    ipam.sweep_stale_host_ips(7, {"10.31.2.1"})
+    ipam.sweep_stale_host_ips(7, {"172.31.2.1"})
 
     assert api.ipam.ip_addresses.deleted_ids == [51]
 
@@ -1507,7 +1507,7 @@ def test_sync_nat_ips_vip_pool_and_sweep(monkeypatch):
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
     vips = [{"name": "ServiceA-443", "extip": "203.0.113.164",
-             "extport": 443, "mappedip": ["10.31.5.53"], "mappedport": 443,
+             "extport": 443, "mappedip": ["172.31.5.53"], "mappedport": 443,
              "protocol": "tcp", "portforward": "enable", "status": "enable"}]
     pools = [{"name": "203.0.113.186", "type": "overload",
               "startip": "203.0.113.186", "endip": "203.0.113.186"}]
@@ -1515,7 +1515,7 @@ def test_sync_nat_ips_vip_pool_and_sweep(monkeypatch):
 
     by_addr = {r.address.split("/")[0]: r for r in api.ipam.ip_addresses.items}
     ext = by_addr["203.0.113.164"]
-    inside = by_addr["10.31.5.53"]
+    inside = by_addr["172.31.5.53"]
     assert ext.nat_inside == inside.id
     assert "ServiceA-443" in ext.description
     assert "nat inside" in inside.description
@@ -1528,7 +1528,7 @@ def test_sync_nat_ips_vip_pool_and_sweep(monkeypatch):
     for r in (manual, stale):
         r._endpoint = api.ipam.ip_addresses
     api.ipam.ip_addresses.items.extend([manual, stale])
-    ipam.sweep_nat_ips({"203.0.113.164", "10.31.5.53", "203.0.113.186"})
+    ipam.sweep_nat_ips({"203.0.113.164", "172.31.5.53", "203.0.113.186"})
     assert 98 in api.ipam.ip_addresses.deleted_ids
     assert 99 not in api.ipam.ip_addresses.deleted_ids
 
@@ -1548,10 +1548,10 @@ def test_sync_nat_services_per_vip(monkeypatch):
 
     vips = [
         {"name": "ServiceA-443", "extip": "203.0.113.164", "extport": 443,
-         "mappedip": ["10.31.5.53"], "mappedport": 443, "protocol": "tcp",
+         "mappedip": ["172.31.5.53"], "mappedport": 443, "protocol": "tcp",
          "portforward": "enable", "status": "enable"},
         {"name": "ServiceB-7625", "extip": "203.0.113.164", "extport": 7625,
-         "mappedip": ["10.31.5.60"], "mappedport": 7625, "protocol": "tcp",
+         "mappedip": ["172.31.5.60"], "mappedport": 7625, "protocol": "tcp",
          "portforward": "enable", "status": "enable"},
     ]
     seen = ipam.sync_nat_services(7, vips)
@@ -1562,7 +1562,7 @@ def test_sync_nat_services_per_vip(monkeypatch):
     assert s1["protocol"] == "tcp"
     assert s1["ports"] == [443]
     assert s1["ipaddresses"] == [50]
-    assert "10.31.5.53" in s1["description"]
+    assert "172.31.5.53" in s1["description"]
     assert created["ServiceB-7625"]["ipaddresses"] == [50]   # shared extip -> separate services
     assert seen == {"ServiceA-443", "ServiceB-7625"}
 
@@ -1630,18 +1630,21 @@ REQUIRED_VARS = ["NETBOX_URL", "NETBOX_TOKEN", "REDFISH_USER", "REDFISH_PASS",
 def test_validate_config_ok_when_all_vars_present(monkeypatch):
     for var in REQUIRED_VARS:
         monkeypatch.setenv(var, "x")
+    monkeypatch.setenv("SAN_RANGES", "198.51.100.0/29")
     cfg._validate_config()  # must not raise
 
 
 def test_validate_config_lists_missing_vars(monkeypatch):
     for var in REQUIRED_VARS:
         monkeypatch.setenv(var, "x")
+    monkeypatch.setenv("SAN_RANGES", "198.51.100.0/29")
     monkeypatch.delenv("NETBOX_TOKEN")
     monkeypatch.delenv("SWITCH_PASS")
     with pytest.raises(RuntimeError, match="NETBOX_TOKEN"):
         cfg._validate_config()
     with pytest.raises(RuntimeError, match="SWITCH_PASS"):
         cfg._validate_config()
+
 
 
 # ── Cisco config ─────────────────────────────────────────────────────────────
@@ -1669,21 +1672,21 @@ def test_empty_range_env_disables_family(monkeypatch):
     assert cfg.BMC_RANGES == []
     assert cfg.STORAGE_RANGES == []
     assert cfg.SAN_RANGES == []
-    # Unset env vars still fall back to the documented placeholder defaults
+    # Unset env vars are also disabled: there are no documentation-IP defaults
     monkeypatch.delenv("BMC_RANGES")
     importlib.reload(cfg)
-    assert cfg.BMC_RANGES == cfg.DEFAULT_BMC_RANGES
+    assert cfg.BMC_RANGES == []
 
 
 def test_site_ip_map_parsing_and_sort(monkeypatch):
     import importlib
     monkeypatch.setenv(
         "SITE_IP_MAP",
-        "10.31.0.0/16:HQ,10.31.1.0/24:Branch,bad-entry,10.0.0.0/8:Net")
+        "172.31.0.0/16:HQ,172.31.1.0/24:Branch,bad-entry,10.0.0.0/8:Net")
     importlib.reload(cfg)
     assert [(str(n), s) for n, s in cfg.SITE_IP_MAP] == [
-        ("10.31.1.0/24", "Branch"),   # /24 beats /16 beats /8 (longest first)
-        ("10.31.0.0/16", "HQ"),
+        ("172.31.1.0/24", "Branch"),   # /24 beats /16 beats /8 (longest first)
+        ("172.31.0.0/16", "HQ"),
         ("10.0.0.0/8", "Net"),
     ]
     monkeypatch.setenv("SITE_IP_MAP", "not-a-cidr:X")
@@ -1700,7 +1703,8 @@ def test_validate_config_requires_cisco_creds_only_when_ranges_set(monkeypatch):
     monkeypatch.delenv("CISCO_RANGES", raising=False)
     monkeypatch.delenv("CISCO_USER", raising=False)
     monkeypatch.delenv("CISCO_PASS", raising=False)
-    cfg._validate_config()  # no ranges -> no creds needed
+    monkeypatch.setenv("SAN_RANGES", "198.51.100.0/29")
+    cfg._validate_config()  # no Cisco ranges -> no Cisco creds needed
 
     monkeypatch.setenv("CISCO_RANGES", "192.0.2.0/29")
     with pytest.raises(RuntimeError, match="CISCO_USER"):
@@ -1802,9 +1806,9 @@ def test_mgmt_prefixlen_from_ranges(monkeypatch):
     monkeypatch.setattr(utils, "BMC_RANGES", ["10.0.0.0/24"])
     monkeypatch.setattr(utils, "STORAGE_RANGES", [])
     monkeypatch.setattr(utils, "SAN_RANGES", [])
-    monkeypatch.setattr(utils, "CISCO_RANGES", ["10.31.1.0/27"])
+    monkeypatch.setattr(utils, "CISCO_RANGES", ["172.31.1.0/27"])
     assert utils._mgmt_prefixlen("10.0.0.5") == 24
-    assert utils._mgmt_prefixlen("10.31.1.5") == 27
+    assert utils._mgmt_prefixlen("172.31.1.5") == 27
     assert utils._mgmt_prefixlen("192.0.2.9") == 32   # no range contains it
     assert utils._mgmt_prefixlen("junk") == 32        # invalid tolerated
 
@@ -1825,17 +1829,17 @@ def test_primary_ip_created_assigned_and_set(monkeypatch):
     monkeypatch.setattr(utils, "BMC_RANGES", [])
     monkeypatch.setattr(utils, "STORAGE_RANGES", [])
     monkeypatch.setattr(utils, "SAN_RANGES", [])
-    monkeypatch.setattr(utils, "CISCO_RANGES", ["10.31.1.0/24"])
+    monkeypatch.setattr(utils, "CISCO_RANGES", ["172.31.1.0/24"])
     dev = FakeRecord(7, name="SW1", primary_ip4=None)
     api = _ipam_api([], dev)
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    ip_id = nbx.ensure_primary_ip(7, "10.31.1.103", "SW-BRANCH-02")
+    ip_id = nbx.ensure_primary_ip(7, "172.31.1.103", "SW-BRANCH-02")
 
     created = api.ipam.ip_addresses.created[0]
     # management IPs are stored as host routes (/32); the scan range is only
     # for discovery, not the recorded address mask
-    assert created["address"] == "10.31.1.103/32"
+    assert created["address"] == "172.31.1.103/32"
     assert created["dns_name"] == "sw-branch-02"
     assert created["description"] == "netbox-sync: mgmt"
 
@@ -1856,13 +1860,13 @@ def test_primary_ip_created_assigned_and_set(monkeypatch):
 
 def test_primary_ip_reuses_existing_and_mgmt_iface(monkeypatch):
     dev = FakeRecord(7, name="SW1", primary_ip4=None)
-    existing_ip = FakeRecord(50, address="10.31.1.103",
+    existing_ip = FakeRecord(50, address="172.31.1.103",
                              assigned_object_type=None, assigned_object_id=None)
     mgmt_iface = FakeRecord(60, name="mgmt", device_id=7, mgmt_only=True)
     api = _ipam_api([existing_ip], dev, [mgmt_iface])
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    ip_id = nbx.ensure_primary_ip(7, "10.31.1.103", "SW1")
+    ip_id = nbx.ensure_primary_ip(7, "172.31.1.103", "SW1")
 
     assert ip_id == 50
     assert api.ipam.ip_addresses.created == []      # reused IP record
@@ -1873,14 +1877,14 @@ def test_primary_ip_reuses_existing_and_mgmt_iface(monkeypatch):
 def test_primary_ip_skipped_when_assigned_to_other_device(monkeypatch):
     dev = FakeRecord(7, name="SW1", primary_ip4=None)
     foreign_iface = FakeRecord(99, name="Gi0/1", device_id=42)
-    taken_ip = FakeRecord(50, address="10.31.1.103",
+    taken_ip = FakeRecord(50, address="172.31.1.103",
                           assigned_object_type="dcim.interface",
                           assigned_object_id=99)
     api = _ipam_api([taken_ip], dev, [])
     api.dcim.interfaces.items.append(foreign_iface)
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    nbx.ensure_primary_ip(7, "10.31.1.103", "SW1")
+    nbx.ensure_primary_ip(7, "172.31.1.103", "SW1")
 
     # never hijack an IP assigned to another device
     assert api.dcim.devices.updated == []
@@ -1890,13 +1894,13 @@ def test_primary_ip_skipped_when_assigned_to_other_device(monkeypatch):
 def test_primary_ip_no_write_when_already_correct(monkeypatch):
     dev = FakeRecord(7, name="SW1", primary_ip4=FakeRecord(50))
     own_iface = FakeRecord(60, name="mgmt", device_id=7, mgmt_only=True)
-    own_ip = FakeRecord(50, address="10.31.1.103",
+    own_ip = FakeRecord(50, address="172.31.1.103",
                         assigned_object_type="dcim.interface",
                         assigned_object_id=60)
     api = _ipam_api([own_ip], dev, [own_iface])
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    nbx.ensure_primary_ip(7, "10.31.1.103", "SW1")
+    nbx.ensure_primary_ip(7, "172.31.1.103", "SW1")
 
     assert api.dcim.devices.updated == []
     assert api.ipam.ip_addresses.updated == []
@@ -2311,7 +2315,7 @@ def test_camera_device_suffixed_when_name_taken_by_other_role(monkeypatch):
     monkeypatch.setattr(nbx, "resolve_site", lambda name, ip: "S")
     monkeypatch.setattr(nbx, "find_device", lambda serial, role_name=None: None)
 
-    cam = {"name": "GF", "channel": 11, "ip": "10.168.252.33",
+    cam = {"name": "GF", "channel": 11, "ip": "192.168.252.33",
            "model": "DS-2CD1143G0-I", "serial": "DS-2CD1143G0-I20211208AAWRJ21084000",
            "online": True}
     dev_id = nbx.ensure_camera_device(cam, "dahua-nvr", manufacturer="Hikvision")
@@ -2339,7 +2343,7 @@ def test_camera_update_keeps_suffix_when_plain_name_taken(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda m, mfr: 77)
     monkeypatch.setattr(nbx, "resolve_site", lambda name, ip: "S")
 
-    cam = {"channel": 11, "name": "GF", "ip": "10.168.252.33",
+    cam = {"channel": 11, "name": "GF", "ip": "192.168.252.33",
            "model": "DS-2CD1143G0-I", "serial": serial, "online": True}
     dev_id = nbx.ensure_camera_device(cam, "dahua-192-168-252-5")
 
@@ -2364,7 +2368,7 @@ def test_camera_adoption_never_steals_other_cameras_device(monkeypatch):
     monkeypatch.setattr(nbx, "resolve_site", lambda name, ip: "S")
     monkeypatch.setattr(nbx, "find_device", lambda serial, role_name=None: None)
 
-    cam = {"channel": 12, "name": "GF", "ip": "10.168.252.34",
+    cam = {"channel": 12, "name": "GF", "ip": "192.168.252.34",
            "model": "DS-2CD1143G0-I", "serial": "NEW-SERIAL", "online": True}
     dev_id = nbx.ensure_camera_device(cam, "dahua-192-168-252-5")
 

@@ -1,0 +1,22 @@
+{% extends "base/layout.html" %}
+{% load static %}
+{% block title %}{{ title }}{% endblock %}
+{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+{% block content %}
+<main class="control-center" aria-labelledby="confirmation-title">
+  <h1 id="confirmation-title">{{ heading }}</h1>
+  <p>{{ explanation }}</p>
+  <p class="control-center-note">Preview only: values are never displayed. Confirmation applies to future runs and is not yet live until worker activation succeeds.</p>
+  <div class="control-center-preview" role="region" tabindex="0" aria-label="Configuration preview">
+    <table class="table">
+      <thead><tr><th>Setting</th><th>Category</th><th>Status</th></tr></thead>
+      <tbody>{% for item in preview %}<tr><td><code>{{ item.name }}</code></td><td>{{ item.category }}</td><td>{% if item.configured %}Configured{% else %}Default or not configured{% endif %}</td></tr>{% endfor %}</tbody>
+    </table>
+  </div>
+  <form method="post" action="{{ action }}">
+    {% csrf_token %}
+    <input type="hidden" name="confirm" value="yes">
+    <button type="submit" class="btn btn-primary">Import configuration</button>
+  </form>
+</main>
+{% endblock %}

@@ -19,13 +19,13 @@ _ISAPI_NS = "http://www.isapi.org/ver20/XMLSchema"
 class HikvisionSession:
     """Minimal ISAPI client: HTTP digest auth against a plain-HTTP NVR."""
 
-    def __init__(self, ip, port=None, timeout=15):
+    def __init__(self, ip, port=None, timeout=15, credentials=None):
         self.ip = ip
         self.port = port or HIKVISION_PORT
         self.base = f"http://{ip}:{self.port}"
         self.timeout = timeout
         self.session = requests.Session()
-        self.session.auth = HTTPDigestAuth(HIKVISION_USER, HIKVISION_PASS)
+        self.session.auth = HTTPDigestAuth(*(credentials or (HIKVISION_USER, HIKVISION_PASS)))
         self.session.verify = False
 
     def get(self, path):

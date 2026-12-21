@@ -12,9 +12,9 @@ def test_camera_serial_match_wins_over_name_mismatch(monkeypatch):
         11561, serial="202591568", name="Salon", asset_tag=None,
         custom_fields={
             "cam_serial": "202591568",
-            "cam_nvr": "City-A-NVR",
+            "cam_nvr": "Khorramabad-NVR",
             "cam_channel": 4,
-            "cam_ip": "10.168.88.71",
+            "cam_ip": "192.168.88.71",
         },
     )
     ep = FakeEndpoint([existing])
@@ -25,7 +25,7 @@ def test_camera_serial_match_wins_over_name_mismatch(monkeypatch):
         org_serial_number="202591568",
         asset_tag="35310436",
         product_type={"internal_name": None, "name": "CCTV"},
-        site={"name": "City-A"},
+        site={"name": "Khorramabad"},
     ))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
@@ -48,9 +48,9 @@ def test_existing_index_prefers_automation_camera_over_me_placeholder(monkeypatc
         11561, serial="202591568", name="Salon", asset_tag=None,
         custom_fields={
             "cam_serial": "202591568",
-            "cam_nvr": "City-A-NVR",
+            "cam_nvr": "Khorramabad-NVR",
             "cam_channel": 4,
-            "cam_ip": "10.168.88.71",
+            "cam_ip": "192.168.88.71",
             "ae_asset_id": "4250",
             "ae_department": "ICT",
         },
@@ -70,7 +70,7 @@ def test_existing_index_prefers_automation_camera_over_me_placeholder(monkeypatc
         org_serial_number="202591568",
         asset_tag="35310436",
         product_type={"internal_name": None, "name": "CCTV"},
-        site={"name": "City-A"},
+        site={"name": "Khorramabad"},
     ))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
@@ -88,7 +88,7 @@ def test_stale_serial_guard_still_fires_for_true_conflicts(monkeypatch):
     applies (no create, tagged as skipped/ambiguous)."""
     existing = FakeRecord(
         11561, serial="202591568", name="Salon", asset_tag=None,
-        custom_fields={"cam_serial": "202591568", "cam_nvr": "City-A-NVR"},
+        custom_fields={"cam_serial": "202591568", "cam_nvr": "Khorramabad-NVR"},
     )
     ep = FakeEndpoint([existing])
     _patch_helpers(monkeypatch, ep)
@@ -98,7 +98,7 @@ def test_stale_serial_guard_still_fires_for_true_conflicts(monkeypatch):
         org_serial_number="DIFFERENT-SERIAL",
         asset_tag="35310436",
         product_type={"internal_name": None, "name": "CCTV"},
-        site={"name": "City-A"},
+        site={"name": "Khorramabad"},
     ))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
@@ -115,9 +115,9 @@ def test_identical_names_different_sites_do_not_trigger_stale_serial(monkeypatch
         11561, serial="202591568", name="Salon", asset_tag=None,
         custom_fields={
             "cam_serial": "202591568",
-            "cam_nvr": "City-A-NVR",
+            "cam_nvr": "Khorramabad-NVR",
             "cam_channel": 4,
-            "cam_ip": "10.168.88.71",
+            "cam_ip": "192.168.88.71",
             "ae_asset_id": "4250",
             "ae_department": "ICT",
         },
@@ -137,7 +137,7 @@ def test_identical_names_different_sites_do_not_trigger_stale_serial(monkeypatch
         org_serial_number="202591568",
         asset_tag="35310436",
         product_type={"internal_name": None, "name": "CCTV"},
-        site={"name": "City-A"},
+        site={"name": "Khorramabad"},
     ))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
@@ -151,40 +151,40 @@ def test_identical_names_different_sites_do_not_trigger_stale_serial(monkeypatch
 
 def test_identical_names_different_sites_do_not_trigger_stale_serial(monkeypatch):
     """Root cause regression (live 202591568): another AE asset shares the
-    NetBox device's *name* ('Salon') but lives at a different site (City-B).
-    That must NOT invalidate the exact serial match for the City-A
+    NetBox device's *name* ('Salon') but lives at a different site (Ardabil).
+    That must NOT invalidate the exact serial match for the Khorramabad
     device — the stale-serial guard is site-scoped. Expected: match the
     existing automation camera, update only its missing tag, create nothing."""
     from types import SimpleNamespace
     existing = FakeRecord(
         11561, serial="202591568", name="Salon", asset_tag=None,
-        site_id=99, site=SimpleNamespace(name="City-A"),
+        site_id=99, site=SimpleNamespace(name="Khorramabad"),
         custom_fields={
             "cam_serial": "202591568",
-            "cam_nvr": "City-A-NVR",
+            "cam_nvr": "Khorramabad-NVR",
             "cam_channel": 4,
-            "cam_ip": "10.168.88.71",
+            "cam_ip": "192.168.88.71",
         },
     )
     ep = FakeEndpoint([existing])
     _patch_helpers(monkeypatch, ep)
-    citya_rec = _normalize(_asset(
+    khorramabad_rec = _normalize(_asset(
         id="4250",
         name="202591568",
         org_serial_number="202591568",
         asset_tag="35310436",
         product_type={"internal_name": None, "name": "CCTV"},
-        site={"name": "City-A"},
+        site={"name": "Khorramabad"},
     ))
-    cityb_rec = _normalize(_asset(
+    ardebil_rec = _normalize(_asset(
         id="9999",
         name="Salon",
         org_serial_number="811685318",
         asset_tag="35310399",
         product_type={"internal_name": None, "name": "CCTV"},
-        site={"name": "City-B"},
+        site={"name": "Ardabil"},
     ))
-    _patch_fetch(monkeypatch, [citya_rec, cityb_rec])
+    _patch_fetch(monkeypatch, [khorramabad_rec, ardebil_rec])
     ae_sync.sync_assetexplorer()
     assert ep.create_calls == 0, f"created {ep.created} instead of matching id=11561"
     assert ep.update_calls == 1
@@ -201,9 +201,9 @@ def test_live_camera_never_vetoed_by_me_naming(monkeypatch):
         9601, serial="FK3348988", name="F12.5-Stairs_Down", asset_tag=None,
         custom_fields={
             "cam_serial": "FK3348988",
-            "cam_nvr": "nvr-03",
+            "cam_nvr": "HQ-NVR-03",
             "cam_channel": 21,
-            "cam_ip": "10.31.140.12",
+            "cam_ip": "172.31.140.12",
         },
     )
     ep = FakeEndpoint([automation_cam])
@@ -249,9 +249,9 @@ def test_camera_serial_match_never_overwrites_existing_tag(monkeypatch):
         11561, serial="202591568", name="Salon", asset_tag="EXISTING-TAG",
         custom_fields={
             "cam_serial": "202591568",
-            "cam_nvr": "City-A-NVR",
+            "cam_nvr": "Khorramabad-NVR",
             "cam_channel": 4,
-            "cam_ip": "10.168.88.71",
+            "cam_ip": "192.168.88.71",
         },
     )
     ep = FakeEndpoint([existing])
@@ -262,7 +262,7 @@ def test_camera_serial_match_never_overwrites_existing_tag(monkeypatch):
         org_serial_number="202591568",
         asset_tag="35310436",
         product_type={"internal_name": None, "name": "CCTV"},
-        site={"name": "City-A"},
+        site={"name": "Khorramabad"},
     ))
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()

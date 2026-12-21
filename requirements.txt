@@ -3,7 +3,6 @@ pynetbox>=7.3.0
 python-dotenv>=1.0.0
 paramiko>=3.4.0
 netmiko>=4.3.0
+cryptography>=42
 pyVmomi>=9.0
-
-# Direct DB fallback for the change-log recorder in the sync venv
 psycopg[binary]>=3.1

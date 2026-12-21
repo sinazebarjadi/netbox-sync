@@ -41,13 +41,13 @@ def test_fortigate_token_file_parsing(tmp_path):
     f.write_text(
         "# comment line\n"
         "\n"
-        "10.31.1.1 token-one\n"
-        "10.31.1.2:8443 token-two\n"
+        "172.31.1.1 token-one\n"
+        "172.31.1.2:8443 token-two\n"
         "badline\n",
         encoding="utf-8")
     tokens = cfg._load_fortigate_tokens(str(f))
-    assert tokens == {"10.31.1.1": (443, "token-one"),
-                      "10.31.1.2": (8443, "token-two")}
+    assert tokens == {"172.31.1.1": (443, "token-one"),
+                      "172.31.1.2": (8443, "token-two")}
 
 
 def test_fortigate_token_file_missing(tmp_path):
@@ -190,7 +190,7 @@ MONITOR_IFACES = {"results": {
 
 CMDB_IFACES = {"results": [
     {"name": "port1", "type": "physical", "ip": "0.0.0.0 0.0.0.0"},
-    {"name": "port2", "type": "physical", "ip": "10.31.9.1 255.255.255.0"},
+    {"name": "port2", "type": "physical", "ip": "172.31.9.1 255.255.255.0"},
     {"name": "port1.10", "type": "vlan", "vlanid": 10,
      "interface": "port1", "ip": "10.10.10.1 255.255.255.0"},
 ]}
@@ -493,7 +493,7 @@ git commit -m "Add FortiGate API session, probe, collect and mappers"
 LLDP_SUMMARY = """-----------------------------------------------------------------------------
 Port        Device ID          SysName          Capabilities  TTL   Port ID
 port1       00:1c:73:ab:cd:ef  SW-BRANCH-02      B,R           120   Gi1/0/1
-port2       00:1c:73:ab:cd:00  R4-sw-lan   B,R           120   Twe1/0/31
+port2       00:1c:73:ab:cd:00  R4-Core-LAN-SW   B,R           120   Twe1/0/31
 """
 
 

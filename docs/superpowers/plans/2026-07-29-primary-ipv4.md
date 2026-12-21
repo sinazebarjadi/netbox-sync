@@ -41,9 +41,9 @@ def test_mgmt_prefixlen_from_ranges(monkeypatch):
     monkeypatch.setattr(utils, "BMC_RANGES", ["10.0.0.0/24"])
     monkeypatch.setattr(utils, "STORAGE_RANGES", [])
     monkeypatch.setattr(utils, "SAN_RANGES", [])
-    monkeypatch.setattr(utils, "CISCO_RANGES", ["10.31.1.0/27"])
+    monkeypatch.setattr(utils, "CISCO_RANGES", ["172.31.1.0/27"])
     assert utils._mgmt_prefixlen("10.0.0.5") == 24
-    assert utils._mgmt_prefixlen("10.31.1.5") == 27
+    assert utils._mgmt_prefixlen("172.31.1.5") == 27
     assert utils._mgmt_prefixlen("192.0.2.9") == 32   # no range contains it
     assert utils._mgmt_prefixlen("junk") == 32        # invalid tolerated
 
@@ -60,15 +60,15 @@ def test_primary_ip_created_with_range_mask(monkeypatch):
     monkeypatch.setattr(utils, "BMC_RANGES", [])
     monkeypatch.setattr(utils, "STORAGE_RANGES", [])
     monkeypatch.setattr(utils, "SAN_RANGES", [])
-    monkeypatch.setattr(utils, "CISCO_RANGES", ["10.31.1.0/24"])
+    monkeypatch.setattr(utils, "CISCO_RANGES", ["172.31.1.0/24"])
     dev = FakeRecord(7, name="SW1", primary_ip4=None)
     api = _ipam_api([], dev)
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    ip_id = nbx.ensure_primary_ip(7, "10.31.1.103", "SW-BRANCH-02")
+    ip_id = nbx.ensure_primary_ip(7, "172.31.1.103", "SW-BRANCH-02")
 
     created = api.ipam.ip_addresses.created[0]
-    assert created["address"] == "10.31.1.103/24"
+    assert created["address"] == "172.31.1.103/24"
     assert created["dns_name"] == "sw-branch-02"
     assert created["description"] == "netbox-sync: mgmt"
     assert created["status"] == "active"
@@ -78,11 +78,11 @@ def test_primary_ip_created_with_range_mask(monkeypatch):
 
 def test_primary_ip_reuses_existing(monkeypatch):
     dev = FakeRecord(7, name="SW1", primary_ip4=None)
-    existing_ip = FakeRecord(50, address="10.31.1.103")
+    existing_ip = FakeRecord(50, address="172.31.1.103")
     api = _ipam_api([existing_ip], dev)
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    ip_id = nbx.ensure_primary_ip(7, "10.31.1.103", "SW1")
+    ip_id = nbx.ensure_primary_ip(7, "172.31.1.103", "SW1")
 
     assert ip_id == 50
     assert api.ipam.ip_addresses.created == []   # reused, no new record
@@ -90,11 +90,11 @@ def test_primary_ip_reuses_existing(monkeypatch):
 
 def test_primary_ip_no_write_when_already_correct(monkeypatch):
     dev = FakeRecord(7, name="SW1", primary_ip4=FakeRecord(50))
-    existing_ip = FakeRecord(50, address="10.31.1.103")
+    existing_ip = FakeRecord(50, address="172.31.1.103")
     api = _ipam_api([existing_ip], dev)
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
 
-    nbx.ensure_primary_ip(7, "10.31.1.103", "SW1")
+    nbx.ensure_primary_ip(7, "172.31.1.103", "SW1")
 
     assert api.dcim.devices.updated == []
 ```

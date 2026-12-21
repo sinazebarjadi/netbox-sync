@@ -43,16 +43,18 @@ class _LegacyTLSAdapter(HTTPAdapter):
 class StorageSession:
     API_PREFIX = "/api/"
 
-    def __init__(self, ip, port=443):
+    def __init__(self, ip, port=443, credentials=None, timeout=30):
         self.ip = ip
         self.base = f"https://{ip}:{port}"
         self.session = requests.Session()
         self.session.mount("https://", _LegacyTLSAdapter())
         self.session.verify = False
         self.session_key = None
+        self.timeout = timeout
+        self.username, self.password = credentials or (STORAGE_USER, STORAGE_PASS)
 
     def _credential_hash(self, hash_type):
-        cred = f"{STORAGE_USER}_{STORAGE_PASS}".encode()
+        cred = f"{self.username}_{self.password}".encode()
         if hash_type == "md5":
             return hashlib.md5(cred).hexdigest()
         return hashlib.sha256(cred).hexdigest()
@@ -66,7 +68,7 @@ class StorageSession:
                 status = self._response_status(xml)
                 self.session_key = status["response"]
                 self.session.cookies.set("wbisessionkey", self.session_key)
-                self.session.cookies.set("wbiusername", STORAGE_USER)
+                self.session.cookies.set("wbiusername", self.username)
                 return
             except Exception as exc:
                 errors.append(hash_type)
@@ -74,10 +76,14 @@ class StorageSession:
         raise RuntimeError(f"Storage login failed for {self.ip}: {last_error}")
 
     def logout(self):
-        if not self.session_key: return
-        try: self._request("exit")
-        except Exception: pass
-        finally: self.session_key = None
+        try:
+            if self.session_key:
+                self._request("exit")
+        except Exception:
+            pass
+        finally:
+            self.session_key = None
+            self.session.close()
 
     def _headers(self):
         headers = {"dataType": "api"}
@@ -107,7 +113,7 @@ class StorageSession:
 
     def _request(self, path, method="GET"):
         url = f"{self.base}{self.API_PREFIX}{path.lstrip('/')}"
-        r = self.session.request(method, url, headers=self._headers(), timeout=30)
+        r = self.session.request(method, url, headers=self._headers(), timeout=self.timeout)
         r.raise_for_status()
         if r.text.strip().startswith("*"):
             raise RuntimeError(f"STORAGE_RATE_LIMIT:{r.text.strip()}")

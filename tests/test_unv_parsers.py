@@ -22,7 +22,7 @@ CHANNEL_DETAILS = json.dumps({"Response": {
                          "MAC": "02:00:00:00:00:c2"}},
         {"ID": 2, "Name": "", "Status": 0, "Manufacturer": "",
          "DeviceModel": "",
-         "AddressInfo": {"Address": "10.168.112.68", "Port": 80, "MAC": ""}},
+         "AddressInfo": {"Address": "192.168.112.68", "Port": 80, "MAC": ""}},
     ]}}})
 
 IPC_DEVICE_INFOS = json.dumps({"Response": {
@@ -116,7 +116,7 @@ def test_unv_collect_skips_empty_channel_slots(monkeypatch):
         def logout(self): pass
 
     monkeypatch.setattr(unv, "UnvSession", _FakeSession)
-    out = unv.unv_collect("10.168.112.66")
+    out = unv.unv_collect("192.168.112.66")
     assert len(out["cameras"]) == 1          # the empty slot is dropped
     cam = out["cameras"][0]
     assert cam["serial"] == "SER1"

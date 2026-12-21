@@ -1,6 +1,16 @@
+import os
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("RUN_MCP_E2E") != "1",
+    reason="live MCP E2E requires RUN_MCP_E2E=1 and a disposable service",
+)
+if os.getenv("RUN_MCP_E2E") != "1":
+    pytest.skip("live MCP E2E is opt-in", allow_module_level=True)
+
 import asyncio
 import json
-import os
 
 import httpx
 
@@ -29,7 +39,7 @@ async def main():
             names = [t.name for t in tools.tools]
             print("TOOLS:", names)
 
-            for ident in ["host-10", "CZJ2470XXX", "10.168.19.47"]:
+            for ident in ["BR-HOST-10", "CZJ2470XXX", "192.168.19.47"]:
                 r = await session.call_tool("netbox_get_device", {"identifier": ident})
                 d = json.loads(r.content[0].text)
                 dev = d.get("device") or {}
@@ -41,7 +51,7 @@ async def main():
             d = json.loads(r.content[0].text)
             print(f"rack_inventory(R16): found={d.get('found')} devices={len(d.get('devices', []))}")
 
-            r = await session.call_tool("netbox_device_power", {"device": "host-10.example.net"})
+            r = await session.call_tool("netbox_device_power", {"device": "BR-Host-10.example.net"})
             d = json.loads(r.content[0].text)
             print(f"device_power: {d.get('power_ports')}")
 

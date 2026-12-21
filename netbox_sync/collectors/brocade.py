@@ -22,11 +22,12 @@ class BrocadeSwitchSession:
     Uses exec_command per call rather than an interactive shell — Fabric OS
     only allows one exec channel at a time, so calls are serialized."""
 
-    def __init__(self, ip, port=22, timeout=20):
+    def __init__(self, ip, port=22, timeout=20, credentials=None):
         self.ip = ip
         self.port = port
         self.timeout = timeout
         self.client = None
+        self.username, self.password = credentials or (SWITCH_USER, SWITCH_PASS)
 
     def login(self):
         self.client = paramiko.SSHClient()
@@ -38,7 +39,7 @@ class BrocadeSwitchSession:
             self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         self.client.connect(
             hostname=self.ip, port=self.port,
-            username=SWITCH_USER, password=SWITCH_PASS,
+            username=self.username, password=self.password,
             timeout=self.timeout, allow_agent=False, look_for_keys=False,
         )
         # Verify transport is open

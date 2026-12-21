@@ -26,11 +26,11 @@ class UnvSession:
     """Digest-auth LAPI client. get() returns the envelope's Data object and
     raises on non-zero ResponseCode or transport errors."""
 
-    def __init__(self, ip, port=None, timeout=15):
+    def __init__(self, ip, port=None, timeout=15, credentials=None):
         self.base = f"http://{ip}:{port or UNV_PORT}"
         self.timeout = timeout
         self.s = requests.Session()
-        self.s.auth = HTTPDigestAuth(UNV_USER, UNV_PASS)
+        self.s.auth = HTTPDigestAuth(*(credentials or (UNV_USER, UNV_PASS)))
         self.s.verify = False
         self.s.headers.update({"Accept": "application/json"})
 

@@ -23,11 +23,11 @@ from netbox_sync.collectors.hikvision import _extract_camera_serial
 class DahuaSession:
     """Thin wrapper over requests with digest auth; get() returns raw text."""
 
-    def __init__(self, ip, port=None, timeout=15):
+    def __init__(self, ip, port=None, timeout=15, credentials=None):
         self.base = f"http://{ip}:{port or DAHUA_PORT}"
         self.timeout = timeout
         self.s = requests.Session()
-        self.s.auth = HTTPDigestAuth(DAHUA_USER, DAHUA_PASS)
+        self.s.auth = HTTPDigestAuth(*(credentials or (DAHUA_USER, DAHUA_PASS)))
         self.s.verify = False
 
     def get(self, path):

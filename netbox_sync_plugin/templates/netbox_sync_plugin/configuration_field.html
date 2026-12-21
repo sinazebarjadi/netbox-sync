@@ -1,0 +1,6 @@
+<div class="control-center-field{% if field.errors %} control-center-field-error{% endif %}">
+  <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+  {% if field.field.widget.input_type == "checkbox" %}{{ field }}{% else %}{{ field }}{% endif %}
+  {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+  {{ field.errors }}
+</div>

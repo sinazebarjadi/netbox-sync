@@ -17,7 +17,7 @@ MONITOR_IFACES = {"results": {
 CMDB_IFACES = {"results": [
     {"name": "port1", "type": "physical", "ip": "0.0.0.0 0.0.0.0",
      "alias": "UPLINK-CORE"},
-    {"name": "port2", "type": "physical", "ip": "10.31.9.1 255.255.255.0"},
+    {"name": "port2", "type": "physical", "ip": "172.31.9.1 255.255.255.0"},
     {"name": "port1.10", "type": "vlan", "vlanid": 10,
      "interface": "port1", "ip": "10.10.10.1 255.255.255.0"},
 ]}
@@ -71,9 +71,9 @@ def test_fg_interfaces_include_cmdb_vlan_subifs():
         "port2": {"link": False, "speed": "1000"}}}
     cmdb = {"results": [
         {"name": "port1", "type": "physical", "ip": "0.0.0.0 0.0.0.0"},
-        {"name": "port2", "type": "physical", "ip": "10.31.9.1 255.255.255.0"},
+        {"name": "port2", "type": "physical", "ip": "172.31.9.1 255.255.255.0"},
         {"name": "AP MGMT", "type": "vlan", "vlanid": 51,
-         "interface": "Core Switch", "ip": "10.31.2.1 255.255.255.0"},
+         "interface": "Core Switch", "ip": "172.31.2.1 255.255.255.0"},
         {"name": "PartnerNet", "type": "vlan", "vlanid": 10,
          "interface": "PO5", "ip": "203.0.113.184 255.255.255.240"},
     ]}
@@ -118,7 +118,7 @@ def test_ssh_command_failure_detected():
 
 
 IFCONFIG_A = """AP MGMT\tLink encap:Ethernet  HWaddr 00:09:0F:09:00:24
-\tinet addr:10.31.2.1  Bcast:10.31.2.255  Mask:255.255.255.0
+\tinet addr:172.31.2.1  Bcast:172.31.2.255  Mask:255.255.255.0
 
 PartnerNet\tLink encap:Ethernet  HWaddr 00:09:0F:09:00:26
 \tinet addr:203.0.113.184  Bcast:203.0.113.191  Mask:255.255.255.240
@@ -169,7 +169,7 @@ def test_fg_ha_standalone():
 # Real-shape firewall NAT fixtures (trimmed from the live FG180F)
 FW_VIP = {"results": [
     {"name": "ServiceA-443", "extip": "203.0.113.164", "extport": 443,
-     "mappedip": [{"range": "10.31.5.53"}], "mappedport": 443,
+     "mappedip": [{"range": "172.31.5.53"}], "mappedport": 443,
      "protocol": "tcp", "portforward": "enable", "status": "enable"},
 ]}
 
@@ -183,7 +183,7 @@ def test_fg_firewall_vips():
     out = mod._fg_firewall_vips(FW_VIP)
     assert out == [{"kind": "vip", "name": "ServiceA-443",
                     "extip": "203.0.113.164", "extport": 443,
-                    "mappedip": ["10.31.5.53"], "mappedport": 443,
+                    "mappedip": ["172.31.5.53"], "mappedport": 443,
                     "protocol": "tcp", "portforward": "enable",
                     "status": "enable"}]
 
@@ -250,7 +250,7 @@ def test_fortigate_session_login_flow(monkeypatch):
 LLDP_SUMMARY = """-----------------------------------------------------------------------------
 Port        Device ID          SysName          Capabilities  TTL   Port ID
 port1       00:1c:73:ab:cd:ef  SW-BRANCH-02      B,R           120   Gi1/0/1
-port2       00:1c:73:ab:cd:00  R4-sw-lan   B,R           120   Twe1/0/31
+port2       00:1c:73:ab:cd:00  R4-Core-LAN-SW   B,R           120   Twe1/0/31
 """
 
 

@@ -15,7 +15,7 @@ from netbox_sync.report import classify_error, record_probe_failure
 
 
 class RedfishSession:
-    def __init__(self, host):
+    def __init__(self, host, credentials=None, timeout=30):
         # iLOs in this environment listen on REDFISH_PORT (default 443), NOT
         # necessarily 443 — honour the configured port when building the base
         # URL. host may be a bare IP or already carry :port.
@@ -23,6 +23,8 @@ class RedfishSession:
             self.base = f"https://{host}"
         else:
             self.base = f"https://{host}:{REDFISH_PORT}"
+        self.timeout = timeout
+        self.username, self.password = credentials or (REDFISH_USER, REDFISH_PASS)
         self.s    = requests.Session()
         self.s.headers.update({"OData-Version": "4.0"})
         self.token = None
@@ -30,8 +32,8 @@ class RedfishSession:
 
     def login(self):
         r = self.s.post(f"{self.base}/redfish/v1/SessionService/Sessions/",
-                        json={"UserName": REDFISH_USER, "Password": REDFISH_PASS},
-                        verify=False, timeout=30)
+                        json={"UserName": self.username, "Password": self.password},
+                        verify=False, timeout=self.timeout)
         r.raise_for_status()
         self.token = r.headers.get("X-Auth-Token")
         self.session_location = r.headers.get("Location")
@@ -41,17 +43,24 @@ class RedfishSession:
     def get(self, path):
         r = self.s.get(f"{self.base}{path}",
                        headers={"X-Auth-Token": self.token},
-                       verify=False, timeout=30)
+                       verify=False, timeout=self.timeout)
         r.raise_for_status()
         return r.json()
 
     def logout(self):
-        if not self.token or not self.session_location: return
-        url = self.session_location if self.session_location.startswith("http") \
-              else f"{self.base}{self.session_location}"
-        try: self.s.delete(url, headers={"X-Auth-Token": self.token},
-                           verify=False, timeout=10)
-        except Exception: pass
+        try:
+            if self.token and self.session_location:
+                url = self.session_location if self.session_location.startswith("http") \
+                      else f"{self.base}{self.session_location}"
+                self.s.delete(url, headers={"X-Auth-Token": self.token},
+                              verify=False, timeout=10)
+        except Exception:
+            pass
+        finally:
+            self.s.close()
+            self.token = self.session_location = None
+
+
 class Ilo4JsonSession:
     def __init__(self, host):
         self.base = f"https://{host}"
@@ -72,7 +81,9 @@ class Ilo4JsonSession:
         return r.json()
 
     def logout(self):
-        pass
+        self.s.close()
+
+
 def _collect_gen9_memory(host, add_item):
     try:
         js = Ilo4JsonSession(host)
@@ -107,10 +118,6 @@ def _collect_gen9_memory(host, add_item):
         return int(round(total_mib / 1024)) if total_mib else None
     except Exception:
         return None
-
-
-
-
 
 def _resolve_server_name(rf, sys_data):
     serial = (sys_data.get("SerialNumber") or "").strip()

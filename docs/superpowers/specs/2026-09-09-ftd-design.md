@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Verified facts (live, 2026-09-09, FMC 10.168.16.143, readonly netbox account)
+## 1. Verified facts (live, 2026-09-09, FMC 192.168.16.143, readonly netbox account)
 
 **Auth (token-based):** `POST /api/fmc_platform/v1/auth/generatetoken` with HTTP Basic auth → `204` + `X-auth-access-token` response header + `DOMAINS` header (JSON list of `{name, uuid}`). Subsequent calls use `X-auth-access-token: <token>`. Domain here: `Global` / `e276abec-e0f2-11e3-8169-6d9ed49b625f`.
 
@@ -15,7 +15,7 @@
 **Device detail:** `GET .../devices/devicerecords/{id}` →
 - `model`: "Cisco Secure Firewall 3110 Threat Defense"
 - `sw_version`: "7.6.4"
-- `hostName`: the FTD's **management IP** (e.g. `10.31.250.200`)
+- `hostName`: the FTD's **management IP** (e.g. `172.31.250.200`)
 - `metadata.deviceSerialNumber`: the **chassis serial** (e.g. `FJZ2909XXXX`)
 - `healthStatus` (green), `ftdMode` (ROUTED), `isConnected` (true), `deviceGroup.name` (HQ/Branch)
 
@@ -23,10 +23,10 @@ The 4 FTDs (two HA pairs, but **each has its own distinct mgmt IP** — FTD HA d
 
 | Name | Mgmt IP | Serial | Group |
 |------|---------|--------|-------|
-| fw-01 | 10.31.250.200 | FJZ2909XXXX | HQ |
-| fw-02 | 10.31.250.201 | FJZ2914XXX | HQ |
-| ftd-01 | 10.168.19.2 | FJZ2909YYY | Branch |
-| ftd-02 | 10.168.19.3 | FJZ2909ZZZ | Branch |
+| HQ-FW-01 | 172.31.250.200 | FJZ2909XXXX | HQ |
+| HQ-FW-02 | 172.31.250.201 | FJZ2914XXX | HQ |
+| BR-FTD-01 | 192.168.19.2 | FJZ2909YYY | Branch |
+| BR-FTD-02 | 192.168.19.3 | FJZ2909ZZZ | Branch |
 
 ## 2. Design
 
@@ -39,7 +39,7 @@ The 4 FTDs (two HA pairs, but **each has its own distinct mgmt IP** — FTD HA d
 - `ensure_ftd_device(ftd)`: match by chassis serial (`metadata.deviceSerialNumber`), else name+site+role. Role `FTD` (new). Custom fields `ftd_ip` (the FTD's mgmt IP), `ftd_enabled`, `ftd_model`, `ftd_firmware`, `ftd_health`, `ftd_mode`, `ftd_group`, `ftd_fmc` (the managing FMC IP). Manufacturer `Cisco`.
 - **Each FTD is its own device with its own mgmt IP** (no shared-IP/VRF needed — FTD HA keeps separate mgmt IPs). Primary IPv4 = the FTD's `hostName` (mgmt IP) on the synthetic mgmt interface.
 - `mark_ftd_offline` (status offline + `ftd_enabled=False`).
-- Site resolution: `resolve_site(hostname, mgmt_ip)` — the mgmt IP drives SITE_IP_MAP (HQ FTDs → 10.31.x → HQ; Branch FTDs → 10.168.19.x → ExampleISP).
+- Site resolution: `resolve_site(hostname, mgmt_ip)` — the mgmt IP drives SITE_IP_MAP (HQ FTDs → 172.31.x → HQ; Branch FTDs → 192.168.19.x → ExampleISP).
 
 **Config (`config.py`)**
 - `FMC_RANGES` (opt-in, empty default) — IPs of FMC appliances to query for FTDs. `FMC_USER`, `FMC_PASS`, `FMC_PORT` (default 443). Creds validated only when ranges set.

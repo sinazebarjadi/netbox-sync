@@ -1,0 +1,32 @@
+{% extends "base/layout.html" %}
+{% load static %}
+{% block title %}Synchronization configuration history{% endblock %}
+{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+{% block content %}
+<main class="control-center" aria-labelledby="history-title">
+  <h1 id="history-title">Configuration history</h1>
+  <p class="control-center-note">Immutable revisions contain public settings and credential presence only. Applying an older revision creates a new revision.</p>
+  {% for item in history %}
+    <section class="control-center-fieldset" aria-labelledby="revision-{{ item.revision.number }}">
+      <h2 id="revision-{{ item.revision.number }}">Revision {{ item.revision.number }} — {{ item.revision.get_status_display }}</h2>
+      <p>{{ item.revision.created_at }} · {{ item.revision.get_source_display }} · {{ item.revision.created_by|default:"System" }}</p>
+      {% if item.diff %}
+        <dl>{% for name, values in item.diff.items %}<dt><code>{{ name }}</code></dt><dd>From {{ values.left }} to {{ values.right }}</dd>{% endfor %}</dl>
+      {% else %}<p>No public setting changes from the preceding revision.</p>{% endif %}
+      {% for event in item.events %}<p>{{ event.created_at }} — {{ event.message }}</p>{% endfor %}
+      <div class="control-center-actions">
+        <form method="post" action="{% url 'plugins:netbox_sync_plugin:clone_revision' item.revision.uuid %}">
+          {% csrf_token %}<input type="hidden" name="confirm" value="yes">
+          <button class="btn btn-outline-secondary" type="submit">Apply as a new revision</button>
+        </form>
+        {% if item.revision.status == "pending" or item.revision.status == "failed" %}
+          <form method="post" action="{% url 'plugins:netbox_sync_plugin:retry_activation' item.revision.uuid %}">
+            {% csrf_token %}<input type="hidden" name="confirm" value="yes">
+            <button class="btn btn-outline-primary" type="submit">Retry worker activation</button>
+          </form>
+        {% endif %}
+      </div>
+    </section>
+  {% empty %}<p>No managed configuration revisions exist.</p>{% endfor %}
+</main>
+{% endblock %}

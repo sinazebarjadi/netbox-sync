@@ -39,7 +39,7 @@ site = SITE_UNKNOWN
 ### Config (`netbox_sync/config.py`)
 
 ```dotenv
-SITE_IP_MAP=10.31.0.0/16:HQ,10.31.1.0/24:Branch-F10
+SITE_IP_MAP=172.31.0.0/16:HQ,172.31.1.0/24:Branch-F10
 ```
 
 - Parsed at import into `SITE_IP_MAP: list[tuple[ipaddress.IPv4Network, str]]`

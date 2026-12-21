@@ -24,17 +24,22 @@ class FortiGateSession:
     secretkey to obtain session cookies (the documented username/password
     alternative to api-user tokens). Re-logs in on 401 (expired session)."""
 
-    def __init__(self, ip, port, timeout=30):
+    def __init__(self, ip, port, timeout=30, credentials=None):
         self.base = f"https://{ip}:{port}"
         self.s = requests.Session()
         self.s.verify = False
         self.timeout = timeout
-        self._login()
+        self.username, self.password = credentials or (FORTIGATE_USER, FORTIGATE_PASS)
+        try:
+            self._login()
+        except Exception:
+            self.s.close()
+            raise
 
     def _login(self):
         r = self.s.post(f"{self.base}/logincheck",
-                        data={"username": FORTIGATE_USER,
-                              "secretkey": FORTIGATE_PASS},
+                        data={"username": getattr(self, "username", FORTIGATE_USER),
+                              "secretkey": getattr(self, "password", FORTIGATE_PASS)},
                         timeout=self.timeout)
         # post-login-banner flow (if enabled) requires a disclaimer confirm
         if "logindisclaimer" in r.text:
@@ -51,6 +56,9 @@ class FortiGateSession:
                     "FortiGate auth rejected — check FORTIGATE_USER/FORTIGATE_PASS")
         r.raise_for_status()
         return r.json()
+
+    def close(self):
+        self.s.close()
 
 def _fg_status(data):
     """Map /monitor/system/status JSON to identity fields. FortiOS puts the

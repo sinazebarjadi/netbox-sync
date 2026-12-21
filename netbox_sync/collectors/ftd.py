@@ -28,18 +28,26 @@ class FMCSession:
     X-auth-access-token), re-generates on 401. get(path) returns parsed JSON;
     get_items(path) follows 'items' paging and returns the full list."""
 
-    def __init__(self, ip, port=None, timeout=25):
+    def __init__(self, ip, port=None, timeout=25, credentials=None):
         self.base = f"https://{ip}:{port or FMC_PORT}"
         self.timeout = timeout
         self.s = requests.Session()
         self.s.verify = False
         self.domain_uuid = None
         self.domain_name = None
-        self._login()
+        self.username, self.password = credentials or (FMC_USER, FMC_PASS)
+        try:
+            self._login()
+        except Exception:
+            self.s.close()
+            raise
+
+    def close(self):
+        self.s.close()
 
     def _login(self):
         r = self.s.post(f"{self.base}/api/fmc_platform/v1/auth/generatetoken",
-                        auth=(FMC_USER, FMC_PASS), timeout=self.timeout)
+                        auth=(self.username, self.password), timeout=self.timeout)
         if r.status_code in (401, 403):
             raise FMCAuthError(
                 f"FMC auth rejected ({r.status_code}) — check FMC_USER/FMC_PASS")

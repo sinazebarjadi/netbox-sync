@@ -63,57 +63,103 @@ FMC_PASS = os.getenv("FMC_PASS")
 AE_URL     = os.getenv("AE_URL")        # e.g. https://ae.example.local
 AE_API_KEY = os.getenv("AE_API_KEY")    # technician API key
 
-REQUIRED_ENV_VARS = ("NETBOX_URL", "NETBOX_TOKEN",
-                     "REDFISH_USER", "REDFISH_PASS",
-                     "STORAGE_USER", "STORAGE_PASS",
-                     "SWITCH_USER", "SWITCH_PASS")
+REQUIRED_ENV_VARS = ("NETBOX_URL", "NETBOX_TOKEN")
 
-def _validate_config():
-    """Fail fast at startup if required .env variables are missing.
+# Each family's credentials are required only when that family has a range.
+# A disabled family (empty range) needs no credentials at all.
+RANGE_CREDENTIALS = (
+    ("BMC_RANGES", ("REDFISH_USER", "REDFISH_PASS")),
+    ("STORAGE_RANGES", ("STORAGE_USER", "STORAGE_PASS")),
+    ("SAN_RANGES", ("SWITCH_USER", "SWITCH_PASS")),
+    ("CISCO_RANGES", ("CISCO_USER", "CISCO_PASS")),
+    ("FORTIGATE_RANGES", ("FORTIGATE_USER", "FORTIGATE_PASS")),
+    ("RUCKUS_RANGES", ("RUCKUS_USER", "RUCKUS_PASS")),
+    ("UNIFI_RANGES", ("UNIFI_USER", "UNIFI_PASS")),
+    ("HIKVISION_RANGES", ("HIKVISION_USER", "HIKVISION_PASS")),
+    ("DAHUA_RANGES", ("DAHUA_USER", "DAHUA_PASS")),
+    ("UNV_RANGES", ("UNV_USER", "UNV_PASS")),
+    ("FMC_RANGES", ("FMC_USER", "FMC_PASS")),
+)
+
+RANGE_ENV_VARS = ("BMC_RANGES", "STORAGE_RANGES", "SAN_RANGES",
+                  "CISCO_RANGES", "FORTIGATE_RANGES", "FORTIWEB_RANGES",
+                  "FMC_RANGES", "RUCKUS_RANGES", "UNIFI_RANGES",
+                  "HIKVISION_RANGES", "DAHUA_RANGES", "UNV_RANGES")
+
+_SECRET_ENV_SUFFIXES = ("_PASS", "_PASSWORD", "_TOKEN", "_API_KEY",
+                        "_SECRET", "_KEY")
+_SECRET_PLACEHOLDERS = {"dummy-token", "unit-test-token", "changeme",
+                        "test-only-not-a-credential", "fixture-user"}
+
+
+def secret_values():
+    """Every non-placeholder secret currently in the process environment.
+
+    Redaction uses this list instead of a fixed token list, so a device
+    password in a collector error cannot reach logs or run history.
+    """
+    values = set()
+    for name, value in os.environ.items():
+        if not value or len(value) < 8:
+            continue
+        if name.upper().endswith(_SECRET_ENV_SUFFIXES) \
+                and value not in _SECRET_PLACEHOLDERS:
+            values.add(value)
+    return values
+
+
+def configured_ranges():
+    """Non-empty scan ranges per family, read from the environment now."""
+    return {name: [item for item in (os.getenv(name) or "").split(",") if item.strip()]
+            for name in RANGE_ENV_VARS}
+
+
+def _validate_config(mode="pipeline"):
+    """Fail fast at startup if required configuration variables are missing.
     Kept out of module scope so the modules stay importable for tests."""
+    ranges = configured_ranges()
     missing = [v for v in REQUIRED_ENV_VARS if not os.getenv(v)]
-    # Cisco family is opt-in; its creds are required only when ranges are set.
-    if os.getenv("CISCO_RANGES") and (not os.getenv("CISCO_USER")
-                                      or not os.getenv("CISCO_PASS")):
-        missing.append("CISCO_USER/CISCO_PASS (required when CISCO_RANGES is set)")
-    # FortiGate family is opt-in: basic-auth admin creds required when ranges are set.
-    if os.getenv("FORTIGATE_RANGES") and (not os.getenv("FORTIGATE_USER")
-                                          or not os.getenv("FORTIGATE_PASS")):
-        missing.append("FORTIGATE_USER/FORTIGATE_PASS (required when FORTIGATE_RANGES is set)")
-    # Ruckus family is opt-in; SSH creds required only when ranges are set.
-    if os.getenv("RUCKUS_RANGES") and (not os.getenv("RUCKUS_USER")
-                                       or not os.getenv("RUCKUS_PASS")):
-        missing.append("RUCKUS_USER/RUCKUS_PASS (required when RUCKUS_RANGES is set)")
-    # UniFi family is opt-in; console creds required only when ranges are set.
-    if os.getenv("UNIFI_RANGES") and (not os.getenv("UNIFI_USER")
-                                      or not os.getenv("UNIFI_PASS")):
-        missing.append("UNIFI_USER/UNIFI_PASS (required when UNIFI_RANGES is set)")
-    # Hikvision family is opt-in; digest creds required only when ranges are set.
-    if os.getenv("HIKVISION_RANGES") and (not os.getenv("HIKVISION_USER")
-                                          or not os.getenv("HIKVISION_PASS")):
-        missing.append("HIKVISION_USER/HIKVISION_PASS (required when HIKVISION_RANGES is set)")
-    # Dahua family is opt-in; digest creds required only when ranges are set.
-    if os.getenv("DAHUA_RANGES") and (not os.getenv("DAHUA_USER")
-                                      or not os.getenv("DAHUA_PASS")):
-        missing.append("DAHUA_USER/DAHUA_PASS (required when DAHUA_RANGES is set)")
-    # Uniview family is opt-in; digest creds required only when ranges are set.
-    if os.getenv("UNV_RANGES") and (not os.getenv("UNV_USER")
-                                    or not os.getenv("UNV_PASS")):
-        missing.append("UNV_USER/UNV_PASS (required when UNV_RANGES is set)")
-    # FortiWeb family is opt-in; admin creds required only when ranges are set.
-    # Falls back to FORTIGATE_USER/PASS, so only fails if both are unset.
-    if os.getenv("FORTIWEB_RANGES") and not (FORTIWEB_USER and FORTIWEB_PASS):
+    if mode == "assetexplorer":
+        if not (os.getenv("AE_URL") and os.getenv("AE_API_KEY")):
+            missing.append("AE_URL and AE_API_KEY (required for AssetExplorer sync)")
+        if missing:
+            raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
+        return
+    if mode == "single_device":
+        if missing:
+            raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
+        return
+    for range_name, names in RANGE_CREDENTIALS:
+        if any(ranges[range_name]) and not all(os.getenv(name) for name in names):
+            missing.append("/".join(names) +
+                           f" (required when {range_name} is set)")
+    # FortiWeb falls back to FORTIGATE_USER/PASS, so it fails only when both
+    # pairs are unset.
+    if any(ranges["FORTIWEB_RANGES"]) and not (FORTIWEB_USER and FORTIWEB_PASS):
         missing.append("FORTIWEB_USER/FORTIWEB_PASS (or FORTIGATE_USER/FORTIGATE_PASS) "
                        "(required when FORTIWEB_RANGES is set)")
-    # FTD family (via FMC) is opt-in; FMC admin creds required when ranges set.
-    if os.getenv("FMC_RANGES") and (not os.getenv("FMC_USER")
-                                    or not os.getenv("FMC_PASS")):
-        missing.append("FMC_USER/FMC_PASS (required when FMC_RANGES is set)")
     # AssetExplorer sync is opt-in; both settings required together.
     if bool(os.getenv("AE_URL")) != bool(os.getenv("AE_API_KEY")):
         missing.append("AE_URL and AE_API_KEY must be set together")
+    # No range at all means the run would discover nothing. That is almost
+    # always a missing .env line, not an intended empty deployment. The
+    # disposable acceptance stack replaces collectors with fixtures.
+    if not os.getenv("NETBOX_SYNC_ACCEPTANCE_FIXTURES") \
+            and not any(ranges.values()):
+        missing.append("at least one *_RANGES scan range (all are empty)")
     if missing:
         raise RuntimeError(f"Missing required .env variables: {', '.join(missing)}")
+    # A malformed CIDR would otherwise fail deep inside a scan with no clue
+    # about which .env line is wrong.
+    invalid = []
+    for name in RANGE_ENV_VARS:
+        for cidr in ranges[name]:
+            try:
+                ipaddress.ip_network(cidr, strict=False)
+            except ValueError as exc:
+                invalid.append(f"{name}: {cidr!r} ({exc})")
+    if invalid:
+        raise RuntimeError("Invalid .env scan ranges: " + "; ".join(invalid))
 
 def _env_bool(name, default=False):
     return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
@@ -127,23 +173,11 @@ def _parse_ranges(env_name, default):
         return list(default)
     return [r.strip() for r in val.split(",") if r.strip()]
 
-DEFAULT_BMC_RANGES = [
-    "192.0.2.0/27",
-    "198.51.100.0/27",
-]
-BMC_RANGES = _parse_ranges("BMC_RANGES", DEFAULT_BMC_RANGES)
+BMC_RANGES = _parse_ranges("BMC_RANGES", [])
 
-DEFAULT_STORAGE_RANGES = [
-    "192.0.2.16/32",
-    "198.51.100.16/32",
-]
-STORAGE_RANGES = _parse_ranges("STORAGE_RANGES", DEFAULT_STORAGE_RANGES)
+STORAGE_RANGES = _parse_ranges("STORAGE_RANGES", [])
 
-DEFAULT_SAN_RANGES = [
-    "192.0.2.32/29",
-    "198.51.100.32/29",
-]
-SAN_RANGES = _parse_ranges("SAN_RANGES", DEFAULT_SAN_RANGES)
+SAN_RANGES = _parse_ranges("SAN_RANGES", [])
 
 # Cisco family is opt-in: empty default means "disabled".
 CISCO_RANGES = _parse_ranges("CISCO_RANGES", [])
@@ -208,6 +242,16 @@ CISCO_ROLE    = os.getenv("DEFAULT_CISCO_ROLE", "Switch")
 DEFAULT_MFR   = "HPE"
 DEFAULT_SITE  = os.getenv("DEFAULT_SITE_NAME", "")
 OFFLINE_THRESHOLD = int(os.getenv("OFFLINE_THRESHOLD", "2"))
+
+# ── logging ──────────────────────────────────────────────────────────────────
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+_LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
+
+def log(level, msg):
+    if _LOG_LEVELS.get(level, 20) < _LOG_LEVELS.get(LOG_LEVEL, 20):
+        return
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}")
+
 
 # ── power monitoring ─────────────────────────────────────────────────────────
 # Master switch for per-device power collection + per-rack utilization sync.
@@ -305,25 +349,11 @@ def power_watts_for_model(model):
 # Example mapping — replace with your own site keywords, or set SITE_KEYWORD_MAP
 # in your .env as "keyword1:Site1,keyword2:Site2"
 SITE_KEYWORD_MAP = [
-    ("site1", "Site1"),
-    ("site2", "Site2"),
+    tuple(part.strip() for part in pair.split(":", 1))
+    for pair in (os.getenv("SITE_KEYWORD_MAP") or "").split(",")
+    if ":" in pair and pair.split(":", 1)[0].strip()
 ]
-if os.getenv("SITE_KEYWORD_MAP"):
-    SITE_KEYWORD_MAP = [
-        tuple(pair.split(":", 1))
-        for pair in os.getenv("SITE_KEYWORD_MAP").split(",")
-        if ":" in pair
-    ]
 SITE_UNKNOWN = DEFAULT_SITE or "Unknown"
-
-# ── logging ──────────────────────────────────────────────────────────────────
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
-_LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
-
-def log(level, msg):
-    if _LOG_LEVELS.get(level, 20) < _LOG_LEVELS.get(LOG_LEVEL, 20):
-        return
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}")
 
 # ── site assignment by IP range ──────────────────────────────────────────────
 def _parse_site_ip_map(env_value):

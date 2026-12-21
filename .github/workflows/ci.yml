@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "release/**"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -17,3 +18,61 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m pytest tests/ -q
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m build
+      - name: Check built distribution contents and installed imports
+        run: python -m pytest tests/test_packaging.py -q
+
+  acceptance:
+    # The disposable NetBox stack pulls a large image and builds a wheel. It
+    # runs on main and on demand, not on every pull request.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      COMPOSE: docker compose -f acceptance/compose.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: pip install build cryptography
+      - name: Build the wheel the acceptance image installs
+        run: python -m build
+      - name: Create synthetic, local-only credentials and env files
+        run: python acceptance/prepare.py
+      - name: Build and start the disposable NetBox 4.5.1 stack
+        run: $COMPOSE up -d --build --wait
+      - name: Apply plugin migrations and NetBox checks
+        run: |
+          $COMPOSE exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py migrate
+          $COMPOSE exec -T --user root netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py collectstatic --no-input
+          $COMPOSE exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py check
+      - name: Create synthetic users, tokens, and inventory
+        run: |
+          $COMPOSE exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell -c "exec(open('/opt/netbox-sync-acceptance/bootstrap.py').read())"
+      - name: Run one plugin-managed synchronization
+        run: |
+          $COMPOSE exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py netbox_sync run --skip-assetexplorer
+      - name: Verify durable run history
+        run: |
+          $COMPOSE exec -T netbox /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell -c "from netbox_sync_plugin.models import SyncRun; run = SyncRun.objects.order_by('-pk').first(); print(run.pk, run.status, run.summary); raise SystemExit(0 if run is not None and run.status in ('succeeded', 'partial') else 1)"
+      - name: Show container logs on failure
+        if: failure()
+        run: $COMPOSE logs --no-color --tail=300
+      - name: Remove the disposable stack
+        if: always()
+        run: $COMPOSE down -v --remove-orphans

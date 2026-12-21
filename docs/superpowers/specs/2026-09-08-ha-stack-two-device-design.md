@@ -8,10 +8,10 @@
 
 ## 1. Verified facts (live, 2026-09-08)
 
-**FortiGate HA** (10.31.5.1, cluster `Z-Cluster-FW`, mode a-p): `_fg_ha` already returns
+**FortiGate HA** (172.31.5.1, cluster `Z-Cluster-FW`, mode a-p): `_fg_ha` already returns
 `units = [{hostname, serial, is_primary}]` → `HQ` (FG180FTK21901250, primary) + `HQ-Secondary` (FG180FTK22900291). Shared mgmt IP = the probed one.
 
-**Cisco stacks** — 6 two-member stacks found (10.31.1.3/.5/.6/.194/.254, 10.31.20.254), all Active+Standby:
+**Cisco stacks** — 6 two-member stacks found (172.31.1.3/.5/.6/.194/.254, 172.31.20.254), all Active+Standby:
 - `show switch` → per-member `Switch#`, `Role` (Active/Standby), `Mac Address`, `State`.
 - `show inventory` → a `Switch N` entry per member with that member's chassis `SN` (e.g. Switch 1=FOC0000TEST, Switch 2=FCW2148F0RA). The `... Stack` chassis entry shares the Active's serial.
 - The stack shares one mgmt IP (the probed IP).
