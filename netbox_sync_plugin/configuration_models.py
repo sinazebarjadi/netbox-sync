@@ -46,12 +46,15 @@ class SyncConfigurationRevision(ImmutableModel):
     payload = models.JSONField(default=dict)
     credential_versions = models.ManyToManyField(
         "SyncCredentialVersion", blank=True, related_name="configuration_revisions")
+    secret_versions = models.JSONField(default=dict)
+    catalog_payload = models.JSONField(default=dict, blank=True)
     credential_names = models.JSONField(default=list)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
                                    on_delete=models.SET_NULL, related_name="+")
     created_at = models.DateTimeField(default=timezone.now)
     source = models.CharField(max_length=20, choices=(
-        ("form", "Form"), ("import", "Environment import"), ("clone", "Revision clone")), default="form")
+        ("form", "Form"), ("import", "Environment import"), ("clone", "Revision clone"),
+        ("catalog", "Object catalog")), default="form")
     status = models.CharField(max_length=20, choices=(
         ("pending", "Pending"), ("active", "Active"), ("failed", "Failed"),
         ("superseded", "Superseded")), default="pending")
@@ -70,7 +73,10 @@ class SyncConfigurationRevision(ImmutableModel):
 
 class SyncCredential(models.Model):
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-    name = models.CharField(max_length=80, unique=True)
+    name = models.CharField(max_length=150, unique=True)
+    kind = models.CharField(max_length=30, choices=(
+        ("username_password", "Username and password"),
+        ("api_token", "API token"), ("api_key", "API key")), default="username_password")
     current_version = models.ForeignKey("SyncCredentialVersion", null=True, blank=True,
                                        on_delete=models.PROTECT, related_name="+")
     created_at = models.DateTimeField(default=timezone.now)
@@ -86,6 +92,7 @@ class SyncCredentialVersion(ImmutableModel):
                                    related_name="versions")
     key_id = models.CharField(max_length=100)
     ciphertext = models.TextField()
+    structured = models.BooleanField(default=False)
     created_at = models.DateTimeField(default=timezone.now)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
                                    on_delete=models.SET_NULL, related_name="+")
@@ -110,6 +117,11 @@ class SyncCredentialVersion(ImmutableModel):
 
 
 class SyncConfigurationState(models.Model):
+    netbox_credential = models.ForeignKey(SyncCredential, null=True, blank=True,
+                                         on_delete=models.PROTECT, related_name="netbox_states")
+    assetexplorer_credential = models.ForeignKey(SyncCredential, null=True, blank=True,
+                                                on_delete=models.PROTECT,
+                                                related_name="assetexplorer_states")
     key = models.CharField(max_length=32, unique=True, default="default")
     current_revision = models.ForeignKey(SyncConfigurationRevision, null=True, blank=True,
                                         on_delete=models.PROTECT, related_name="+")

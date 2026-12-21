@@ -92,7 +92,7 @@ class ConfigurationService:
         for name in SECRET_SPECS:
             if name in values:
                 value = values[name]
-                metadata[name] = (value.get("configured", False) if isinstance(value, dict)
+                metadata[name] = (bool(value.get("configured", False)) if isinstance(value, dict)
                                   else bool(value))
             elif current is not None:
                 previous = current.payload.get(name, {})
@@ -100,6 +100,16 @@ class ConfigurationService:
             else:
                 metadata[name] = False
         return metadata
+
+    @staticmethod
+    def version_references(revision):
+        """Map an immutable legacy snapshot's logical names to its exact versions."""
+        if revision.secret_versions:
+            return {name: str(uuid) for name, uuid in revision.secret_versions.items()
+                    if name in revision.credential_names}
+        versions = {version.credential.name: str(version.uuid)
+                    for version in revision.credential_versions.select_related("credential")}
+        return {name: versions[name] for name in revision.credential_names if name in versions}
 
     def current(self):
         configuration, _ = SyncConfigurationState.objects.get_or_create(key="default")
@@ -134,11 +144,7 @@ class ConfigurationService:
                     raise CredentialError
                 pinned = dict(selected.credential_versions or {})
                 if not pinned:
-                    credentials = SyncCredential.objects.select_for_update().filter(
-                        name__in=revision.credential_names,
-                        current_version__isnull=False).select_related("current_version")
-                    pinned = {credential.name: str(credential.current_version.uuid)
-                              for credential in credentials}
+                    pinned = self.version_references(revision)
                     if set(pinned) != set(revision.credential_names):
                         raise CredentialError
                     selected.credential_versions = pinned
@@ -151,7 +157,16 @@ class ConfigurationService:
                     raise CredentialError
             store = self.credential_store or CredentialStore()
             secrets = {}
-            for name, version_uuid in pinned.items():
+            if revision.secret_versions:
+                from .catalog import secret_values_for_references
+                object_pinned = {name: version_uuid for name, version_uuid in revision.secret_versions.items()
+                                 if name in pinned and by_uuid[version_uuid].structured}
+                secrets.update(secret_values_for_references(object_pinned))
+                legacy_pinned = {name: version_uuid for name, version_uuid in pinned.items()
+                                 if not by_uuid[version_uuid].structured}
+            else:
+                legacy_pinned = pinned
+            for name, version_uuid in legacy_pinned.items():
                 version = by_uuid[version_uuid]
                 if version.credential.name != name:
                     raise CredentialError
@@ -174,7 +189,9 @@ class ConfigurationService:
         return SyncConfigurationActivation.objects.create(
             revision=revision, status="queued", response="Worker activation requested")
 
-    def save(self, values, actor, base_revision, source="form"):
+
+    def save(self, values, actor, base_revision, source="form", secret_versions=None,
+             catalog_payload=None):
         if base_revision is not None and not isinstance(base_revision, SyncConfigurationRevision):
             base_revision = SyncConfigurationRevision.objects.filter(uuid=base_revision).first()
             if base_revision is None:
@@ -193,9 +210,10 @@ class ConfigurationService:
             secret_metadata = self._secret_metadata(values, current)
             stored_names = set(SyncCredential.objects.filter(
                 current_version__isnull=False).values_list("name", flat=True))
-            for name in SECRET_SPECS:
-                if name not in values and not secret_metadata.get(name) and name in stored_names:
-                    secret_metadata[name] = True
+            if source != "catalog":
+                for name in SECRET_SPECS:
+                    if name not in values and not secret_metadata.get(name) and name in stored_names:
+                        secret_metadata[name] = True
             supplied = {name for name, configured in secret_metadata.items() if configured}
             errors = validate(normalized, supplied)
             if errors:
@@ -205,19 +223,32 @@ class ConfigurationService:
             payload.update({name: {"configured": configured}
                             for name, configured in secret_metadata.items()})
             credential_names = sorted(supplied)
-            if (source != "clone" and current is not None and current.payload == payload
-                    and current.credential_names == credential_names):
+            if (source not in ("clone", "catalog") and current is not None
+                    and current.payload == payload and current.credential_names == credential_names):
+                # A credential-only replacement changes write-only storage, not the public
+                # configuration. Its next changed save selects the new raw legacy version.
                 return current
             number = (SyncConfigurationRevision.objects.order_by("-number").values_list(
                 "number", flat=True).first() or 0) + 1
             revision = SyncConfigurationRevision.objects.create(
                 number=number, schema_version=SCHEMA_VERSION, payload=payload,
-                credential_names=credential_names, created_by=actor, source=source)
+                credential_names=credential_names, created_by=actor, source=source,
+                secret_versions=secret_versions or {}, catalog_payload=catalog_payload or {})
             references = list(SyncCredential.objects.select_for_update().filter(
                 name__in=credential_names, current_version__isnull=False))
-            if len(references) != len(credential_names):
+            if secret_versions:
+                expected_versions = {str(uuid): name for name, uuid in secret_versions.items()
+                                     if name in supplied}
+                versions = list(SyncCredentialVersion.objects.select_for_update().filter(
+                    uuid__in=expected_versions).select_related("credential"))
+                if ({str(version.uuid) for version in versions} != set(expected_versions)
+                        or len(expected_versions) != len(set(secret_versions[name] for name in credential_names))):
+                    raise ValidationError("Referenced credentials are unavailable.")
+                revision.credential_versions.set(versions)
+            elif len(references) != len(credential_names):
                 raise ValidationError("Referenced credentials are unavailable.")
-            revision.credential_versions.set([credential.current_version for credential in references])
+            else:
+                revision.credential_versions.set([credential.current_version for credential in references])
             self._event(revision, actor, "import" if source == "import" else "save",
                         "Configuration revision created")
             scheduling = current is None or any(
@@ -240,11 +271,15 @@ class ConfigurationService:
         if self.current() == revision or revision.status not in ("pending", "failed"):
             raise ValidationError("This revision does not require activation.")
         with transaction.atomic():
-            expected = set(revision.credential_versions.values_list("uuid", flat=True))
-            actual = {credential.current_version.uuid for credential in SyncCredential.objects.filter(
-                name__in=revision.credential_names).select_for_update().prefetch_related("current_version")}
-            if not expected.issubset(actual):
-                raise ValidationError("Referenced credentials have changed; save a new revision.")
+            references = self.version_references(revision)
+            pinned = set(references.values())
+            expected = {str(uuid) for uuid in revision.credential_versions.values_list("uuid", flat=True)}
+            available = set(SyncCredentialVersion.objects.select_for_update().filter(
+                uuid__in=pinned).values_list("uuid", flat=True))
+            available = {str(uuid) for uuid in available}
+            if (set(references) != set(revision.credential_names) or expected != pinned
+                    or available != pinned):
+                raise ValidationError("Referenced credentials are unavailable.")
             activation = self._request_activation(revision, actor)
         return activation
 

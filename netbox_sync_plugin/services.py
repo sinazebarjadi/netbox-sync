@@ -379,9 +379,9 @@ class ConnectionTestService:
             revision = ConfigurationService().current()
             if revision is None:
                 raise ValidationError("An active configuration is required.")
-            pinned = {
-                version.credential.name: str(version.uuid)
-                for version in revision.credential_versions.select_related("credential")}
+            pinned = ConfigurationService.version_references(revision)
+            if set(pinned) != set(revision.credential_names):
+                raise ValidationError("Selected configuration credentials are unavailable.")
             check = SyncConnectionTest.objects.create(
                 target=target, addresses=addresses, requester=requester,
                 revision=revision, credential_versions=pinned)
@@ -389,7 +389,8 @@ class ConnectionTestService:
             environment, _ = to_environment(revision.payload, {})
             if probe.range_name:
                 try:
-                    selected = _selected_address(probe, addresses, environment)
+                    selected = _selected_address(
+                        probe, addresses, environment, require_credentials=False)
                 except (TypeError, ValueError, KeyError):
                     raise ValidationError("The selected endpoint is not available.") from None
                 check.addresses = [selected]

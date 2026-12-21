@@ -170,9 +170,9 @@ class GeneralSettingsForm(ConfigurationForm):
     )
     _secret_names = ()
     fieldsets = (
-        ("Connection and execution", ("NETBOX_URL", "AE_URL", "include_assetexplorer",
-                                      "SCAN_WORKERS", "OFFLINE_THRESHOLD", "LOG_LEVEL")),
-        ("Scheduling and history", ("schedule_enabled", "interval_minutes", "worker_timeout",
+        ("Connections", ("NETBOX_URL", "AE_URL", "include_assetexplorer")),
+        ("Execution", ("SCAN_WORKERS", "OFFLINE_THRESHOLD", "LOG_LEVEL", "worker_timeout")),
+        ("Scheduling and history", ("schedule_enabled", "interval_minutes",
                                     "retention_runs", "max_issues_per_run", "issue_message_max_length")),
         ("Inventory and power", ("STORAGE_AUTH_HASH", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED",
                                  "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS")),

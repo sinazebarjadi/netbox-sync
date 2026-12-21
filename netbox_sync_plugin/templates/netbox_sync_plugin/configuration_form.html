@@ -7,6 +7,7 @@
 {% block content %}
 <main class="control-center" aria-labelledby="configuration-title">
   <h1 id="configuration-title">{{ title|default:"Synchronization settings" }}</h1>
+  {% include "netbox_sync_plugin/catalog_navigation.html" with resource="general_settings" %}
   <p class="control-center-note" role="status">{{ applies_message|default:"Changes apply to future synchronization runs; they are not yet live until activation is confirmed." }}</p>
   <form method="post" class="control-center-form">
     {% csrf_token %}

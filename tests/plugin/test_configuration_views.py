@@ -227,6 +227,29 @@ def test_credentials_replacement_on_pending_revision_retains_other_secrets(
     assert latest.credential_versions.filter(credential__name="REDFISH_USER").exists()
 
 
+def test_legacy_replacement_then_changed_save_uses_new_version(
+        admin_client, encryption_keys, monkeypatch):
+    from netbox_sync_plugin import configuration_views
+    from netbox_sync_plugin.configuration import ConfigurationService
+    from netbox_sync_plugin.models import SyncRun
+    monkeypatch.setattr(configuration_views, "queue_activation", lambda pk: None)
+    CredentialStore().replace("NETBOX_TOKEN", "old-token", admin_client.user)
+    current = activate_initial()
+    response = post(admin_client, url("credentials"), {
+        "NETBOX_TOKEN": "new-token", "confirm": "yes", "base_revision_id": str(current.uuid)})
+    assert response.status_code == 302
+    response = post(admin_client, url("general_settings"), general_data(
+        LOG_LEVEL="DEBUG", base_revision_id=str(current.uuid)))
+    assert response.status_code == 302
+    latest = SyncConfigurationRevision.objects.latest("number")
+    run = SyncRun.objects.create(trigger="manual", configuration_revision=latest)
+    environment, _ = ConfigurationService().selected_for_run(run)
+    assert environment["NETBOX_TOKEN"] == "new-token"
+    old_run = SyncRun.objects.create(trigger="manual", configuration_revision=current)
+    old_environment, _ = ConfigurationService().selected_for_run(old_run)
+    assert old_environment["NETBOX_TOKEN"] == "old-token"
+
+
 def test_credential_replacement_keeps_active_revision_version_snapshot(
         admin_client, encryption_keys, monkeypatch):
     from netbox_sync_plugin import configuration_views

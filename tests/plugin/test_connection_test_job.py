@@ -45,6 +45,42 @@ def clear_runner():
     QueueRunner.fail = False
 
 
+def test_structured_revision_test_pins_logical_names_and_historical_version(monkeypatch, stored_credential):
+    import json
+    from netbox_sync_plugin.catalog import CatalogService
+    from netbox_sync_plugin.configuration import ConfigurationService
+    from netbox_sync_plugin.credentials import CredentialStore
+    from netbox_sync_plugin.models import SyncCollectorProfile, SyncConfigurationState
+    from netbox_sync_plugin.services import ConnectionTestService
+    monkeypatch.setenv("NETBOX_SYNC_ENCRYPTION_KEYS", json.dumps({"test": CredentialStore.generate_key()}))
+    monkeypatch.setenv("NETBOX_SYNC_ACTIVE_ENCRYPTION_KEY", "test")
+    store = CredentialStore()
+    initial = activate_initial()
+    operator = initial.created_by
+    netbox = store.replace_parts("NetBox reusable", "api_token", {"value": "old-netbox"}, operator)
+    credential = store.replace_parts(
+        "Reader", "username_password", {"username": "old-user", "password": "old-pass"}, operator)
+    state = SyncConfigurationState.objects.get_or_create(key="default")[0]
+    state.netbox_credential = netbox
+    state.save(update_fields=("netbox_credential",))
+    SyncCollectorProfile.objects.create(
+        name="Core", family="cisco", credential=credential,
+        addresses=["192.0.2.1/32"], primary_port=22)
+    revision = CatalogService().save_revision(operator, initial)
+    from tests.plugin.test_configuration import SuccessfulReconciliation
+    scheduling = SuccessfulReconciliation()
+    scheduling.reconcile_schedule = lambda state: None
+    ConfigurationService(sync_service=scheduling, worker=True).activate(revision)
+    revision.activations.update(status="succeeded")
+    store.replace_parts("NetBox reusable", "api_token", {"value": "new-netbox"}, operator)
+    check = ConnectionTestService(job_runner=QueueRunner).enqueue("cisco", ["192.0.2.1"], None, True)
+    assert set(check.credential_versions) == set(revision.credential_names)
+    environment, _ = ConfigurationService().selected_for_run(check)
+    assert environment["NETBOX_TOKEN"] == "old-netbox"
+    assert environment["CISCO_USER"] == "old-user"
+    assert environment["CISCO_PASS"] == "old-pass"
+
+
 def test_test_is_worker_only_bounded_and_sanitized(monkeypatch, stored_credential):
     from netbox_sync_plugin import testing
     from netbox_sync_plugin.jobs import SyncTestJob

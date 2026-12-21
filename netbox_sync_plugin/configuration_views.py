@@ -17,7 +17,7 @@ from .configuration import (
 )
 from .credentials import CredentialError, CredentialStore
 from .forms import CollectorsForm, CredentialsForm, GeneralSettingsForm, MappingsForm
-from .models import SyncConfigurationRevision
+from .models import SyncConfigurationRevision, SyncCredential
 
 
 def configuration_url(name):
@@ -80,8 +80,20 @@ class ConfigurationFormView(SuperuserRequiredMixin, FormView):
 
     def save_form(self, form):
         service = ConfigurationService()
-        revision = service.save(form.candidate_values(), self.request.user,
-                                form.cleaned_data.get("base_revision_id"))
+        base = form.revision
+        secret_versions = (service.version_references(base) or None) if base else None
+        if secret_versions:
+            # Legacy replacements are selected by the next changed configuration save.
+            # Structured catalog pins always retain their exact historical version.
+            for credential in SyncCredential.objects.filter(
+                    name__in=secret_versions, current_version__isnull=False,
+                    current_version__structured=False).select_related("current_version"):
+                secret_versions[credential.name] = str(credential.current_version.uuid)
+        revision = service.save(
+            form.candidate_values(), self.request.user,
+            form.cleaned_data.get("base_revision_id"),
+            secret_versions=secret_versions,
+            catalog_payload=base.catalog_payload or None if base else None)
         self.dispatch_activation(revision)
         return revision
 
@@ -213,7 +225,9 @@ class RevisionActionView(SuperuserRequiredMixin, View):
 class CloneRevisionView(RevisionActionView):
     def apply(self, revision):
         clone = ConfigurationService().save(
-            revision.payload, self.request.user, ConfigurationService().current(), source="clone")
+            revision.payload, self.request.user, ConfigurationService().current(), source="clone",
+            secret_versions=ConfigurationService.version_references(revision) or None,
+            catalog_payload=revision.catalog_payload or None)
         ConfigurationFormView.dispatch_activation(clone)
 
 

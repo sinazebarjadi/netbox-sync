@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db.models.deletion import ProtectedError
+from netbox_sync_plugin.catalog_models import SyncCollectorProfile, SyncMapping
 
 from netbox_sync_plugin.models import (
     SyncConfigurationActivation, SyncConfigurationEvent, SyncConfigurationRevision,
@@ -19,7 +20,7 @@ def configuration_tables():
     models = (
         SyncConfigurationRevision, SyncCredential, SyncCredentialVersion,
         SyncConfigurationState, SyncConfigurationActivation, SyncConfigurationEvent,
-        SyncState, SyncRun, SyncConnectionTest,
+        SyncState, SyncRun, SyncConnectionTest, SyncCollectorProfile, SyncMapping,
     )
     with connection.schema_editor() as editor:
         editor.create_model(Permission)

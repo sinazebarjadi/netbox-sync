@@ -29,7 +29,8 @@ def test_forms_initial_values_and_blank_secrets():
     assert general.initial["base_revision_id"] == selected.uuid
     assert general.initial["LOG_LEVEL"] == "DEBUG"
     assert general.initial["interval_minutes"] == 1440
-    assert general.fieldsets[0][0] == "Connection and execution"
+    assert [name for name, _ in general.fieldsets] == [
+        "Connections", "Execution", "Scheduling and history", "Inventory and power"]
     collectors = CollectorsForm(revision=selected)
     assert collectors.initial["BMC_RANGES"] == ""
     assert collectors.initial["BMC_RANGES_action"] == "disabled"
@@ -168,6 +169,20 @@ def test_templates_render_grouped_fields_without_credential_values():
         encoding="utf-8")
     assert 'type="checkbox"' in connection and 'name="confirm"' in connection
     assert "I confirm this read-only check" in connection
+
+
+def test_object_control_center_has_compact_responsive_no_js_navigation():
+    from pathlib import Path
+    root = Path("netbox_sync_plugin")
+    general = (root / "templates/netbox_sync_plugin/configuration_form.html").read_text(encoding="utf-8")
+    objects = (root / "templates/netbox_sync_plugin/catalog_object_form.html").read_text(encoding="utf-8")
+    assert "catalog_navigation.html" in general
+    assert 'class="control-center-form-grid"' in objects
+    stylesheet = (root / "static/netbox_sync_plugin/control-center.css").read_text(encoding="utf-8")
+    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in stylesheet
+    assert ".control-center-form-grid { grid-template-columns: 1fr; }" in stylesheet
+    script = (root / "static/netbox_sync_plugin/control-center.js").read_text(encoding="utf-8")
+    assert "fetch(" not in script
 
 
 def test_packaging_covers_native_configuration_templates_and_assets():

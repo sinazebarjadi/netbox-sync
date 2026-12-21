@@ -6,6 +6,7 @@ from django.db import connection
 from django.test import override_settings
 
 
+
 @pytest.fixture
 def session_table():
     with connection.schema_editor() as editor:

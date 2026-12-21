@@ -79,5 +79,7 @@ def test_plugin_has_no_inventory_destructive_view_or_delete_urls():
         configuration_views.ConnectionTestsPlaceholderView,
     ):
         assert not ({"delete", "put", "patch"} & set(view.http_method_names))
-    assert not any("delete" in route.name or "remove" in route.name for route in urlpatterns)
+    allowed_object_deletions = {"credential_delete", "collector_delete", "mapping_delete"}
+    assert all(route.name in allowed_object_deletions
+               for route in urlpatterns if "delete" in route.name or "remove" in route.name)
     assert SyncRun._meta.model_name == "syncrun"
