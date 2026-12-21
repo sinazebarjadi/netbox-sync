@@ -16,8 +16,10 @@ from netbox_sync.config import (NETBOX_URL, NETBOX_TOKEN, _env_bool,
 from netbox_sync.models import (SERVER_MODEL_MAP, STORAGE_MODEL_MAP,
                                 SWITCH_MODEL_MAP, CISCO_MODEL_MAP,
                                 FORTIGATE_MODEL_MAP)
+from netbox_sync import change_log
 from netbox_sync.utils import (slugify, normalize_model, resolve_site,
-                               _invalid_serial, _mgmt_prefixlen)
+                               _invalid_serial, _mgmt_prefixlen,
+                               plan_inventory_dedupe)
 
 nb = None
 
@@ -270,7 +272,7 @@ def get_or_create_site(name):
         site_id = existing.id
     else:
         # a site with a different name-casing but the same slug may already
-        # exist ("Bandarabbas" vs "BandarAbbas") — reuse it instead of
+        # exist (e.g. "Siteb" vs "SiteB") — reuse it instead of
         # failing the create on the unique slug
         by_slug = api.dcim.sites.get(slug=_safe_slug(name))
         if by_slug:
@@ -310,6 +312,20 @@ def _get_or_create_mgmt_iface(api, dev_id):
         "description": "netbox-sync: management interface",
     })
 
+def _is_usable_mgmt_ip(value):
+    """False for placeholder/broadcast addresses some cameras/NVRs report."""
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(str(value).split("/")[0])
+    except ValueError:
+        return False
+    if addr.is_unspecified or addr.is_multicast or addr.is_loopback:
+        return False
+    if addr.version == 4 and int(str(addr).split(".")[-1]) in (0, 255):
+        return False
+    return True
+
+
 def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
     """Create/update the management IP in IPAM, assign it to the device's
     carrier interface, and set it as primary IPv4. NetBox REJECTS primary_ip4
@@ -317,6 +333,10 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
     is iface_name when given (real SVI/subinterface), else the synthetic
     mgmt interface. Existing IPAM records are reused unchanged (any mask);
     an IP already assigned to ANOTHER device is left alone."""
+    if not _is_usable_mgmt_ip(ip):
+        log("DEBUG", f"  management IP {ip!r} is a placeholder/network "
+                     f"address — skipping for device id={dev_id}")
+        return None
     api = get_netbox()
     existing = list(api.ipam.ip_addresses.filter(address=str(ip)))
     if existing:
@@ -328,7 +348,10 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
         ip_rec = (global_recs or existing)[0]
     else:
         payload = {
-            "address": f"{ip}/{_mgmt_prefixlen(ip)}",
+            # Store as a host route /32 (single IP). The BMC scan range
+            # (e.g. 10.168.19.32/27) is only for *discovery*, not the
+            # recorded address mask.
+            "address": f"{ip}/32",
             "status": "active",
             "description": "netbox-sync: mgmt",
         }
@@ -404,9 +427,29 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
         }])
 
     dev = api.dcim.devices.get(id=dev_id)
-    current = getattr(getattr(dev, "primary_ip4", None), "id", None) if dev else None
+    old_primary = getattr(dev, "primary_ip4", None) if dev else None
+    current = getattr(old_primary, "id", None)
     if current != ip_id:
         api.dcim.devices.update([{"id": dev_id, "primary_ip4": ip_id}])
+        # Only log a real, applied change: some devices (cameras with a
+        # placeholder IP) reject/ignore the assignment and would otherwise
+        # produce the same "change" on every nightly run.
+        try:
+            fresh = api.dcim.devices.get(id=dev_id)
+            applied = getattr(getattr(fresh, "primary_ip4", None), "address", None)
+        except Exception:
+            applied = None
+        before_text = str(getattr(old_primary, "address", "") or "")
+        if applied and str(applied).split("/")[0] == str(ip).split("/")[0] \
+                and str(applied) != before_text:
+            change_log.record(
+                "ip", "changed",
+                (getattr(dev, "name", None) or f"device-{dev_id}"),
+                device_id=dev_id,
+                object_desc=f"management IP {ip}",
+                before=before_text,
+                after=str(applied),
+                details={"ip_id": ip_id})
     return ip_id
 
 
@@ -443,7 +486,7 @@ def ensure_shared_primary_ip(dev_id, ip, hostname=None):
                 break
     if mine is None:
         iface = _get_or_create_mgmt_iface(api, dev_id)
-        payload = {"address": f"{bare}/{_mgmt_prefixlen(bare)}",
+        payload = {"address": f"{bare}/32",   # host route — scan range is discovery-only
                    "status": "active", "role": "vrrp", "vrf": vrf_id,
                    "description": "netbox-sync: ha shared mgmt IP",
                    "assigned_object_type": "dcim.interface",
@@ -537,7 +580,22 @@ def _ensure_device(*, probe, manufacturer, role_name, role_color="9e9e9e",
         if adopted:
             from netbox_sync.report import get_reporter
             get_reporter().record_adoption(dev.id)
-        _device_endpoint(api).update([{"id": dev.id, **payload}], current=dev)
+        devices = _device_endpoint(api)
+        try:
+            devices.update([{"id": dev.id, **payload}], current=dev)
+        except Exception as e:
+            # A device being moved to another site may still carry its old
+            # rack/U position, and NetBox validates the OLD rack against the
+            # NEW site in the same PATCH ("Rack X does not belong to site Y").
+            # Retry once with rack/position/face cleared; the operator then
+            # re-racks the device in the new site.
+            if "does not belong to site" not in str(e):
+                raise
+            devices.update([{"id": dev.id, **payload,
+                             "rack": None, "position": None,
+                             "face": None}], current=dev)
+            log("INFO", f"  {label} {name} moved to site {site_name} — "
+                        f"cleared stale rack/position")
         log("INFO", f"  {label} updated: {name} (id={dev.id})")
         return dev.id
     new = api.dcim.devices.create(payload)
@@ -709,12 +767,24 @@ def ensure_fortigate_device(probe, ha=None):
 
 def _mark_offline(dev_id, dev_name, cf_key, label):
     try:
-        _device_endpoint(get_netbox()).update([{
+        api = get_netbox()
+        previous = None
+        try:
+            rec = api.dcim.devices.get(id=dev_id)
+            previous = getattr(rec, "status", None)
+        except Exception:
+            pass
+        _device_endpoint(api).update([{
             "id": dev_id, "status": "offline",
             "custom_fields": {cf_key: False},
         }])
         from netbox_sync.report import get_reporter
         get_reporter().record_device_outcome("offline", dev_id)
+        if previous != "offline":
+            change_log.record("status", "offline", dev_name, device_id=dev_id,
+                              object_desc=f"{label} offline",
+                              after="offline",
+                              details={"family": label})
         log("WARN", f"  {label} marked offline: {dev_name} (id={dev_id})")
     except Exception as e:
         log("ERROR", f"  Could not mark {label} offline {dev_name}: {e}")
@@ -1066,6 +1136,8 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
         pass
     if cam.get("mac"):
         cf["cam_mac"] = cam["mac"]
+    if cam.get("firmware"):
+        cf["cam_firmware"] = cam["firmware"]
     payload = {"name": name, "status": "active", "site": site_id,
                "device_type": dtype_id, "role": role_id,
                "custom_fields": _successful_reconciliation_fields(dev, cf),
@@ -1102,6 +1174,33 @@ def ensure_camera_interface(dev_id, online=True):
 
 def mark_camera_offline(dev_id, dev_name):
     return _mark_offline(dev_id, dev_name, "cam_enabled", "camera")
+
+
+DEVICE_IFACE_NAME = "eth0"
+
+
+def ensure_device_interface(dev_id, iface_name=DEVICE_IFACE_NAME,
+                            description="netbox-sync: device LAN"):
+    """Get-or-create the single LAN interface used as the cable termination
+    for managed end devices that NetBox has no interface for (APs, NVRs,
+    firewalls, storage systems, UniFi consoles, WLCs). Idempotent."""
+    api = get_netbox()
+    existing = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
+    if existing:
+        return existing.id
+    try:
+        new = api.dcim.interfaces.create({
+            "device": dev_id, "name": iface_name, "type": "1000base-t",
+            "enabled": True, "mgmt_only": False, "description": description})
+    except Exception as e:
+        # concurrent create or a name clash: fetch whatever is there
+        rec = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
+        if rec:
+            return rec.id
+        log("WARN", f"  device interface create failed (dev {dev_id}): {e}")
+        return None
+    log("INFO", f"  device interface created: {iface_name} (device id={dev_id})")
+    return new.id
 
 
 def ensure_custom_fields_if_set():
@@ -1224,6 +1323,7 @@ CUSTOM_FIELDS = [
     ("cam_channel",               "integer", "NVR channel number"),
     ("cam_model",                 "text",    "Model"),
     ("cam_serial",                "text",    "Camera serial"),
+    ("cam_firmware",              "text",    "Camera firmware"),
     # UniFi OS consoles
     ("unifi_ip",                  "text",    "UniFi console IP"),
     ("unifi_enabled",             "boolean", "UniFi enabled"),
@@ -1470,7 +1570,12 @@ def _check_offline(ip, live_ips, dev_id, dev_name, mark_fn, label, device=None,
     """Persist miss state when supplied a device; retain legacy callers too."""
     if device is None:
         if ip in live_ips:
-            _scan_fail_counts.pop(ip, None)
+            if ip in _scan_fail_counts:
+                _scan_fail_counts.pop(ip, None)
+                change_log.record("status", "online", dev_name, device_id=dev_id,
+                                  object_desc=f"{label} reachable again",
+                                  before="offline", after="active",
+                                  details={"ip": ip, "family": label})
             return
         misses = _scan_fail_counts.get(ip, 0) + 1
         _scan_fail_counts[ip] = misses
@@ -1482,6 +1587,11 @@ def _check_offline(ip, live_ips, dev_id, dev_name, mark_fn, label, device=None,
                 f"(miss {misses}/{OFFLINE_THRESHOLD}) -- keeping active")
         return
 
+    if ip in live_ips and str(getattr(getattr(device, "status", None), "value", getattr(device, "status", None)) or "").lower() == "offline":
+        change_log.record("status", "online", dev_name, device_id=dev_id,
+                          object_desc=f"{label} reachable again",
+                          before="offline", after="active",
+                          details={"ip": ip, "family": label})
     check_device_missing(device, ip in live_ips, mark_fn, label, endpoint)
 
 # ── power monitoring ─────────────────────────────────────────────────────────
@@ -1789,62 +1899,156 @@ def _get_or_create_warehouse_device(api):
     _WAREHOUSE_DEVICE_CACHE["id"] = dev_id
     return dev_id
 
-def sync_inventory(dev_id, new_inventory):
+def _move_inventory_items(api, item_ids, assignments, batch=1000):
+    """Move inventory items to another device without relying on PATCH device.
+
+    NetBox's bulk PATCH for dcim.inventory-items ignores/forbids FK changes, so
+    a move is modelled as: create the item again on the target device (fresh
+    id, same serial), then delete the old record. A failure in the create half
+    leaves the original untouched, so nothing is lost. Returns True on success.
+    """
+    import time
+    payloads = []
+    for iid in item_ids:
+        if iid not in assignments:
+            continue
+        p = dict(assignments[iid])
+        p.pop("id", None)
+        payloads.append((iid, p))
+    if not payloads:
+        return True
+    try:
+        for start in range(0, len(payloads), batch):
+            chunk = payloads[start:start + batch]
+            api.dcim.inventory_items.create([p for _, p in chunk])
+            api.dcim.inventory_items.delete([{"id": iid} for iid, _ in chunk])
+        return True
+    except Exception as e:
+        log("WARN", f"  inventory move failed ({len(payloads)} item(s)): {e}")
+        time.sleep(2)   # let ids propagate if the create half succeeded
+        return False
+
+
+def _change_device_name(api, dev_id):
+    """Human name of a device for the change log (falls back to the id)."""
+    try:
+        rec = api.dcim.devices.get(id=dev_id)
+        name = getattr(rec, "name", None)
+        if name:
+            return name
+    except Exception:
+        pass
+    return f"device-{dev_id}"
+
+
+def sync_inventory(dev_id, new_inventory, live_device_ids=None):
     api = get_netbox()
-    # Single fetch — group existing items by serial
+    dev_name = _change_device_name(api, dev_id)
+    # Single fetch — group this device's existing items by serial
     by_serial = {}
     for item in api.dcim.inventory_items.filter(device_id=dev_id):
         s = str(item.serial or "").strip()
         if s: by_serial.setdefault(s, []).append(item)
 
-    # Delete duplicate entries for the same serial outright; the canonical
-    # item is recreated below from the freshly collected inventory.
+    # One serial must map to one NetBox record. Every serial relevant to this
+    # device is looked up once (bulk `serial=<list>`) so duplicate copies left
+    # on other devices (typically Warehouse-Stock-HQ) are handled here too.
+    # `live_device_ids` is the set of devices successfully scanned in this run;
+    # records on those devices are genuine live data and are never removed.
+    new_serials = {str(k).strip() for k in new_inventory if str(k or "").strip()}
+    reported = set(new_serials) | set(by_serial)
+    records_by_serial = {}
+    if reported:
+        for it in api.dcim.inventory_items.filter(serial=sorted(reported)):
+            s = str(it.serial or "").strip()
+            if s:
+                records_by_serial.setdefault(s, []).append(it)
+
+    def _rec_device_id(rec):
+        dev = getattr(rec, "device", None)
+        if dev is None:
+            return getattr(rec, "device_id", None)
+        return getattr(dev, "id", dev)
+
+    # Records live on THIS device: the freshest one per serial wins; extra
+    # copies on the same device are deleted and the winner is updated in place.
     for s, items in by_serial.items():
         if len(items) > 1:
-            for item in items: item.delete()
-            by_serial[s] = []
+            keep = max(items, key=lambda i: str(getattr(i, "last_updated", "") or ""))
+            for item in items:
+                if item is not keep:
+                    item.delete()
+            by_serial[s] = [keep]
+
+    warehouse_id = _get_or_create_warehouse_device(api)
 
     # Items the device no longer reports are MOVED to Warehouse-Stock-HQ
     # instead of deleted: the physical item still exists (spare/warehouse), and
-    # keeping the serial means a later reinstall reattaches the SAME record
-    # instead of creating a duplicate. Idempotent: items already in the
-    # warehouse are never touched here (we only see items on THIS device), and
-    # re-running a scan that still doesn't report the serial is a no-op.
-    new_serials = set(new_inventory.keys())
+    # keeping the serial means a later reinstall reattaches it instead of
+    # creating a duplicate. On failure they stay on the device and retry next run.
     moved_serials = [s for s, items in by_serial.items()
                      if items and s not in new_serials]
     if moved_serials:
-        try:
-            warehouse_id = _get_or_create_warehouse_device(api)
-            api.dcim.inventory_items.update(
-                [{"id": by_serial[s][0].id, "device": warehouse_id}
-                 for s in moved_serials])
-            for s in moved_serials:
-                log("INFO", f"  inventory item {s} moved from device id={dev_id} "
-                            f"to Warehouse-Stock-HQ")
+        move_payload, drop_dupes, move_meta = {}, [], {}
+        for s in moved_serials:
+            it = by_serial[s][0]
+            copies = [r for r in records_by_serial.get(s, [])
+                      if not getattr(r, "deleted", False)
+                      and getattr(r, "id", None) != getattr(it, "id", None)]
+            if any(_rec_device_id(r) == warehouse_id for r in copies):
+                # warehouse already holds this serial: delete the stale copy
+                drop_dupes.append((s, it))
                 by_serial[s] = []
-        except Exception as e:
-            # Leave the items in by_serial: they won't match `live` (their
-            # serial isn't reported), so they simply stay on the device and
-            # the move is retried on the next run.
-            log("WARN", f"  failed to move {len(moved_serials)} inventory item(s) "
-                        f"to Warehouse-Stock-HQ: {e}")
+                continue
+            label = getattr(it, "name", None) or "Item"
+            move_payload[it.id] = {
+                "device": warehouse_id,
+                "name": label,
+                "manufacturer": getattr(getattr(it, "manufacturer", None), "id", None),
+                "part_id": getattr(it, "part_id", None) or "",
+                "serial": getattr(it, "serial", None) or s,
+                "description": getattr(it, "description", None) or "",
+                **({"role": getattr(getattr(it, "role", None), "id", None)}
+                   if getattr(getattr(it, "role", None), "id", None) else {}),
+            }
+            move_meta[it.id] = (s, label)
+        if move_payload and _move_inventory_items(api, list(move_payload), move_payload):
+            moved_ids = set(move_payload)
+            for iid in moved_ids:
+                serial, label = move_meta[iid]
+                change_log.record(
+                    "inventory", "removed", dev_name, device_id=dev_id,
+                    object_desc=f"{label} serial={serial}",
+                    before=dev_name, after="Warehouse-Stock-HQ",
+                    details={"item_id": iid, "to_warehouse": True})
+            for s in list(by_serial):
+                items = by_serial.get(s) or []
+                if items and items[0].id in moved_ids:
+                    log("INFO", f"  inventory item {s} moved from device id={dev_id} "
+                                f"to Warehouse-Stock-HQ")
+                    by_serial[s] = []
+        for s, it in drop_dupes:
+            try:
+                it.delete()
+                log("INFO", f"  inventory duplicate serial {s} removed from "
+                            f"device id={dev_id} (already in Warehouse-Stock-HQ)")
+            except Exception as e:
+                log("WARN", f"  inventory duplicate delete failed for id={it.id}: {e}")
 
     # What remains are live single items whose serial is still reported
     live = {s: items[0] for s, items in by_serial.items() if items}
 
-    # Check warehouse for serials that are being reinstalled — MOVE them back
-    # instead of creating duplicates. One physical item = one serial = one
-    # NetBox record, no matter which device (or warehouse) it's attached to.
-    warehouse_id = _get_or_create_warehouse_device(api)
-    warehouse_items = {}
-    for item in api.dcim.inventory_items.filter(device_id=warehouse_id):
-        s = str(item.serial or "").strip()
-        if s:
-            warehouse_items[s] = item
+    def _not_live(rec):
+        """True when a record may be reclaimed: in the warehouse, or on a
+        device that was NOT successfully scanned in this run (stale copy)."""
+        rid = _rec_device_id(rec)
+        if warehouse_id is not None and rid == warehouse_id:
+            return True
+        return live_device_ids is not None and rid not in live_device_ids
 
     # Bulk write: one HTTP call per operation regardless of item count
-    updates, creates, restores = [], [], []
+    updates, creates, moves, deletes = [], [], {}, []
+    moves_meta = {}
     for serial, item in new_inventory.items():
         mfr_id = get_or_create_manufacturer(item.get("manufacturer"))
         payload = {
@@ -1858,16 +2062,70 @@ def sync_inventory(dev_id, new_inventory):
         }
         if serial in live:
             updates.append({"id": live[serial].id, **payload})
-        elif serial in warehouse_items:
-            # Reinstall: move the warehouse copy back to this device
-            restores.append({"id": warehouse_items[serial].id, **payload})
-            log("INFO", f"  inventory item {serial} restored from "
-                        f"Warehouse-Stock-HQ to device id={dev_id}")
+            for r in records_by_serial.get(serial, []):
+                if getattr(r, "deleted", False) or r.id == live[serial].id:
+                    continue
+                if _not_live(r):
+                    deletes.append(r)
+                else:
+                    log("WARN", f"  inventory serial {serial} is also reported by "
+                                f"live device id={_rec_device_id(r)}; keeping both")
+            continue
+        copies = [r for r in records_by_serial.get(serial, [])
+                  if not getattr(r, "deleted", False)]
+        reusable = [r for r in copies if _not_live(r)]
+        if not reusable:
+            # No warehouse/stale copy: either brand new, or another live device
+            # reports the same serial (leave that device's record alone).
+            creates.append(payload)
+            continue
+        delete_ids, ordered = plan_inventory_dedupe(
+            [{"id": r.id,
+              "device_id": _rec_device_id(r),
+              "last_updated": str(getattr(r, "last_updated", "") or "")}
+             for r in reusable],
+            warehouse_id=warehouse_id)
+        by_id = {str(r.id): r for r in reusable}
+        keep = by_id.get(str(ordered[0]["id"]))
+        for d in delete_ids:
+            rec = by_id.get(str(d))
+            if rec is not None:
+                deletes.append(rec)
+        if keep is not None:
+            moves[keep.id] = payload
+            src_id = _rec_device_id(keep)
+            if src_id == warehouse_id:
+                src_name = "Warehouse-Stock-HQ"
+            else:
+                src_name = (getattr(getattr(keep, "device", None), "name", None)
+                            or (dev_name if src_id == dev_id else f"device-{src_id}"))
+            moves_meta[keep.id] = (src_name, serial, payload.get("name") or "Item")
+            if src_id == warehouse_id:
+                log("INFO", f"  inventory item {serial} restored from "
+                            f"Warehouse-Stock-HQ to device id={dev_id}")
+            else:
+                log("INFO", f"  inventory item {serial} moved from device id="
+                            f"{src_id} to device id={dev_id}")
         else:
             creates.append(payload)
     if updates:
         api.dcim.inventory_items.update(updates)
-    if restores:
-        api.dcim.inventory_items.update(restores)
+    if moves:
+        if _move_inventory_items(api, list(moves),
+                                 {k: {"id": k, **v} for k, v in moves.items()}):
+            for iid, (src_name, serial, label) in moves_meta.items():
+                change_log.record(
+                    "inventory", "moved", dev_name, device_id=dev_id,
+                    peer_device=src_name,
+                    object_desc=f"{label} serial={serial}",
+                    before=src_name, after=dev_name,
+                    details={"item_id": iid})
     if creates:
         api.dcim.inventory_items.create(creates)
+    for rec in deletes:
+        try:
+            rec.delete()
+            log("INFO", f"  inventory duplicate serial {rec.serial} "
+                        f"(id={rec.id}) deleted")
+        except Exception as e:
+            log("WARN", f"  inventory duplicate delete failed for id={rec.id}: {e}")

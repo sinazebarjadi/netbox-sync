@@ -315,8 +315,8 @@ def test_process_nvrs_collect_failure_still_creates_nvr(monkeypatch):
 def test_unique_nvr_name_generic_falls_back_to_qualified():
     # unconfigured Hikvision deviceName is "Network Video Recorder"
     assert sync_mod._unique_nvr_name("Network Video Recorder", None,
-                                     "172.31.20.2", "Hikvision") \
-        == "hikvision-nvr-172-31-20-2"
+                                     "10.31.20.2", "Hikvision") \
+        == "hikvision-nvr-10-31-20-2"
     # unique names are kept
     assert sync_mod._unique_nvr_name("NXP-NVR", None, "1.1.1.1",
                                      "Hikvision") == "NXP-NVR"
@@ -368,19 +368,19 @@ def test_dahua_probe_tolerates_forbidden_machine_name(monkeypatch):
     monkeypatch.setattr(dahua, "is_port_open", lambda *a, **k: True)
     out = dahua.probe_dahua("192.168.252.2")
     assert out["serial"] == "SN1"
-    assert out["hostname"] == "dahua-192-168-252-2"
+    assert out["hostname"] == "dahua-10-168-252-2"
     assert out["firmware"] == "4.0"
 
 def test_get_or_create_site_falls_back_to_slug(monkeypatch):
-    """'BandarAbbas' requested while 'Bandarabbas' (same slug) exists -> reuse,
-    never a slug-collision create."""
-    existing = FakeRecord(19, name="Bandarabbas", slug="bandarabbas")
+    """'SiteB' requested while 'siteb' (same slug, different case) exists ->
+    reuse, never a slug-collision create."""
+    existing = FakeRecord(19, name="Siteb", slug="siteb")
     sites_ep = FakeEndpoint([existing])
     monkeypatch.setattr(nbx, "get_netbox",
                         lambda: _fake_api(sites=sites_ep))
     nbx._SITE_CACHE.clear()
 
-    assert nbx.get_or_create_site("BandarAbbas") == 19
+    assert nbx.get_or_create_site("SiteB") == 19
     assert sites_ep.created == []
 
 
@@ -397,5 +397,5 @@ def test_hikvision_probe_qualifies_generic_devicename(monkeypatch):
 
     monkeypatch.setattr(hk, "HikvisionSession", _FakeSession)
     monkeypatch.setattr(hk, "is_port_open", lambda *a, **k: True)
-    out = hk.probe_hikvision("172.31.20.2")
-    assert out["hostname"] == "hikvision-172-31-20-2"
+    out = hk.probe_hikvision("10.31.20.2")
+    assert out["hostname"] == "hikvision-10-31-20-2"

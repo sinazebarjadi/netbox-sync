@@ -61,7 +61,15 @@ class FakeEndpoint:
         val = getattr(rec, key, None)
         if val is None and key.startswith("cf_"):
             val = (getattr(rec, "custom_fields", None) or {}).get(key[3:])
+        if key == "serial" and isinstance(value, (list, tuple, set)):
+            return str(val or "").strip() in {str(v).strip() for v in value}
         return val == value
+
+    def delete(self, payload_list):
+        ids = {p.get("id") if isinstance(p, dict) else p for p in payload_list}
+        for rec in self.items:
+            if rec.id in ids and not rec.deleted:
+                rec.delete()
 
     def get(self, **kwargs):
         matches = self.filter(**kwargs)
@@ -73,8 +81,13 @@ class FakeEndpoint:
         self.created.extend(payloads)
         records = []
         for p in payloads:
-            rec = FakeRecord(self._next_id, endpoint=self, **p)
-            self._next_id += 1
+            rid = p.get("id", self._next_id)
+            if "id" in p:
+                # re-creating an id replaces any prior record with that id
+                self.items = [i for i in self.items if i.id != rid]
+            else:
+                self._next_id = max(self._next_id + 1, rid + 1)
+            rec = FakeRecord(rid, endpoint=self, **{k: v for k, v in p.items() if k != "id"})
             # NetBox's device_id filter matches the device relation — model it
             if not hasattr(rec, "device_id") and hasattr(rec, "device"):
                 rec.device_id = rec.device
@@ -146,16 +159,17 @@ def test_sync_inventory_moves_stale_to_warehouse_and_upserts(monkeypatch):
                            "DUP": _item("DUP"),
                            "NEW": _item("NEW")})
 
-    # Both DUP duplicates deleted; STALE NOT deleted — moved to warehouse id=99
-    assert set(ep.deleted_ids) == {3, 4}
-    stale = next(i for i in ep.items if i.id == 2)
+    # Same-device duplicates cleaned: the newest DUP (id 3) is kept & updated
+    assert 4 in ep.deleted_ids
+    stale = next(i for i in ep._alive() if i.serial == "STALE")
     assert stale.device == 99
-    # KEEP updated in place, DUP + NEW created fresh
-    assert {u["id"] for u in ep.updated if u.get("device") != 99} == {1}
-    assert {c["serial"] for c in ep.created} == {"DUP", "NEW"}
-    # Exactly one live item per serial on the device at the end; STALE lives
-    # in the warehouse now, still unique by serial
-    assert sorted(i.serial for i in ep._alive()) == ["DUP", "KEEP", "NEW", "STALE"]
+    # KEEP and DUP updated in place, NEW created fresh
+    assert {u["id"] for u in ep.updated} == {1, 3}
+    assert "NEW" in {c["serial"] for c in ep.created}
+    # Exactly one live item per serial at the end; STALE lives in warehouse
+    alive = ep._alive()
+    assert sorted(i.serial for i in alive) == ["DUP", "KEEP", "NEW", "STALE"]
+    assert len({i.serial for i in alive}) == len(alive)
 
 
 def test_sync_inventory_move_is_idempotent(monkeypatch):
@@ -169,10 +183,11 @@ def test_sync_inventory_move_is_idempotent(monkeypatch):
     monkeypatch.setattr(nbx, "_get_or_create_warehouse_device", lambda api: 99)
 
     nbx.sync_inventory(7, {})          # first scan: item removed -> warehouse
-    assert ep.items[0].device == 99
-    assert ep.create_calls == 0 and not ep.deleted_ids
+    assert ep._alive()[0].device == 99
+    assert ep.create_calls == 1 and ep.deleted_ids  # create-before-delete move
 
     ep.updated.clear(); ep.update_calls = 0
+    ep.created.clear(); ep.deleted_ids.clear(); ep.create_calls = 0
     nbx.sync_inventory(7, {})          # second scan: nothing on device -> no-op
     assert ep.update_calls == 0 and ep.create_calls == 0 and not ep.deleted_ids
 
@@ -188,10 +203,10 @@ def test_sync_inventory_warehouse_move_failure_keeps_item_on_device(monkeypatch)
     monkeypatch.setattr(nbx, "_get_or_create_warehouse_device", lambda api: 99)
     def boom(payload_list):
         raise RuntimeError("NetBox 500")
-    ep.update = boom
+    ep.create = boom
 
-    nbx.sync_inventory(7, {})          # move fails -> item untouched
-    assert ep.items[0].device_id == 7
+    nbx.sync_inventory(7, {})          # move create fails -> old item untouched
+    assert ep._alive()[0].device_id == 7
     assert not ep.deleted_ids and ep.create_calls == 0
 
 
@@ -1788,7 +1803,9 @@ def test_primary_ip_created_assigned_and_set(monkeypatch):
     ip_id = nbx.ensure_primary_ip(7, "172.31.1.103", "SW-BRANCH-02")
 
     created = api.ipam.ip_addresses.created[0]
-    assert created["address"] == "172.31.1.103/24"
+    # management IPs are stored as host routes (/32); the scan range is only
+    # for discovery, not the recorded address mask
+    assert created["address"] == "10.31.1.103/32"
     assert created["dns_name"] == "sw-branch-02"
     assert created["description"] == "netbox-sync: mgmt"
 

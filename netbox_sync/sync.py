@@ -13,7 +13,10 @@ from netbox_sync.collectors.cisco import (cisco_collect_inventory,
                                           sweep_legacy_site_vlans,
                                           sync_cdp_cables,
                                           sync_camera_cable,
+                                          sync_device_cable,
                                           build_mac_map,
+                                          build_host_mac_map,
+                                          build_attachment_mac_map,
                                           _site_vlan_index,
                                           _mac_to_cisco,
                                           _cisco_mac_lookup,
@@ -41,7 +44,13 @@ from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                  RUCKUS_HA_MAP, HIKVISION_RANGES, UNIFI_RANGES,
                                  DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
                                  FMC_RANGES, POWER_SYNC_ENABLED,
+                                 VCENTER_SYNC_ENABLED, HOST_CABLING_ENABLED,
+                                 HOST_ETHERNET_ENABLED, HOST_ILO_ENABLED,
                                  power_watts_for_model)
+from netbox_sync.vcenter_sync import sync_vcenter_all
+from netbox_sync.collectors.vcenter import collect_host_adapters, collect_host_port_map
+from netbox_sync.host_cabling import (sync_host_cabling, sync_host_ethernet,
+                                      sync_ilo_cabling)
 from netbox_sync.report import (classify_error, clear as clear_scan_report,
                                 get_reporter, print_summary, record_processing_failure)
 from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
@@ -79,7 +88,9 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                  get_or_create_manufacturer,
                                  get_or_create_inventory_role)
 from netbox_sync.scanner import scan_all
-from netbox_sync.utils import resolve_site
+from netbox_sync.utils import resolve_site, identity_mac
+from netbox_sync.netbox import get_netbox, ensure_device_interface
+from netbox_sync import change_log
 
 
 def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
@@ -325,7 +336,23 @@ def _mark_nvr_cameras_offline_if_unreachable(api, nvr_ip, nvr_name, family):
         log("ERROR", f"  failed to mark cameras offline for unreachable NVR {nvr_ip}: {e}")
 
 
+def _live_device_ids(api, live_ips, cf_ip_field, cf_enabled_field):
+    """Device ids whose inventory is live this run (matched by scanned IP)."""
+    ids = set()
+    if not live_ips:
+        return ids
+    try:
+        for dev in api.dcim.devices.filter(**{f"cf_{cf_enabled_field}": True}):
+            cf = getattr(dev, "custom_fields", None) or {}
+            if cf.get(cf_ip_field) in live_ips:
+                ids.add(dev.id)
+    except Exception as e:
+        log("WARN", f"  could not resolve live inventory devices: {e}")
+    return ids
+
+
 def run_sync():
+    change_log.start_run()
     log("INFO", "=" * 60)
     log("INFO", "Unified sync started (servers + storage + SAN + Cisco switches)")
     log("INFO", "=" * 60)
@@ -352,6 +379,15 @@ def run_sync():
     # ── Process servers ───────────────────────────────────────────────────────
     reporter.start_family("servers", "Servers")
     live_server_ips = {h["ip"] for h in found["servers"]}
+    live_storage_ips = {h["ip"] for h in found["storage"]}
+    live_server_dev_ids = _live_device_ids(api, live_server_ips,
+                                           "bmc_ip", "redfish_enabled")
+    live_storage_dev_ids = _live_device_ids(api, live_storage_ips,
+                                            "storage_ip", "storage_enabled")
+
+    def _all_live_ids():
+        return live_server_dev_ids | live_storage_dev_ids
+
     for probe in found["servers"]:
         ip = probe["ip"]
         host = probe["host"]
@@ -363,6 +399,7 @@ def run_sync():
             log("ERROR", f"  ensure_server_device failed for {ip}: {e}")
             record_processing_failure("servers", ip, classify_error(e))
             continue
+        live_server_dev_ids.add(dev_id)
 
         try:
             ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
@@ -407,7 +444,7 @@ def run_sync():
             record_processing_failure("servers", ip, classify_error(e))
 
         try:
-            sync_inventory(dev_id, inv)
+            sync_inventory(dev_id, inv, live_device_ids=_all_live_ids())
             log("INFO", f"  [OK] Server {ip} — {len(inv)} items synced")
         except Exception as e:
             log("ERROR", f"  inventory sync failed for {ip}: {e}")
@@ -416,7 +453,6 @@ def run_sync():
     reporter.finish_family("servers")
     # ── Process storage ──────────────────────────────────────────────────────
     reporter.start_family("storage", "Storage")
-    live_storage_ips = {h["ip"] for h in found["storage"]}
     for probe in found["storage"]:
         ip = probe["ip"]
         log("INFO", f"Processing STORAGE {ip}  ({probe.get('model')} / {probe.get('serial')})")
@@ -427,6 +463,7 @@ def run_sync():
             log("ERROR", f"  ensure_storage_device failed for {ip}: {e}")
             record_processing_failure("storage", ip, classify_error(e))
             continue
+        live_storage_dev_ids.add(dev_id)
 
         try:
             ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
@@ -465,7 +502,7 @@ def run_sync():
             record_processing_failure("storage", ip, classify_error(e))
 
         try:
-            sync_inventory(dev_id, inv)
+            sync_inventory(dev_id, inv, live_device_ids=_all_live_ids())
             log("INFO", f"  [OK] Storage {ip} — {len(inv)} items synced")
         except Exception as e:
             log("ERROR", f"  inventory sync failed for {ip}: {e}")
@@ -729,6 +766,21 @@ def run_sync():
     if mac_map:
         log("INFO", f"  camera cabling: MAC map holds {len(mac_map)} entries "
                     f"from {len(collected)} switch(es)")
+
+    # Host-specific MAC map: includes port-channels (PoX) because ESXi hosts
+    # connect via LACP trunks, unlike cameras on access ports.
+    host_mac_map = build_host_mac_map(collected)
+    if host_mac_map:
+        log("INFO", f"  host ethernet: MAC map holds {len(host_mac_map)} entries "
+                    f"from {len(collected)} switch(es)")
+
+    # ── Physical host cabling (Ethernet via mac_map, FC via SAN WWN) ─────────
+    # Runs after the Cisco pass (mac_map/switch_by_ip in memory) and the SAN
+    # pass (FC interface descriptions carry connected-device WWNs).
+    _run_host_cabling_pass(collect_host_adapters, mac_map, switch_by_ip)
+    vmnic_macs = _run_host_ethernet_pass(collect_host_adapters, host_mac_map,
+                                         switch_by_ip, collect_host_port_map)
+    _run_host_ilo_pass(found["servers"], mac_map, switch_by_ip, vmnic_macs)
 
     # ── Process FortiGates ────────────────────────────────────────────────────
     reporter.start_family("fortigates", "FortiGates")
@@ -1287,6 +1339,14 @@ def run_sync():
     # being marked offline. This prevents transient iLO slowness under load
     # from causing false offline markings. Families whose ranges are disabled
     # are NOT swept — disabling a family must never affect its devices.
+
+    # Before offlining, cable every managed end device from this run's MAC
+    # tables (APs/NVRs/firewalls/storage/WLCs) so the port map is complete.
+    try:
+        _run_attachment_cabling_pass(collected, switch_by_ip)
+    except Exception as e:
+        log("ERROR", f"  attachment cabling failed: {e}")
+
     _offline_sweep(api, bool(BMC_RANGES), "cf_redfish_enabled", "bmc_ip",
                    live_server_ips, mark_server_offline, "servers (Redfish)")
     _offline_sweep(api, bool(STORAGE_RANGES), "cf_storage_enabled", "storage_ip",
@@ -1327,6 +1387,25 @@ def run_sync():
     except Exception as e:
         log("ERROR", f"  power sync pass failed: {e}")
 
+    # ── vCenter VMs -> NetBox virtualization (read-only from vCenter) ─────────
+    if VCENTER_SYNC_ENABLED:
+        try:
+            sync_vcenter_all()
+        except Exception as e:
+            log("ERROR", f"  vCenter sync failed: {e}")
+
+    # ── Chat history retention (30 days) ─────────────────────────────────────
+    try:
+        from netbox_sync.chat_retention import prune_chat_history
+        res = prune_chat_history()
+        if res.get("messages") or res.get("sessions"):
+            log("INFO", f"  chat retention: removed {res['messages']} message(s), "
+                        f"{res['sessions']} empty old session(s)")
+        elif res.get("error"):
+            log("WARN", f"  chat retention skipped: {res['error']}")
+    except Exception as e:
+        log("WARN", f"  chat retention failed: {e}")
+
     # Families stay active through reconciliation and offline handling. A
     # discovery hit alone is not a successful family reconciliation.
     for family in found:
@@ -1334,6 +1413,91 @@ def run_sync():
     log("INFO", "Unified sync complete")
     log("INFO", "=" * 60)
     print_summary(found)
+
+
+def _run_host_cabling_pass(collect_fn, mac_map, switch_by_ip):
+    """Collect vCenter host adapters and cable hosts to ToR (eth) + SAN (FC).
+
+    Best-effort: any failure is logged and never aborts the run. Gated behind
+    HOST_CABLING_ENABLED (which itself requires vCenter sync)."""
+    if not HOST_CABLING_ENABLED:
+        return
+    try:
+        host_adapters = collect_fn()
+    except Exception as e:
+        log("ERROR", f"  host cabling: adapter collection failed: {e}")
+        return
+    if not host_adapters:
+        return
+    try:
+        sync_host_cabling(host_adapters, mac_map=mac_map, switch_by_ip=switch_by_ip)
+    except Exception as e:
+        log("ERROR", f"  host cabling failed: {e}")
+
+
+def _run_host_ethernet_pass(collect_fn, mac_map, switch_by_ip, port_map_fn=None):
+    """Collect vCenter host adapters and cable each vmnic to its switch port.
+
+    Returns the set of all host NIC MACs (needed to recognise a BMC shared
+    with a host NIC), or None when the pass is disabled/failed.
+
+    Best-effort: any failure is logged and never aborts the run. Gated behind
+    HOST_ETHERNET_ENABLED (which itself requires vCenter sync)."""
+    if not HOST_ETHERNET_ENABLED:
+        return None
+    try:
+        host_adapters = collect_fn()
+    except Exception as e:
+        log("ERROR", f"  host ethernet: adapter collection failed: {e}")
+        return None
+    if not host_adapters:
+        return set()
+    vmnic_macs = {(n.get("mac") or "").lower()
+                  for ha in host_adapters for n in (ha.get("nics") or [])
+                  if n.get("mac")}
+    try:
+        host_port_map = port_map_fn() if port_map_fn else None
+    except Exception as e:
+        log("ERROR", f"  host ethernet: CDP port map collection failed: {e}")
+        host_port_map = None
+    try:
+        sync_host_ethernet(host_adapters, mac_map=mac_map, switch_by_ip=switch_by_ip,
+                           host_port_map=host_port_map)
+    except Exception as e:
+        log("ERROR", f"  host ethernet failed: {e}")
+    return vmnic_macs
+
+
+def _run_host_ilo_pass(server_probes, mac_map, switch_by_ip, vmnic_macs=None,
+                       collect_fn=collect_host_adapters):
+    """Cable host iLO/BMC management ports to their OOB switches.
+
+    BMC MACs come from the Redfish probes of this run (``ilo_mac``); the MAC
+    table of the OOB switches locates the physical port. ``vmnic_macs`` (from
+    the ethernet pass) keeps shared-NIC BMCs from being cabled twice.
+
+    Best-effort: any failure is logged and never aborts the run. Gated behind
+    HOST_ILO_ENABLED.
+    """
+    if not HOST_ILO_ENABLED:
+        return
+    if vmnic_macs is None:
+        try:
+            vmnic_macs = {(n.get("mac") or "").lower()
+                          for ha in collect_fn()
+                          for n in (ha.get("nics") or []) if n.get("mac")}
+        except Exception as e:
+            log("WARN", f"  host ilo: cannot collect host NIC MACs: {e}")
+            vmnic_macs = set()
+    records = [p for p in (server_probes or []) if p.get("ilo_mac")]
+    if not records:
+        log("DEBUG", "  host ilo: no Redfish probe exposed a BMC MAC")
+        return
+    try:
+        sync_ilo_cabling(records, mac_map=mac_map, switch_by_ip=switch_by_ip,
+                         vmnic_macs=vmnic_macs)
+    except Exception as e:
+        log("ERROR", f"  host ilo cabling failed: {e}")
 
 
 def _power_sync_pass():
@@ -1397,6 +1561,96 @@ def _power_sync_pass():
 
     for rack_id in racks_with_feed:
         sync_rack_power(rack_id, per_device_watts=watts_by_rack.get(rack_id))
+
+
+def _run_attachment_cabling_pass(collected, switch_by_ip):
+    """Cable every managed end device in NetBox to its switch port using the
+    MAC tables collected in this run (APs on trunk-mode ports, NVRs,
+    firewalls, storage systems, WLCs, UniFi consoles). Cameras keep their own
+    access-port map and are skipped here.
+
+    Positive-evidence only: a device is moved/created solely when its identity
+    MAC is seen on a physical, non-uplink switch port this run; otherwise its
+    existing cable is kept (idle devices age out of the MAC table).
+    """
+    if not HOST_ETHERNET_ENABLED:
+        return
+    if not collected:
+        log("DEBUG", "  attachment cabling: no switch data this run")
+        return
+    try:
+        mac_map = build_attachment_mac_map(collected)
+    except Exception as e:
+        log("ERROR", f"  attachment cabling: MAC map build failed: {e}")
+        return
+    if not mac_map:
+        return
+    api = get_netbox()
+    # Switch device names: CDP hostnames are short ("Pardis-SW") while a stack
+    # is modelled as "<name>" + "<name>-M2" sharing one management IP. Resolve
+    # the primary member (the one holding the interfaces) for every IP.
+    for ip, info in list(switch_by_ip.items()):
+        name = str(info.get("name") or "")
+        if name.endswith("-M2"):
+            base = name[:-3]
+            try:
+                devs = list(api.dcim.devices.filter(name=base))
+            except Exception:
+                devs = []
+            if devs:
+                switch_by_ip[ip] = {"dev_id": devs[0].id, "name": devs[0].name}
+                continue
+        try:
+            devs = list(api.dcim.devices.filter(name=name))
+        except Exception:
+            devs = []
+        primary = [d for d in devs if not str(d.name).endswith("-M2")]
+        if primary:
+            switch_by_ip[ip] = {"dev_id": primary[0].id, "name": primary[0].name}
+    families = [
+        ("ap", "wap_enabled", "wifig"),
+        ("nvr", "nvr_enabled", "nvrg"),
+        ("fortigate", "fortigate_enabled", "fwg"),
+        ("fortiweb", "fortiweb_enabled", "wafg"),
+        ("ftd", "ftd_enabled", "ftdg"),
+        ("storage", "storage_enabled", "storg"),
+        ("wlc", "wlc_enabled", "wlcg"),
+        ("unifi", "unifi_enabled", "unifig"),
+    ]
+    api = get_netbox()
+    summary = {"checked": 0, "cabled": 0, "no_mac": 0, "no_hit": 0}
+    for label, cf, iface_name in families:
+        try:
+            devices = list(api.dcim.devices.filter(**{f"cf_{cf}": True}))
+        except Exception as e:
+            log("WARN", f"  attachment cabling: {label} query failed: {e}")
+            continue
+        for dev in devices:
+            if (getattr(dev.role, "slug", "") or "") == "camera":
+                continue
+            mac = identity_mac(dev.custom_fields)
+            if not mac:
+                summary["no_mac"] += 1
+                continue
+            if mac not in mac_map:
+                summary["no_hit"] += 1
+                continue
+            summary["checked"] += 1
+            try:
+                iid = ensure_device_interface(dev.id, iface_name=iface_name,
+                                              description=f"netbox-sync: {label} LAN")
+                if not iid:
+                    continue
+                rec = api.dcim.devices.get(id=dev.id)
+                if sync_device_cable(rec, iid, iface_name, mac, mac_map,
+                                     switch_by_ip, label):
+                    summary["cabled"] += 1
+            except Exception as e:
+                log("WARN", f"  attachment cabling: {label} {dev.name} failed: {e}")
+    log("INFO", f"  attachment cabling: {summary['cabled']} cabled from "
+                f"{len(mac_map)} MAC-table ports (checked {summary['checked']}, "
+                f"no identity MAC {summary['no_mac']}, not seen {summary['no_hit']})")
+    return summary
 
 
 def _offline_sweep(api, enabled, cf_field, ip_field, live_ips, mark_fn, label,

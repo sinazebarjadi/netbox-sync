@@ -281,6 +281,44 @@ def _parse_power_watts(env_value):
 POWER_WATTS = _parse_power_watts(os.getenv("POWER_DEFAULT_WATTS_JSON"))
 POWER_DEFAULT_WATTS = int(os.getenv("POWER_DEFAULT_WATTS", "100"))
 
+# ── vCenter (VMware virtualization → NetBox VirtualMachine sync) ─────────────
+# Read-only. VCENTERS is a comma-separated list of "name=host" pairs, e.g.
+#   VCENTERS="hq=vcenter-hq.example.com,afra=vcenter-afra.example.com"
+# Leave VCENTERS unset/empty to disable vCenter sync entirely.
+VCENTER_USER = os.getenv("VCENTER_USER")
+VCENTER_PASS = os.getenv("VCENTER_PASS")
+
+def _parse_vcenters(val):
+    out = []
+    for part in (val or "").split(","):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, host = part.split("=", 1)
+        name, host = name.strip(), host.strip()
+        if name and host:
+            out.append((name, host))
+    return out
+
+VCENTERS = _parse_vcenters(os.getenv("VCENTERS"))
+VCENTER_SYNC_ENABLED = _env_bool("VCENTER_SYNC_ENABLED", True) and bool(VCENTERS) and bool(VCENTER_USER)
+
+# Cable physical hosts to their ToR switch (Ethernet, via MAC table) and SAN
+# switch (FC, via port-WWN) using vCenter host adapter data. Runs only when
+# vCenter sync is enabled. Set HOST_CABLING_ENABLED=false to opt out.
+HOST_CABLING_ENABLED = _env_bool("HOST_CABLING_ENABLED", True) and VCENTER_SYNC_ENABLED
+
+# Cable physical host ethernet (vmnic) to switch port-channels using vCenter
+# MAC evidence and Cisco MAC tables. Runs only when vCenter sync is enabled.
+# Set HOST_ETHERNET_ENABLED=false to opt out.
+HOST_ETHERNET_ENABLED = _env_bool("HOST_ETHERNET_ENABLED", True) and VCENTER_SYNC_ENABLED
+
+# Cable the dedicated iLO/BMC management port of each physical host to its
+# out-of-band switch, using the BMC MAC from the Redfish probes of the same run.
+# Independent of vCenter: the BMC inventory carries the host name. Set
+# HOST_ILO_ENABLED=false to opt out.
+HOST_ILO_ENABLED = _env_bool("HOST_ILO_ENABLED", True)
+
 def power_watts_for_model(model):
     """Typical draw (watts) for a device model. Longest keyword match wins so
     'c9300x' beats 'c9300'; falls back to POWER_DEFAULT_WATTS."""
