@@ -97,9 +97,14 @@ def _cluster_type_id(api):
 def _site_id(api, site_name):
     key = site_name.lower()
     if key not in _SITE_CACHE:
-        _SITE_CACHE[key] = _get_or_create(
-            api.dcim.sites, {"name": site_name},
-            {"name": site_name, "slug": _safe_slug(site_name), "status": "active"})
+        slug = _safe_slug(site_name)
+        existing = api.dcim.sites.get(name=site_name) or api.dcim.sites.get(slug=slug)
+        if existing:
+            _SITE_CACHE[key] = existing.id
+        else:
+            _SITE_CACHE[key] = _get_or_create(
+                api.dcim.sites, {"name": site_name},
+                {"name": site_name, "slug": slug, "status": "active"})
     return _SITE_CACHE[key]
 
 

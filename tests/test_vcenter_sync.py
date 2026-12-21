@@ -234,3 +234,11 @@ def test_sync_vm_no_tools_no_ip(monkeypatch):
     assert len(nb.ipam.ip_addresses.all()) == 0
     vm = nb.virtualization.virtual_machines.items[1]
     assert getattr(vm, "primary_ip4", None) in (None, "")
+
+
+def test_site_id_reuses_existing_site_by_slug_on_casing_difference(monkeypatch):
+    nb = _fresh(monkeypatch)
+    existing = nb.dcim.sites.create({"name": "Afranet", "slug": "afranet", "status": "active"})
+    resolved = vs._site_id(nb, "AfraNet")
+    assert resolved == existing.id
+    assert len(nb.dcim.sites.all()) == 1
