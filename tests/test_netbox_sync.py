@@ -1805,7 +1805,7 @@ def test_primary_ip_created_assigned_and_set(monkeypatch):
     created = api.ipam.ip_addresses.created[0]
     # management IPs are stored as host routes (/32); the scan range is only
     # for discovery, not the recorded address mask
-    assert created["address"] == "10.31.1.103/32"
+    assert created["address"] == "172.31.1.103/32"
     assert created["dns_name"] == "sw-branch-02"
     assert created["description"] == "netbox-sync: mgmt"
 

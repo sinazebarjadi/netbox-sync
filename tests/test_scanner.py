@@ -368,7 +368,7 @@ def test_dahua_probe_tolerates_forbidden_machine_name(monkeypatch):
     monkeypatch.setattr(dahua, "is_port_open", lambda *a, **k: True)
     out = dahua.probe_dahua("192.168.252.2")
     assert out["serial"] == "SN1"
-    assert out["hostname"] == "dahua-10-168-252-2"
+    assert out["hostname"] == "dahua-192-168-252-2"
     assert out["firmware"] == "4.0"
 
 def test_get_or_create_site_falls_back_to_slug(monkeypatch):
