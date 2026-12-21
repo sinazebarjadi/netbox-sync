@@ -77,6 +77,8 @@ class SyncPipelineJob(JobRunner):
         from .configuration import ConfigurationService
         existing = SyncRun.objects.filter(job=self.job).first()
         if existing is not None:
+            # Reuse the live Job instance so job.log(...) entries are saved by job.terminate().
+            existing.job = self.job
             return existing
         kwargs = dict(
             trigger="scheduled" if self.job.interval else "manual",
