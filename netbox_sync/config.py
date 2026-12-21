@@ -125,6 +125,14 @@ def _validate_config(mode="pipeline"):
         if missing:
             raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
         return
+    if mode == "vcenter":
+        if not VCENTERS:
+            missing.append("VCENTERS (required for vCenter sync)")
+        if not (os.getenv("VCENTER_USER") and os.getenv("VCENTER_PASS")):
+            missing.append("VCENTER_USER and VCENTER_PASS (required for vCenter sync)")
+        if missing:
+            raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
+        return
     if mode == "single_device":
         if missing:
             raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
@@ -244,6 +252,8 @@ DEFAULT_SITE  = os.getenv("DEFAULT_SITE_NAME", "")
 OFFLINE_THRESHOLD = int(os.getenv("OFFLINE_THRESHOLD", "2"))
 
 # ── logging ──────────────────────────────────────────────────────────────────
+NETBOX_VERIFY_TLS = _env_bool("NETBOX_VERIFY_TLS", False)
+CHAT_RETENTION_DAYS = int(os.getenv("CHAT_RETENTION_DAYS", "30"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 _LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
 

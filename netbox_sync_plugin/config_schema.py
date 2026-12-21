@@ -39,11 +39,15 @@ def _spec(name, category, kind="string", default=None, **kwargs):
 def _build_specs():
     specs = [
         _spec("NETBOX_URL", "NetBox", "url", required=True),
+        _spec("NETBOX_VERIFY_TLS", "NetBox", "bool", False,
+              help_text="Verify TLS certificates when connecting to the NetBox API."),
         _spec("AE_URL", "AssetExplorer", "url"),
         _spec("schedule_enabled", "Scheduling", "bool", False, minimum=0),
         _spec("interval_minutes", "Scheduling", "int", 1440, minimum=1, maximum=525600),
         _spec("worker_timeout", "Execution", "int", 86400, minimum=60, maximum=604800),
         _spec("retention_runs", "History", "int", 90, minimum=1, maximum=100000),
+        _spec("CHAT_RETENTION_DAYS", "History", "int", 30, minimum=1, maximum=3650,
+              help_text="Delete AI chat messages older than this many days."),
         _spec("max_issues_per_run", "History", "int", 500, minimum=1, maximum=100000),
         _spec("issue_message_max_length", "History", "int", 500, minimum=1, maximum=10000),
         _spec("include_assetexplorer", "Execution", "bool", True),

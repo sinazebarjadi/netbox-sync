@@ -71,3 +71,21 @@ def test_failed_run_returns_nonzero():
     with pytest.raises(SystemExit) as error:
         call_command("netbox_sync", "run")
     assert error.value.code == 1
+
+
+def test_vcenter_only_and_wipe_subcommands(monkeypatch, capsys):
+    from django.core.management.base import CommandError
+    call_command("netbox_sync", "run", "--vcenter-only")
+    assert FakeService.instances[-1].calls[-1][1]["stage"] == "vcenter"
+
+    with pytest.raises(CommandError):
+        call_command("netbox_sync", "wipe")
+
+    deleted = []
+    monkeypatch.setenv("NETBOX_URL", "https://netbox.invalid")
+    monkeypatch.setenv("NETBOX_TOKEN", "tok-wipe")
+    monkeypatch.setattr(command_module, "_wipe_endpoint", lambda api, ep, hdrs, **kw: deleted.append(ep) or 0)
+    monkeypatch.setattr("netbox_sync_plugin.configuration.ConfigurationService.current", lambda self: None)
+    call_command("netbox_sync", "wipe", "--confirm")
+    assert deleted == ["dcim/cables", "dcim/devices"]
+    assert "wiped" in capsys.readouterr().out.lower()

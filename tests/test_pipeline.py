@@ -126,3 +126,22 @@ def test_single_device_mode_delegates_to_single_device(monkeypatch):
 
 def test_standalone_cli_without_worker_flag_is_retired():
     assert pipeline.main([]) == 1
+
+
+def test_vcenter_only_mode_runs_vcenter_sync(monkeypatch):
+    from netbox_sync import vcenter_sync
+    from netbox_sync.report import RunReporter
+    calls = []
+    monkeypatch.setenv("VCENTERS", "hq=vc.example.invalid")
+    monkeypatch.setenv("VCENTER_USER", "vcuser")
+    monkeypatch.setenv("VCENTER_PASS", "vcpass")
+    monkeypatch.setattr(vcenter_sync, "sync_vcenter_all", lambda: calls.append("vcenter") or {
+        "hq": {"vms": 5, "created": 2, "updated": 3},
+    })
+    reporter = RunReporter()
+    result = pipeline.run_pipeline(mode="vcenter", reporter=reporter)
+    assert calls == ["vcenter"]
+    assert result.succeeded is True
+    assert result.families["vcenter"]["counters"]["discovered"] == 5
+    assert result.families["vcenter"]["counters"]["created"] == 2
+    assert result.families["vcenter"]["counters"]["updated"] == 3

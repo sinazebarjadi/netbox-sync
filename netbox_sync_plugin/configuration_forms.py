@@ -165,19 +165,21 @@ class ConnectionTestForm(forms.Form):
 
 class GeneralSettingsForm(ConfigurationForm):
     _public_names = (
-        "NETBOX_URL", "AE_URL", "schedule_enabled", "interval_minutes", "worker_timeout",
-        "retention_runs", "max_issues_per_run", "issue_message_max_length",
-        "include_assetexplorer", "STORAGE_AUTH_HASH", "SCAN_WORKERS", "OFFLINE_THRESHOLD",
-        "LOG_LEVEL", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED", "POWER_FEED_MAX_UTIL",
-        "POWER_DEFAULT_WATTS", "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED",
+        "NETBOX_URL", "NETBOX_VERIFY_TLS", "AE_URL", "schedule_enabled", "interval_minutes",
+        "worker_timeout", "retention_runs", "CHAT_RETENTION_DAYS", "max_issues_per_run",
+        "issue_message_max_length", "include_assetexplorer", "STORAGE_AUTH_HASH",
+        "SCAN_WORKERS", "OFFLINE_THRESHOLD", "LOG_LEVEL", "SWITCH_STRICT_HOST_KEY",
+        "POWER_SYNC_ENABLED", "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS",
+        "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED",
         "HOST_CABLING_ENABLED", "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED",
     )
     _secret_names = ()
     fieldsets = (
-        ("Connections", ("NETBOX_URL", "AE_URL", "include_assetexplorer")),
+        ("Connections", ("NETBOX_URL", "NETBOX_VERIFY_TLS", "AE_URL", "include_assetexplorer")),
         ("Execution", ("SCAN_WORKERS", "OFFLINE_THRESHOLD", "LOG_LEVEL", "worker_timeout")),
         ("Scheduling and history", ("schedule_enabled", "interval_minutes",
-                                    "retention_runs", "max_issues_per_run", "issue_message_max_length")),
+                                    "retention_runs", "CHAT_RETENTION_DAYS",
+                                    "max_issues_per_run", "issue_message_max_length")),
         ("Inventory and power", ("STORAGE_AUTH_HASH", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED",
                                  "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS")),
         ("Virtualization and host cabling", (

@@ -73,6 +73,7 @@ def test_cancellation_predicate_reads_only_the_selected_run(monkeypatch):
     run = SimpleNamespace(pk=47)
     selected.cancellation_requested_at = "confirmed"
     assert services.SyncService.CancellationPredicate(run) is True
-    assert calls == [{"pk": 47, "stage__in": ("pipeline", "discovery", "assetexplorer", "single_device")}]
+    from netbox_sync_plugin.constants import RUN_STAGES
+    assert calls == [{"pk": 47, "stage__in": RUN_STAGES}]
     selected.cancellation_requested_at = None
     assert services.SyncService.CancellationPredicate(run) is False

@@ -27,6 +27,7 @@
           <option value="pipeline">Full pipeline (Discovery + AssetExplorer)</option>
           <option value="discovery">Discovery only</option>
           <option value="assetexplorer">AssetExplorer only</option>
+          <option value="vcenter">vCenter only</option>
         </select>
         <button class="sync-run-button" type="submit"
                 data-sync-confirm="Queue the selected background synchronization?"
@@ -237,6 +238,18 @@
     {% empty %}
       <p class="sync-empty">No issues recorded for the selected run.</p>
     {% endfor %}
+  </section>
+  <section class="sync-card sync-logs" aria-labelledby="sync-logs-title">
+    <div class="sync-panel-heading"><h2 id="sync-logs-title">Selected run logs</h2><span class="sync-small">Sanitized execution output (up to last 400 lines)</span></div>
+    {% if run_logs %}
+      <details>
+        <summary class="sync-logs-toggle">Show execution log ({{ run_logs|length }} lines)</summary>
+        <pre class="sync-logs-body">{% for line in run_logs %}{{ line }}
+{% endfor %}</pre>
+      </details>
+    {% else %}
+      <p class="sync-empty">No worker log entries recorded for the selected run.</p>
+    {% endif %}
   </section>
   <p class="sync-footnote">Historical run results and current inventory health are evaluated independently. This page never performs discovery in the web process.</p>
 </main>

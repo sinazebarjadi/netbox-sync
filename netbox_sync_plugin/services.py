@@ -11,7 +11,7 @@ from django.utils import timezone
 from netbox_sync.locking import RedisExecutionLock, RedisLockError
 from netbox_sync.report import sanitize_text
 from netbox_sync.worker import WorkerResult, run_subprocess
-from .constants import COUNTER_FIELDS, QUEUE_NAME
+from .constants import COUNTER_FIELDS, QUEUE_NAME, RUN_STAGES
 from .models import SyncFamilyResult, SyncIssue, SyncRun, SyncState
 
 
@@ -33,7 +33,7 @@ class SyncService:
     @staticmethod
     def CancellationPredicate(run):
         requested = SyncRun.objects.filter(
-            pk=run.pk, stage__in=("pipeline", "discovery", "assetexplorer", "single_device")
+            pk=run.pk, stage__in=RUN_STAGES
         ).values_list("cancellation_requested_at", flat=True).first()
         return requested is not None
 
@@ -44,7 +44,7 @@ class SyncService:
         return self.job_runner
 
     def has_active_run(self):
-        return SyncRun.objects.filter(stage__in=("pipeline", "discovery", "assetexplorer", "single_device")).filter(
+        return SyncRun.objects.filter(stage__in=RUN_STAGES).filter(
             models.Q(status__in=("queued", "running")) |
             models.Q(status="cancelled", finished_at__isnull=True,
                      cancellation_requested_at__isnull=False)).first()
@@ -58,7 +58,7 @@ class SyncService:
             return None
         with _scheduling_lock(), transaction.atomic():
             selected = SyncRun.objects.select_for_update().filter(
-                pk=run_id, stage__in=("pipeline", "discovery", "assetexplorer", "single_device")
+                pk=run_id, stage__in=RUN_STAGES
             ).first()
             if selected is None:
                 return None
@@ -122,6 +122,10 @@ class SyncService:
                 raise ValidationError("Select a supported device family.")
             include_assetexplorer = False
         elif stage == "discovery":
+            include_assetexplorer = False
+            target_ip = ""
+            target_family = ""
+        elif stage == "vcenter":
             include_assetexplorer = False
             target_ip = ""
             target_family = ""

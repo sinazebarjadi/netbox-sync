@@ -4,8 +4,10 @@ STAGE_CHOICES = (
     ("pipeline", "Pipeline"),
     ("discovery", "Discovery"),
     ("assetexplorer", "AssetExplorer"),
+    ("vcenter", "vCenter"),
     ("single_device", "Single device"),
 )
+RUN_STAGES = tuple(key for key, _ in STAGE_CHOICES)
 TRIGGER_CHOICES = (("scheduled", "Scheduled"), ("manual", "Manual"), ("cli", "CLI"))
 STATUS_CHOICES = tuple((key, key.replace("_", " ").title()) for key in
                        ("queued", "running", "succeeded", "partial", "failed", "cancelled"))

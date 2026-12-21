@@ -8,7 +8,8 @@ from django.views import View
 from django.views.generic import TemplateView
 from django.utils import timezone
 
-from .constants import SINGLE_DEVICE_FAMILIES
+from netbox_sync.report import sanitize_text
+from .constants import RUN_STAGES, SINGLE_DEVICE_FAMILIES
 from .health import InventoryHealth
 from .models import SyncRun, SyncState
 from .services import SyncService
@@ -69,7 +70,7 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
         history_error = False
         try:
             runs = list(SyncRun.objects.filter(
-                stage__in=("pipeline", "discovery", "assetexplorer", "single_device"),
+                stage__in=RUN_STAGES,
                 status__in=COMPLETED_STATUSES,
             ).order_by("-finished_at", "-pk")[:20])
         except Exception:
@@ -112,6 +113,7 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
             "selected_run": selected,
             "families": families,
             "issues": issues,
+            "run_logs": self._selected_run_logs(selected),
             "state": state,
             "active_run": active,
             "next_scheduled_run": next_scheduled,
@@ -136,6 +138,24 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
         return context
 
     @staticmethod
+    def _selected_run_logs(run, *, limit=400):
+        if run is None:
+            return []
+        job = getattr(run, "job", None)
+        entries = getattr(job, "log_entries", None) if job is not None else None
+        if not isinstance(entries, list) or not entries:
+            return []
+        lines = []
+        for entry in entries[-limit:]:
+            if isinstance(entry, dict):
+                message = sanitize_text(entry.get("message", ""))
+            else:
+                message = sanitize_text(str(entry))
+            if message:
+                lines.append(message)
+        return lines
+
+    @staticmethod
     def _completion_percent(run):
         if run is None or not run.discovered:
             return 0
@@ -155,7 +175,7 @@ class RunSyncView(ContentTypePermissionRequiredMixin, View):
                     "Synchronization was not started. Explicit confirmation is required.")
             return HttpResponseRedirect(operations_url())
         mode = request.POST.get("mode", "pipeline").strip() or "pipeline"
-        if mode not in ("pipeline", "discovery", "assetexplorer"):
+        if mode not in ("pipeline", "discovery", "assetexplorer", "vcenter"):
             _notify(request, messages.WARNING, "Unsupported synchronization mode.")
             return HttpResponseRedirect(operations_url())
         try:
@@ -165,6 +185,10 @@ class RunSyncView(ContentTypePermissionRequiredMixin, View):
                 run = SyncService().enqueue(
                     trigger="manual", requester=request.user,
                     include_assetexplorer=False, stage="discovery")
+            elif mode == "vcenter":
+                run = SyncService().enqueue(
+                    trigger="manual", requester=request.user,
+                    include_assetexplorer=False, stage="vcenter")
             else:
                 run = SyncService().enqueue(
                     trigger="manual", requester=request.user,
