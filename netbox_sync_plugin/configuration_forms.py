@@ -71,6 +71,8 @@ class ConfigurationForm(forms.Form):
                 value = ";".join(f"{vip}:{primary},{secondary}" for vip, primary, secondary in value)
             elif spec.kind == "power-map" and value is not None:
                 value = json.dumps(value, separators=(",", ":"), sort_keys=True)
+            elif spec.kind == "vcenter-map":
+                value = ",".join(f"{vname}={vhost}" for vname, vhost in value)
             values[name] = value
         if revision is not None:
             values["base_revision_id"] = revision.uuid
@@ -122,7 +124,8 @@ class ConnectionTestForm(forms.Form):
             (name, name.replace("_", " ").title())
             for name, probe in ConnectionProbe.registry.items()
             if (not probe.range_name and target_environment.get(
-                "NETBOX_URL" if name == "netbox" else "AE_URL"))
+                "NETBOX_URL" if name == "netbox" else
+                "AE_URL" if name == "assetexplorer" else "VCENTERS"))
             or (probe.range_name and payload.get(probe.range_name)))
         self.fields["address"].help_text = (
             "Select one host explicitly saved in this connection's ranges. "
@@ -166,7 +169,8 @@ class GeneralSettingsForm(ConfigurationForm):
         "retention_runs", "max_issues_per_run", "issue_message_max_length",
         "include_assetexplorer", "STORAGE_AUTH_HASH", "SCAN_WORKERS", "OFFLINE_THRESHOLD",
         "LOG_LEVEL", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED", "POWER_FEED_MAX_UTIL",
-        "POWER_DEFAULT_WATTS",
+        "POWER_DEFAULT_WATTS", "VCENTERS", "VCENTER_SYNC_ENABLED",
+        "HOST_CABLING_ENABLED", "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED",
     )
     _secret_names = ()
     fieldsets = (
@@ -176,6 +180,9 @@ class GeneralSettingsForm(ConfigurationForm):
                                     "retention_runs", "max_issues_per_run", "issue_message_max_length")),
         ("Inventory and power", ("STORAGE_AUTH_HASH", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED",
                                  "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS")),
+        ("Virtualization and host cabling", (
+            "VCENTERS", "VCENTER_SYNC_ENABLED", "HOST_CABLING_ENABLED",
+            "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED")),
     )
 
     def __init__(self, *args, **kwargs):
@@ -250,6 +257,7 @@ class MappingsForm(ConfigurationForm):
     _secret_names = ()
     fieldsets = (
         ("Site mappings", ("SITE_KEYWORD_MAP", "SITE_IP_MAP", "DEFAULT_SITE_NAME")),
+        ("Wireless HA groups", ("RUCKUS_HA_MAP",)),
         ("Default roles", tuple(name for name in _public_names if name.startswith("DEFAULT_")
                                 and name.endswith("_ROLE"))),
         ("Power model overrides", ("POWER_DEFAULT_WATTS_JSON",)),

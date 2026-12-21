@@ -67,7 +67,8 @@ def _terminate(process):
 def run_subprocess(*, lock, log_callback=None, heartbeat_callback=None, timeout=86400,
                    include_assetexplorer=True, run_id=None, result_directory=None,
                    heartbeat_interval=1.0, environment=None, environment_overrides=None,
-                   redaction_values=(), cancellation_callback=None, result_callback=None):
+                   redaction_values=(), cancellation_callback=None, result_callback=None,
+                   mode="pipeline", target_ip="", target_family=""):
     """The caller supplies an already-held shared lock; release is guaranteed."""
     redaction_values = tuple(value for value in redaction_values if value)
     output_name = None
@@ -87,6 +88,12 @@ def run_subprocess(*, lock, log_callback=None, heartbeat_callback=None, timeout=
                    "--result-file", output_name]
         if not include_assetexplorer:
             command.append("--skip-assetexplorer")
+        if mode and mode != "pipeline":
+            command.extend(["--mode", str(mode)])
+        if target_ip:
+            command.extend(["--target-ip", str(target_ip)])
+        if target_family:
+            command.extend(["--target-family", str(target_family)])
         child_environment = os.environ.copy()
         if environment_overrides is None:
             environment_overrides = environment

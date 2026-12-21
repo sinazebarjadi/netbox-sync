@@ -30,7 +30,8 @@ def test_forms_initial_values_and_blank_secrets():
     assert general.initial["LOG_LEVEL"] == "DEBUG"
     assert general.initial["interval_minutes"] == 1440
     assert [name for name, _ in general.fieldsets] == [
-        "Connections", "Execution", "Scheduling and history", "Inventory and power"]
+        "Connections", "Execution", "Scheduling and history",
+        "Inventory and power", "Virtualization and host cabling"]
     collectors = CollectorsForm(revision=selected)
     assert collectors.initial["BMC_RANGES"] == ""
     assert collectors.initial["BMC_RANGES_action"] == "disabled"

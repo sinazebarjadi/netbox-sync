@@ -8,6 +8,7 @@ app_name = "netbox_sync_plugin"
 urlpatterns = [
     path("operations/", views.OperationsView.as_view(), name="operations"),
     path("run/", views.RunSyncView.as_view(), name="run"),
+    path("sync-device/", views.SyncSingleDeviceView.as_view(), name="sync_device"),
     path("runs/<int:run_id>/cancel/", cancellation_views.CancelSyncView.as_view(), name="cancel"),
     path("settings/general/", configuration_views.GeneralSettingsView.as_view(), name="general_settings"),
     path("settings/collectors/", catalog_views.CollectorCatalogView.as_view(), name="collectors"),

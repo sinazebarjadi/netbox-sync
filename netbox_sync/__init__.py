@@ -8,6 +8,8 @@ Package layout:
     collectors  — per-protocol hardware collectors (redfish / msa / brocade)
     scanner     — parallel IP-range probing across all device families
     sync        — run_sync orchestrator
+    single_device — targeted single-device reconciliation
+    pipeline    — isolated worker subprocess entrypoint
 
-Entry point: sync_all_to_netbox.py (scheduler).
+Managed exclusively by netbox_sync_plugin.
 """

@@ -114,11 +114,21 @@ def configured_ranges():
             for name in RANGE_ENV_VARS}
 
 
-def _validate_config():
-    """Fail fast at startup if required .env variables are missing.
+def _validate_config(mode="pipeline"):
+    """Fail fast at startup if required configuration variables are missing.
     Kept out of module scope so the modules stay importable for tests."""
     ranges = configured_ranges()
     missing = [v for v in REQUIRED_ENV_VARS if not os.getenv(v)]
+    if mode == "assetexplorer":
+        if not (os.getenv("AE_URL") and os.getenv("AE_API_KEY")):
+            missing.append("AE_URL and AE_API_KEY (required for AssetExplorer sync)")
+        if missing:
+            raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
+        return
+    if mode == "single_device":
+        if missing:
+            raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
+        return
     for range_name, names in RANGE_CREDENTIALS:
         if any(ranges[range_name]) and not all(os.getenv(name) for name in names):
             missing.append("/".join(names) +

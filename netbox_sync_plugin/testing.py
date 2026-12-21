@@ -44,6 +44,7 @@ def _probe(family, prefix, module, class_name, method, command="", range_name=No
 ConnectionProbe.registry = {
     "netbox": ConnectionProbe(),
     "assetexplorer": ConnectionProbe(),
+    "vcenter": ConnectionProbe(),
     "redfish": _probe("redfish", "REDFISH", "redfish", "RedfishSession", "get",
                       "/redfish/v1/", "BMC_RANGES"),
     "storage": _probe("storage", "STORAGE", "msa", "StorageSession", "show", "system"),
@@ -138,6 +139,26 @@ def get_session_class(module_name, class_name):
 
 
 def _api_check(target, environ, timeout):
+    if target == "vcenter":
+        entries = [part.strip() for part in str(environ.get("VCENTERS") or "").split(",") if "=" in part]
+        user = environ.get("VCENTER_USER")
+        password = environ.get("VCENTER_PASS")
+        if not entries or not user or not password:
+            raise UnsupportedCheck
+        _, host = entries[0].split("=", 1)
+        host = host.strip()
+        if not host:
+            raise UnsupportedCheck
+        import ssl
+        from pyVim.connect import Disconnect, SmartConnect
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        conn_timeout = int(max(1, round(timeout[0] if isinstance(timeout, tuple) else timeout)))
+        si = SmartConnect(host=host, user=user, pwd=password, sslContext=ctx, port=443,
+                          connectionPoolTimeout=conn_timeout)
+        Disconnect(si)
+        return
     if target == "netbox":
         base = str(environ.get("NETBOX_URL", "")).rstrip("/")
         token = environ.get("NETBOX_TOKEN")

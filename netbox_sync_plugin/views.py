@@ -1,12 +1,14 @@
 """Read-only Operations pages and a separate confirmed POST execution boundary."""
 from django.contrib import messages
 from django.contrib.messages.api import MessageFailure
+from django.core.exceptions import ValidationError
 from django.http import HttpResponseRedirect
 from django.urls import NoReverseMatch, reverse
 from django.views import View
 from django.views.generic import TemplateView
 from django.utils import timezone
 
+from .constants import SINGLE_DEVICE_FAMILIES
 from .health import InventoryHealth
 from .models import SyncRun, SyncState
 from .services import SyncService
@@ -67,7 +69,8 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
         history_error = False
         try:
             runs = list(SyncRun.objects.filter(
-                stage="pipeline", status__in=COMPLETED_STATUSES,
+                stage__in=("pipeline", "discovery", "assetexplorer", "single_device"),
+                status__in=COMPLETED_STATUSES,
             ).order_by("-finished_at", "-pk")[:20])
         except Exception:
             runs = []
@@ -122,6 +125,8 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
                         if selected else 0),
             "completion_percent": self._completion_percent(selected),
             "run_action": operations_url().replace("operations/", "run/"),
+            "single_device_action": operations_url().replace("operations/", "sync-device/"),
+            "single_device_families": SINGLE_DEVICE_FAMILIES,
             "cancel_run": (active if active and active.status in ("queued", "running")
                            else selected),
             "can_cancel": self.request.user.has_perm("netbox_sync_plugin.cancel_syncrun"),
@@ -139,6 +144,8 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
 
 
 class RunSyncView(ContentTypePermissionRequiredMixin, View):
+    http_method_names = ("post", "options")
+
     def get_required_permission(self):
         return "netbox_sync_plugin.run_syncrun"
 
@@ -147,8 +154,21 @@ class RunSyncView(ContentTypePermissionRequiredMixin, View):
             _notify(request, messages.WARNING,
                     "Synchronization was not started. Explicit confirmation is required.")
             return HttpResponseRedirect(operations_url())
+        mode = request.POST.get("mode", "pipeline").strip() or "pipeline"
+        if mode not in ("pipeline", "discovery", "assetexplorer"):
+            _notify(request, messages.WARNING, "Unsupported synchronization mode.")
+            return HttpResponseRedirect(operations_url())
         try:
-            run = SyncService().enqueue(trigger="manual", requester=request.user)
+            if mode == "pipeline":
+                run = SyncService().enqueue(trigger="manual", requester=request.user)
+            elif mode == "discovery":
+                run = SyncService().enqueue(
+                    trigger="manual", requester=request.user,
+                    include_assetexplorer=False, stage="discovery")
+            else:
+                run = SyncService().enqueue(
+                    trigger="manual", requester=request.user,
+                    include_assetexplorer=True, stage="assetexplorer")
         except Exception:
             _notify(request, messages.ERROR,
                     "Synchronization could not be queued. Check worker and queue status.")
@@ -166,4 +186,44 @@ class RunSyncView(ContentTypePermissionRequiredMixin, View):
             else:
                 _notify(request, messages.SUCCESS,
                         f"Synchronization run {run.pk} was queued.")
+        return HttpResponseRedirect(operations_url())
+
+
+class SyncSingleDeviceView(ContentTypePermissionRequiredMixin, View):
+    http_method_names = ("post", "options")
+
+    def get_required_permission(self):
+        return "netbox_sync_plugin.run_syncrun"
+
+    def post(self, request):
+        if request.POST.get("confirm") != "yes":
+            _notify(request, messages.WARNING,
+                    "Single-device synchronization was not started. Explicit confirmation is required.")
+            return HttpResponseRedirect(operations_url())
+        ip = (request.POST.get("ip") or "").strip()
+        family = (request.POST.get("family") or "").strip()
+        try:
+            run = SyncService().enqueue(
+                trigger="manual", requester=request.user,
+                include_assetexplorer=False, stage="single_device",
+                target_ip=ip, target_family=family)
+        except ValidationError as exc:
+            _notify(request, messages.WARNING, " ".join(exc.messages))
+            return HttpResponseRedirect(operations_url())
+        except Exception:
+            _notify(request, messages.ERROR,
+                    "Single-device synchronization could not be queued. Check worker and queue status.")
+            return HttpResponseRedirect(operations_url())
+        if run is None:
+            _notify(request, messages.WARNING,
+                    "Single-device synchronization was not queued; no new job was created.")
+        elif run.status == "failed":
+            _notify(request, messages.ERROR,
+                    "Single-device synchronization could not be queued. Check worker and queue status.")
+        elif not getattr(run, "newly_enqueued", False):
+            _notify(request, messages.INFO,
+                    f"Synchronization run {run.pk} is already {run.status}; no duplicate was created.")
+        else:
+            _notify(request, messages.SUCCESS,
+                    f"Single-device synchronization run {run.pk} was queued for {ip}.")
         return HttpResponseRedirect(operations_url())

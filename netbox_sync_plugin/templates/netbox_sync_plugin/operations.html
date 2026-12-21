@@ -22,8 +22,14 @@
       <form method="post" action="{{ run_action }}" class="sync-run-form">
         {% csrf_token %}
         <input type="hidden" name="confirm" value="yes">
+        <label class="sync-sr-only" for="sync-run-mode">Synchronization mode</label>
+        <select id="sync-run-mode" name="mode" class="sync-run-select" {% if active_run %}disabled{% endif %}>
+          <option value="pipeline">Full pipeline (Discovery + AssetExplorer)</option>
+          <option value="discovery">Discovery only</option>
+          <option value="assetexplorer">AssetExplorer only</option>
+        </select>
         <button class="sync-run-button" type="submit"
-                data-sync-confirm="Start discovery followed by AssetExplorer? This queues one background synchronization."
+                data-sync-confirm="Queue the selected background synchronization?"
                 {% if active_run %}disabled title="A synchronization is already queued or running"{% endif %}>
           <i class="mdi mdi-sync" aria-hidden="true"></i>
           {% if active_run %}Synchronization active{% else %}Run synchronization{% endif %}
@@ -65,7 +71,7 @@
         {% endif %}
       {% elif selected_run %}
         <strong>Selected run {{ selected_run.get_status_display }}</strong>
-        <span>Run #{{ selected_run.pk }} · Finished {{ selected_run.finished_at|default:'time unavailable' }} · {{ selected_run.duration_seconds|default:'0' }} seconds · AssetExplorer {{ selected_run.assetexplorer_state }}</span>
+        <span>Run #{{ selected_run.pk }} · {{ selected_run.get_stage_display }}{% if selected_run.target_ip %} ({{ selected_run.target_ip }}){% endif %} · Finished {{ selected_run.finished_at|default:'time unavailable' }} · {{ selected_run.duration_seconds|default:'0' }} seconds · AssetExplorer {{ selected_run.assetexplorer_state }}</span>
         {% if selected_run.status == 'cancelled' %}<strong role="status">Synchronization cancelled. Inventory already reconciled is not rolled back.</strong>{% endif %}
       {% else %}
         <strong>No completed synchronization history</strong>
@@ -187,6 +193,37 @@
       {% endif %}
     </section>
   </div>
+
+  {% if can_run %}
+    <section class="sync-card sync-single-device" aria-labelledby="sync-single-device-title">
+      <div class="sync-panel-heading">
+        <h2 id="sync-single-device-title">Single-device synchronization</h2>
+        <span class="sync-tag">Targeted IPv4</span>
+      </div>
+      <form method="post" action="{{ single_device_action }}" class="sync-single-device-form">
+        {% csrf_token %}
+        <input type="hidden" name="confirm" value="yes">
+        <div class="sync-single-field">
+          <label for="sync-target-ip">Target IPv4</label>
+          <input id="sync-target-ip" name="ip" type="text" inputmode="decimal" placeholder="192.0.2.10" required {% if active_run %}disabled{% endif %}>
+        </div>
+        <div class="sync-single-field">
+          <label for="sync-target-family">Device family</label>
+          <select id="sync-target-family" name="family" {% if active_run %}disabled{% endif %}>
+            {% for key, label in single_device_families %}
+              <option value="{{ key }}">{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <button class="sync-run-button" type="submit"
+                data-sync-confirm="Queue a targeted single-device synchronization for this IP?"
+                {% if active_run %}disabled title="A synchronization is already queued or running"{% endif %}>
+          <i class="mdi mdi-target" aria-hidden="true"></i>
+          Sync single device
+        </button>
+      </form>
+    </section>
+  {% endif %}
 
   <section class="sync-card sync-issues" aria-labelledby="sync-issues-title">
     <div class="sync-panel-heading"><h2 id="sync-issues-title">Selected run issues</h2><span class="sync-small">Sanitized and bounded</span></div>

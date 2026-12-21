@@ -194,3 +194,21 @@ def test_import_and_unknown_fields_do_not_echo_values():
 
 def test_runtime_schema_excludes_mcp_and_nvr_disk_controls():
     assert not any("MCP" in name or "HDD" in name or "DISK" in name for name in schema.SETTING_SPECS)
+
+
+def test_vcenter_validation_and_round_trip():
+    values = public_values()
+    values["VCENTERS"] = "hq=vcenter-hq.example.com,dr=192.0.2.40"
+    normalized = schema.normalize(values)
+    assert normalized["VCENTERS"] == [["hq", "vcenter-hq.example.com"], ["dr", "192.0.2.40"]]
+    env, _ = schema.to_environment(normalized, {"NETBOX_TOKEN": "tok", "VCENTER_USER": "u", "VCENTER_PASS": "p"})
+    assert env["VCENTERS"] == "hq=vcenter-hq.example.com,dr=192.0.2.40"
+    assert schema.from_environment(env)["VCENTERS"] == [["hq", "vcenter-hq.example.com"], ["dr", "192.0.2.40"]]
+    assert "VCENTER_USER" in schema.validate({"VCENTERS": "hq=vc.example.com"}, {"NETBOX_TOKEN"})
+    assert "VCENTERS" in schema.validate({"VCENTERS": "bad-entry"}, {"NETBOX_TOKEN"})
+
+
+def test_mappings_form_fieldsets_include_ruckus_ha_map():
+    from netbox_sync_plugin.configuration_forms import MappingsForm
+    rendered_names = {name for _, names in MappingsForm.fieldsets for name in names}
+    assert "RUCKUS_HA_MAP" in rendered_names

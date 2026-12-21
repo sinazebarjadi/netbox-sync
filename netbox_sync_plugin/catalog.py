@@ -69,6 +69,8 @@ class CatalogService:
         for name, credential_id, credential in (
             ("NETBOX_TOKEN", state.netbox_credential_id, state.netbox_credential),
             ("AE_API_KEY", state.assetexplorer_credential_id, state.assetexplorer_credential),
+            ("VCENTER_USER", state.vcenter_credential_id, state.vcenter_credential),
+            ("VCENTER_PASS", state.vcenter_credential_id, state.vcenter_credential),
         ):
             if credential_id and credential.current_version_id:
                 references[name] = str(credential.current_version.uuid)
@@ -168,6 +170,8 @@ class CatalogService:
         for name, credential_id, credential in (
             ("NETBOX_TOKEN", state.netbox_credential_id, state.netbox_credential),
             ("AE_API_KEY", state.assetexplorer_credential_id, state.assetexplorer_credential),
+            ("VCENTER_USER", state.vcenter_credential_id, state.vcenter_credential),
+            ("VCENTER_PASS", state.vcenter_credential_id, state.vcenter_credential),
         ):
             if credential_id and credential.current_version_id:
                 snapshot["general_credentials"][name] = str(credential.current_version.uuid)
@@ -193,6 +197,14 @@ class CatalogService:
                                ("AE_API_KEY", "assetexplorer_credential")):
             if by_name.get(setting) and getattr(state, field + "_id") is None:
                 setattr(state, field, by_name[setting])
+        vcenter_versions = [by_name.get("VCENTER_USER").current_version if by_name.get("VCENTER_USER") else None,
+                            by_name.get("VCENTER_PASS").current_version if by_name.get("VCENTER_PASS") else None]
+        if state.vcenter_credential_id is None and all(vcenter_versions):
+            state.vcenter_credential = store.replace_parts(
+                "Imported vCenter", "username_password",
+                {"username": store.decrypt(vcenter_versions[0]),
+                 "password": store.decrypt(vcenter_versions[1])},
+                None, database=database, _migration_backfill=True)
         for name, kind in (("NETBOX_TOKEN", "api_token"), ("AE_API_KEY", "api_key")):
             if by_name.get(name):
                 credential = by_name[name]
@@ -241,11 +253,19 @@ class CatalogService:
         if base_revision:
             state = self.state()
             general_selected = {"NETBOX_TOKEN": state.netbox_credential_id is not None,
-                                "AE_API_KEY": state.assetexplorer_credential_id is not None}
+                                "AE_API_KEY": state.assetexplorer_credential_id is not None,
+                                "VCENTER_USER": state.vcenter_credential_id is not None,
+                                "VCENTER_PASS": state.vcenter_credential_id is not None}
             general_cleared = {
                 "AE_API_KEY": (not state.assetexplorer_credential_id
                                and bool(base_revision.catalog_payload.get(
-                                   "general_credentials", {}).get("AE_API_KEY")))}
+                                   "general_credentials", {}).get("AE_API_KEY"))),
+                "VCENTER_USER": (not state.vcenter_credential_id
+                                 and bool(base_revision.catalog_payload.get(
+                                     "general_credentials", {}).get("VCENTER_USER"))),
+                "VCENTER_PASS": (not state.vcenter_credential_id
+                                 and bool(base_revision.catalog_payload.get(
+                                     "general_credentials", {}).get("VCENTER_PASS")))}
             for name, uuid in base_revision.secret_versions.items():
                 if (name not in COLLECTOR_SECRET_NAMES and name not in references
                         and base_revision.payload.get(name, {}).get("configured")
@@ -266,7 +286,13 @@ class CatalogService:
             general_cleared = {
                 "AE_API_KEY": (not state.assetexplorer_credential_id
                                and bool(base_revision.catalog_payload.get(
-                                   "general_credentials", {}).get("AE_API_KEY")))}
+                                   "general_credentials", {}).get("AE_API_KEY"))),
+                "VCENTER_USER": (not state.vcenter_credential_id
+                                 and bool(base_revision.catalog_payload.get(
+                                     "general_credentials", {}).get("VCENTER_USER"))),
+                "VCENTER_PASS": (not state.vcenter_credential_id
+                                 and bool(base_revision.catalog_payload.get(
+                                     "general_credentials", {}).get("VCENTER_PASS")))}
         values = self.catalog_values(base_revision.payload if base_revision else {})
         # Current catalog membership is authoritative for collector presence; an old revision
         # must not keep a deleted or disabled family configured through inherited metadata.
@@ -274,12 +300,18 @@ class CatalogService:
         state = self.state()
         values["NETBOX_TOKEN"] = state.netbox_credential_id is not None
         values["AE_API_KEY"] = state.assetexplorer_credential_id is not None
+        values["VCENTER_USER"] = state.vcenter_credential_id is not None
+        values["VCENTER_PASS"] = state.vcenter_credential_id is not None
         if not values["AE_API_KEY"] and "AE_API_KEY" not in references:
             # AssetExplorer URL and key are an atomic optional integration pair.
             values["AE_URL"] = ""
         values.update({name: True for name in references})
         if general_cleared.get("AE_API_KEY"):
             values["AE_API_KEY"] = False
+        if general_cleared.get("VCENTER_USER"):
+            values["VCENTER_USER"] = False
+        if general_cleared.get("VCENTER_PASS"):
+            values["VCENTER_PASS"] = False
         with transaction.atomic():
             return ConfigurationService().save(
                 values, actor, base_revision, source="catalog", secret_versions=references,

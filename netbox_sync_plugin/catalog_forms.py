@@ -104,6 +104,8 @@ class GeneralCredentialsForm(forms.Form):
                                                queryset=SyncCredential.objects.none())
     assetexplorer_credential = UUIDModelChoiceField(label="AssetExplorer API key", required=False,
                                                      queryset=SyncCredential.objects.none())
+    vcenter_credential = UUIDModelChoiceField(label="vCenter credential", required=False,
+                                              queryset=SyncCredential.objects.none())
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -111,10 +113,13 @@ class GeneralCredentialsForm(forms.Form):
             kind="api_token", current_version__isnull=False)
         self.fields["assetexplorer_credential"].queryset = SyncCredential.objects.filter(
             kind="api_key", current_version__isnull=False)
+        self.fields["vcenter_credential"].queryset = SyncCredential.objects.filter(
+            kind="username_password", current_version__isnull=False)
         from .catalog import CatalogService
         state = CatalogService.state()
         self.initial.update(netbox_credential=state.netbox_credential,
-                            assetexplorer_credential=state.assetexplorer_credential)
+                            assetexplorer_credential=state.assetexplorer_credential,
+                            vcenter_credential=state.vcenter_credential)
 
 
 class AddressRowForm(forms.Form):

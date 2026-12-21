@@ -1,4 +1,4 @@
-"""Tests for sync_single_device UniFi AP handling.
+"""Tests for single_device UniFi AP handling.
 
 Contract:
 - The UniFi single-device path must sync APs (ensure_ap_device per AP),
@@ -7,7 +7,7 @@ Contract:
 """
 import pytest
 
-import sync_single_device as ssd
+import netbox_sync.single_device as ssd
 
 
 def test_families_includes_unifi():

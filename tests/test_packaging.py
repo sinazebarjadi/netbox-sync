@@ -74,7 +74,7 @@ def test_wheel_declares_only_intended_console_scripts(artifacts):
     entry_name = next(name for name in names if name.endswith(".dist-info/entry_points.txt"))
     with zipfile.ZipFile(wheel_path) as archive:
         entries = archive.read(entry_name).decode("utf-8")
-    assert "netbox-sync = netbox_sync.pipeline:main" in entries
+    assert "netbox-sync =" not in entries
     assert "netbox-sync-mcp = netbox_sync_mcp.server:main" in entries
 
 

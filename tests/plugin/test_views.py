@@ -166,3 +166,67 @@ def test_current_health_requires_device_permission_and_restricts_queryset(monkey
     monkeypatch.setattr(views.InventoryHealth, "from_queryset", lambda records: "restricted-health")
     assert views.current_health(request) == "restricted-health"
     assert records == [(request.user, "view")]
+
+
+def test_run_supports_discovery_and_assetexplorer_modes(monkeypatch):
+    notifications = []
+    monkeypatch.setattr(views, "_notify", lambda request, level, text: notifications.append(text))
+    calls = []
+    monkeypatch.setattr(
+        views, "SyncService",
+        lambda: SimpleNamespace(enqueue=lambda **kw: calls.append(kw) or SimpleNamespace(
+            pk=9, status="queued", newly_enqueued=True)),
+    )
+    view = views.RunSyncView()
+    for mode in ("discovery", "assetexplorer"):
+        view.request = RequestFactory().post("/plugins/netbox-sync/run/", {"confirm": "yes", "mode": mode})
+        view.request.user = User("netbox_sync_plugin.run_syncrun")
+        response = view.post(view.request)
+        assert response.status_code == 302
+    assert calls[0]["stage"] == "discovery" and calls[0]["include_assetexplorer"] is False
+    assert calls[1]["stage"] == "assetexplorer" and calls[1]["include_assetexplorer"] is True
+
+
+def test_single_device_view_requires_permission_post_and_valid_ipv4(monkeypatch):
+    from django.core.exceptions import ValidationError
+    view = views.SyncSingleDeviceView()
+    assert view.get_required_permission() == "netbox_sync_plugin.run_syncrun"
+    assert not hasattr(view, "get")
+
+    notifications = []
+    monkeypatch.setattr(views, "_notify", lambda request, level, text: notifications.append(text))
+    calls = []
+
+    def fake_enqueue(**kw):
+        calls.append(kw)
+        if kw["target_ip"] == "not-an-ip":
+            raise ValidationError("Enter a valid IPv4 address for single-device synchronization.")
+        return SimpleNamespace(pk=11, status="queued", newly_enqueued=True)
+
+    monkeypatch.setattr(views, "SyncService", lambda: SimpleNamespace(enqueue=fake_enqueue))
+
+    view.request = RequestFactory().post("/plugins/netbox-sync/sync-device/", {
+        "confirm": "yes", "ip": "not-an-ip", "family": "cisco",
+    })
+    view.request.user = User("netbox_sync_plugin.run_syncrun")
+    assert view.post(view.request).status_code == 302
+    assert "Enter a valid IPv4 address" in notifications[-1]
+
+    view.request = RequestFactory().post("/plugins/netbox-sync/sync-device/", {
+        "confirm": "yes", "ip": "192.0.2.15", "family": "fortiweb",
+    })
+    view.request.user = User("netbox_sync_plugin.run_syncrun")
+    assert view.post(view.request).status_code == 302
+    assert calls[-1]["stage"] == "single_device"
+    assert calls[-1]["target_ip"] == "192.0.2.15"
+    assert calls[-1]["target_family"] == "fortiweb"
+
+
+def test_operations_template_includes_mode_selector_and_single_device_panel():
+    from pathlib import Path
+    template = Path("netbox_sync_plugin/templates/netbox_sync_plugin/operations.html").read_text(encoding="utf-8")
+    assert 'name="mode"' in template
+    assert 'value="assetexplorer"' in template
+    assert 'value="discovery"' in template
+    assert 'name="ip"' in template
+    assert 'name="family"' in template

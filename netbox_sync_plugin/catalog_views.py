@@ -104,6 +104,8 @@ class CatalogListView(SuperuserRequiredMixin, TemplateView):
             return "NetBox settings"
         if state and state.assetexplorer_credential_id == credential.pk:
             return "AssetExplorer settings"
+        if state and state.vcenter_credential_id == credential.pk:
+            return "vCenter settings"
         if credential.name in ("NETBOX_TOKEN", "AE_API_KEY"):
             return "Legacy configuration"
         return "Not currently used"
@@ -284,7 +286,8 @@ class GeneralCredentialsView(CatalogFormView):
         state = CatalogService.state()
         state.netbox_credential = form.cleaned_data["netbox_credential"]
         state.assetexplorer_credential = form.cleaned_data["assetexplorer_credential"]
-        state.save(update_fields=("netbox_credential", "assetexplorer_credential"))
+        state.vcenter_credential = form.cleaned_data["vcenter_credential"]
+        state.save(update_fields=("netbox_credential", "assetexplorer_credential", "vcenter_credential"))
         self.save_revision()
 
 
@@ -398,10 +401,10 @@ class CatalogDeleteView(SuperuserRequiredMixin, View):
         try:
             with transaction.atomic():
                 if isinstance(obj, SyncCredential):
-                    if obj.collector_profiles.exists() or SyncConfigurationState.objects.filter(
-                            key="default").filter(**{
-                                "netbox_credential": obj}) or SyncConfigurationState.objects.filter(
-                                key="default", assetexplorer_credential=obj).exists():
+                    if (obj.collector_profiles.exists()
+                            or SyncConfigurationState.objects.filter(key="default", netbox_credential=obj).exists()
+                            or SyncConfigurationState.objects.filter(key="default", assetexplorer_credential=obj).exists()
+                            or SyncConfigurationState.objects.filter(key="default", vcenter_credential=obj).exists()):
                         raise ProtectedError("Credential is in use", [obj])
                     if obj.versions.exists():
                         messages.error(request, "Legacy or versioned credentials are retained for history and cannot be deleted.")

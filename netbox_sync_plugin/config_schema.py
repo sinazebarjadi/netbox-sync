@@ -74,6 +74,12 @@ def _build_specs():
         _spec("POWER_FEED_MAX_UTIL", "Power", "int", 80, minimum=1, maximum=100),
         _spec("POWER_DEFAULT_WATTS", "Power", "int", 100, minimum=0, maximum=100000),
         _spec("POWER_DEFAULT_WATTS_JSON", "Power", "power-map", None),
+        _spec("VCENTERS", "Virtualization", "vcenter-map", [],
+              help_text="Comma-separated name=host pairs (e.g. hq=vcenter-hq.example.com). Leave blank to disable vCenter sync."),
+        _spec("VCENTER_SYNC_ENABLED", "Virtualization", "bool", True),
+        _spec("HOST_CABLING_ENABLED", "Virtualization", "bool", True),
+        _spec("HOST_ETHERNET_ENABLED", "Virtualization", "bool", True),
+        _spec("HOST_ILO_ENABLED", "Virtualization", "bool", True),
     ]
     families = (
         ("redfish", "Redfish", "BMC_RANGES", ["192.0.2.0/27", "198.51.100.0/27"], "REDFISH", 443),
@@ -98,6 +104,8 @@ def _build_specs():
         _spec("FORTIGATE_SSH_PORT", "FortiGate", "port", 22, family="fortigate"),
         _spec("AE_API_KEY", "AssetExplorer", "secret"),
         _spec("NETBOX_TOKEN", "NetBox", "secret", required=True),
+        _spec("VCENTER_USER", "Virtualization", "secret"),
+        _spec("VCENTER_PASS", "Virtualization", "secret"),
     ])
     return {spec.name: spec for spec in specs}
 
@@ -177,6 +185,27 @@ def _power_map(value):
     return {str(key).strip().lower(): value for key, value in data.items()}
 
 
+def _vcenter_map(value):
+    if isinstance(value, str):
+        result = []
+        for row in _split(value):
+            if "=" not in row:
+                raise ValueError("Each vCenter entry requires name=host.")
+            name, host = (part.strip() for part in row.split("=", 1))
+            result.append([name, host])
+        return result
+    if value is None or value == "":
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("vCenter entries must be a list.")
+    result = []
+    for row in value:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise ValueError("Each vCenter entry requires a name and host.")
+        result.append([str(part).strip() for part in row])
+    return result
+
+
 def _from_environment(spec, environ):
     if spec.kind == "secret":
         return environ.get(spec.name)
@@ -197,6 +226,8 @@ def _from_environment(spec, environ):
         return _ha_map(raw)
     if spec.kind == "power-map":
         return _power_map(raw)
+    if spec.kind == "vcenter-map":
+        return _vcenter_map(raw) if raw else []
     if spec.kind in ("url", "string"):
         return str(raw).strip()
     if spec.kind == "choice":
@@ -240,6 +271,8 @@ def normalize(values):
                 normalized[name] = _ha_map(raw)
             elif spec.kind == "power-map":
                 normalized[name] = _power_map(raw)
+            elif spec.kind == "vcenter-map":
+                normalized[name] = _vcenter_map(raw)
             elif spec.kind == "choice":
                 normalized[name] = str(raw).strip().upper() if name == "LOG_LEVEL" else str(raw).strip().lower()
             else:
@@ -317,6 +350,23 @@ def _validate_power(value):
     return result
 
 
+def _validate_vcenters(value):
+    rows = _vcenter_map(value)
+    seen = set()
+    for name, host in rows:
+        if not name or not host:
+            raise ValueError("vCenter name and host cannot be blank.")
+        if any(ch in name or ch in host for ch in (",", "=")) or any(ch.isspace() for ch in host):
+            raise ValueError("vCenter entries cannot contain spaces, commas, or extra '='.")
+        if "://" in host or "@" in host or "/" in host or "?" in host or "#" in host:
+            raise ValueError("vCenter host must be a bare hostname or IP address.")
+        key = name.lower()
+        if key in seen:
+            raise ValueError("Duplicate vCenter names are not allowed.")
+        seen.add(key)
+    return rows
+
+
 def _normalize_valid(spec, value):
     if spec.kind == "cidr-list":
         rows = [str(item).strip() for item in (_split(value) if isinstance(value, str) else value)]
@@ -331,6 +381,8 @@ def _normalize_valid(spec, value):
         return _validate_ha(value)
     if spec.kind == "power-map":
         return _validate_power(value)
+    if spec.kind == "vcenter-map":
+        return _validate_vcenters(value)
     if spec.kind == "bool":
         return _boolean(value)
     if spec.kind in ("int", "port"):
@@ -391,6 +443,10 @@ def validate(values, configured_secrets):
         errors["AE_API_KEY"] = ["AssetExplorer URL and API key must be configured together."]
     if "AE_API_KEY" in supplied and not ae_url:
         errors["AE_URL"] = ["Configure an AssetExplorer URL when its API key is present."]
+    if normalized.get("VCENTERS") and normalized.get("VCENTER_SYNC_ENABLED", True):
+        for name in ("VCENTER_USER", "VCENTER_PASS"):
+            if name not in supplied:
+                errors[name] = ["Configure vCenter credentials or disable vCenter sync."]
     return errors
 
 
@@ -420,6 +476,8 @@ def to_environment(values, secrets):
             environment[name] = ",".join(f"{key}:{site}" for key, site in value)
         elif spec.kind == "ha-map":
             environment[name] = ";".join(f"{vip}:{primary},{secondary}" for vip, primary, secondary in value)
+        elif spec.kind == "vcenter-map":
+            environment[name] = ",".join(f"{vname}={vhost}" for vname, vhost in value)
         else:
             environment[name] = str(value)
     secret_names = set()

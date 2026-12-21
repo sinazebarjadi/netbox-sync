@@ -32,8 +32,9 @@ class SyncService:
 
     @staticmethod
     def CancellationPredicate(run):
-        requested = SyncRun.objects.filter(pk=run.pk, stage="pipeline").values_list(
-            "cancellation_requested_at", flat=True).first()
+        requested = SyncRun.objects.filter(
+            pk=run.pk, stage__in=("pipeline", "discovery", "assetexplorer", "single_device")
+        ).values_list("cancellation_requested_at", flat=True).first()
         return requested is not None
 
     def _job_runner(self):
@@ -43,7 +44,7 @@ class SyncService:
         return self.job_runner
 
     def has_active_run(self):
-        return SyncRun.objects.filter(stage="pipeline").filter(
+        return SyncRun.objects.filter(stage__in=("pipeline", "discovery", "assetexplorer", "single_device")).filter(
             models.Q(status__in=("queued", "running")) |
             models.Q(status="cancelled", finished_at__isnull=True,
                      cancellation_requested_at__isnull=False)).first()
@@ -57,7 +58,8 @@ class SyncService:
             return None
         with _scheduling_lock(), transaction.atomic():
             selected = SyncRun.objects.select_for_update().filter(
-                pk=run_id, stage="pipeline").first()
+                pk=run_id, stage__in=("pipeline", "discovery", "assetexplorer", "single_device")
+            ).first()
             if selected is None:
                 return None
             if selected.status not in ("queued", "running"):
@@ -101,7 +103,35 @@ class SyncService:
         return selected
 
     def enqueue(self, *, trigger="manual", requester=None, include_assetexplorer=True,
-                allow_cancelled=False):
+                allow_cancelled=False, stage="pipeline", target_ip="", target_family=""):
+        from ipaddress import ip_address
+        from .constants import SINGLE_DEVICE_FAMILIES, STAGE_CHOICES
+        allowed_stages = {key for key, _ in STAGE_CHOICES}
+        if stage not in allowed_stages:
+            raise ValidationError("Unsupported synchronization mode.")
+        if stage == "single_device":
+            try:
+                parsed = ip_address(str(target_ip).strip())
+                if parsed.version != 4:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValidationError("Enter a valid IPv4 address for single-device synchronization.") from None
+            target_ip = str(parsed)
+            allowed_families = {key for key, _ in SINGLE_DEVICE_FAMILIES}
+            if target_family not in allowed_families:
+                raise ValidationError("Select a supported device family.")
+            include_assetexplorer = False
+        elif stage == "discovery":
+            include_assetexplorer = False
+            target_ip = ""
+            target_family = ""
+        elif stage == "assetexplorer":
+            include_assetexplorer = True
+            target_ip = ""
+            target_family = ""
+        else:
+            target_ip = ""
+            target_family = ""
         run = None
         try:
             # NetBox uses this advisory lock for recurrence reconciliation. Use
@@ -121,16 +151,32 @@ class SyncService:
                         return existing
                     state = self.get_state()
                     from .configuration import ConfigurationService
-                    run = SyncRun.objects.create(
+                    create_kwargs = dict(
                         trigger=trigger, requester=requester,
                         configuration_revision=ConfigurationService().current(),
-                        assetexplorer_state="pending" if include_assetexplorer else "skipped")
+                        assetexplorer_state="pending" if include_assetexplorer else "skipped",
+                    )
+                    if stage != "pipeline":
+                        create_kwargs["stage"] = stage
+                    if target_ip:
+                        create_kwargs["target_ip"] = target_ip
+                    if target_family:
+                        create_kwargs["target_family"] = target_family
+                    run = SyncRun.objects.create(**create_kwargs)
                     # enqueue_once() may return a future recurring job. Manual
                     # work always creates its own immediate RQ job/history row.
-                    job = self._job_runner().enqueue(
+                    enqueue_kwargs = dict(
                         instance=state, user=requester, queue_name=QUEUE_NAME,
                         job_timeout=self.worker_timeout,
-                        include_assetexplorer=include_assetexplorer)
+                        include_assetexplorer=include_assetexplorer,
+                    )
+                    if stage != "pipeline":
+                        enqueue_kwargs["mode"] = stage
+                    if target_ip:
+                        enqueue_kwargs["target_ip"] = target_ip
+                    if target_family:
+                        enqueue_kwargs["target_family"] = target_family
+                    job = self._job_runner().enqueue(**enqueue_kwargs)
                     run.job = job
                     run.save(update_fields=("job",))
         except Exception as exc:
@@ -255,17 +301,29 @@ class SyncService:
         except Exception:
             lock.release()
             raise
-        result = self.run_subprocess(lock=lock, run_id=run.pk,
-                                     log_callback=self._job_logger(run.job, redact=redact),
-                                     heartbeat_callback=self.heartbeat,
-                                     timeout=self.worker_timeout,
-                                     environment_overrides=environment,
-                                     redaction_values=getattr(redact, "redaction_values", ()),
-                                     cancellation_callback=lambda: self.CancellationPredicate(run),
-                                     result_callback=lambda outcome: (
-                                         self.persist_result(run, outcome)
-                                         if outcome is not None else None),
-                                     include_assetexplorer=run.assetexplorer_state != "skipped")
+        subprocess_kwargs = dict(
+            lock=lock, run_id=run.pk,
+            log_callback=self._job_logger(run.job, redact=redact),
+            heartbeat_callback=self.heartbeat,
+            timeout=self.worker_timeout,
+            environment_overrides=environment,
+            redaction_values=getattr(redact, "redaction_values", ()),
+            cancellation_callback=lambda: self.CancellationPredicate(run),
+            result_callback=lambda outcome: (
+                self.persist_result(run, outcome)
+                if outcome is not None else None),
+            include_assetexplorer=run.assetexplorer_state != "skipped",
+        )
+        mode = getattr(run, "stage", "pipeline")
+        if mode and mode != "pipeline":
+            subprocess_kwargs["mode"] = mode
+        target_ip = getattr(run, "target_ip", "")
+        if target_ip:
+            subprocess_kwargs["target_ip"] = target_ip
+        target_family = getattr(run, "target_family", "")
+        if target_family:
+            subprocess_kwargs["target_family"] = target_family
+        result = self.run_subprocess(**subprocess_kwargs)
         # Test doubles and legacy integrations may not use the worker callback.
         if run.status not in ("succeeded", "partial", "failed", "cancelled"):
             self.persist_result(run, result)
@@ -284,12 +342,28 @@ class SyncService:
                                          clean, (), None))
         return write
 
-    def create_cli_run(self, include_assetexplorer=True):
-        return SyncRun.objects.create(
-            trigger="cli", assetexplorer_state="pending" if include_assetexplorer else "skipped")
+    def create_cli_run(self, include_assetexplorer=True, stage="pipeline",
+                       target_ip="", target_family=""):
+        kwargs = dict(
+            trigger="cli",
+            assetexplorer_state="pending" if include_assetexplorer else "skipped",
+        )
+        if stage != "pipeline":
+            kwargs["stage"] = stage
+        if target_ip:
+            kwargs["target_ip"] = target_ip
+        if target_family:
+            kwargs["target_family"] = target_family
+        return SyncRun.objects.create(**kwargs)
 
-    def execute_cli(self, *, include_assetexplorer=True, lock_timeout=0):
-        run = self.create_cli_run(include_assetexplorer)
+    def execute_cli(self, *, include_assetexplorer=True, lock_timeout=0,
+                    stage="pipeline", target_ip="", target_family=""):
+        if stage == "pipeline" and not target_ip and not target_family:
+            run = self.create_cli_run(include_assetexplorer)
+        else:
+            run = self.create_cli_run(
+                include_assetexplorer, stage=stage,
+                target_ip=target_ip, target_family=target_family)
         return self.execute(run, lock_timeout=lock_timeout)
 
     def cleanup(self, limit):

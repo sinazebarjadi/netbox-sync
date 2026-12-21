@@ -42,6 +42,8 @@ class SyncRun(models.Model):
     requester = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
                                   on_delete=models.SET_NULL, related_name="+")
     stage = models.CharField(max_length=20, choices=STAGE_CHOICES, default="pipeline")
+    target_ip = models.CharField(max_length=64, blank=True)
+    target_family = models.CharField(max_length=32, blank=True)
     trigger = models.CharField(max_length=20, choices=TRIGGER_CHOICES)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="queued")
     queued_at = models.DateTimeField(default=timezone.now)

@@ -122,23 +122,20 @@ Grant `netbox_sync_plugin.cancel_syncrun` independently to allow a confirmed, CS
 
 If rotation fails, keep the full old-plus-new map and active configuration stable, verify the secret store, and retry after correcting deployment configuration. If a required old key has been lost, restoring its exact backup is the only way to retain existing values; otherwise explicitly replace all required credentials through the superuser credential form. Do not fall back silently to environment credentials.
 
-## Legacy CLI compatibility and cutover
+## Retired standalone CLI and NetBox execution modes
 
-The existing workflows remain available:
+The standalone CLI wrappers (`sync_all_to_netbox.py`, `sync_assetexplorer.py`, `sync_daily_redis.py`, `sync_single_device.py`, `run_daily_sync.sh`, `wipe_all_devices.py`, `netbox_sync/main.py`, and the `netbox-sync` console script) have been retired. All synchronization capabilities live inside `netbox_sync_plugin` and execute in isolated worker subprocesses under the shared Redis execution lock:
 
-```bash
-python sync_all_to_netbox.py
-python sync_assetexplorer.py
-python sync_single_device.py
-./run_daily_sync.sh
-netbox-sync
-```
-
-The direct legacy scripts retain their local file-lock behavior by default. Set `NETBOX_SYNC_LOCK_FILE` to a writable path when the installed package directory is read-only; if unset, the original package-adjacent lock path remains unchanged. File locks alone are suitable only when no worker or cross-process shared-lock overlap is possible.
-
-For a controlled shared-worker cutover, explicitly set `SYNC_LOCK_BACKEND=redis` and provide `SYNC_REDIS_URL` in the protected server-side environment. Legacy full-sync, AssetExplorer, single-device, and ordered daily workflows then use the shared Redis ownership lock and fail closed when Redis is unavailable. The daily Redis wrapper holds one outer lock around the ordered pipeline; child scripts use file mode to avoid recursive Redis acquisition. Never log the Redis URL.
-
-Do not run cron/systemd scheduling concurrently with NetBox scheduling unless both paths use the shared Redis lock. Validate the NetBox worker on the disposable instance first, then disable the old scheduler as a separate operator-controlled step. Keep the legacy commands as recovery workflows. Installation never disables an existing scheduler, wipes inventory, repairs collisions, or changes production devices automatically.
+- **Operations UI (`/plugins/netbox-sync/operations/`)**:
+  - Run **Full pipeline** (Discovery + AssetExplorer), **Discovery only**, or **AssetExplorer only**.
+  - Run **Single-device synchronization** for a targeted IPv4 address (auto-detect or explicit family, including `fortiweb` and `ftd` via FMC).
+  - Cancel queued or running jobs gracefully without rolling back already-reconciled inventory.
+- **Control Center (`/plugins/netbox-sync/settings/...` and `/plugins/netbox-sync/tests/`)**:
+  - Object-based catalogs for reusable credentials (including vCenter), collector profiles, typed mappings (site keywords, site networks, Ruckus HA groups, default roles, power overrides), and General Settings (including `VCENTERS`, `VCENTER_SYNC_ENABLED`, `HOST_CABLING_ENABLED`, `HOST_ETHERNET_ENABLED`, and `HOST_ILO_ENABLED`).
+  - Read-only worker connection tests for NetBox, AssetExplorer, vCenter, and all collector families.
+- **NetBox management command**:
+  - `python manage.py netbox_sync run [--skip-assetexplorer | --assetexplorer-only | --device-ip <ip> --device-type <family>]`
+  - `python manage.py netbox_sync schedule | cleanup | rotate-credentials`
 
 Production cutover requires separate approval, a backup, and a rollback plan. No production deployment is implied by installing or testing this distribution.
 

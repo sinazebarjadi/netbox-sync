@@ -18,10 +18,10 @@ dependencies = [
     "netmiko>=4.3.0",
     "cryptography>=42",
     "mcp<2",
+    "pyVmomi>=9.0",
 ]
 
 [project.scripts]
-netbox-sync = "netbox_sync.pipeline:main"
 netbox-sync-mcp = "netbox_sync_mcp.server:main"
 
 [tool.setuptools.packages.find]

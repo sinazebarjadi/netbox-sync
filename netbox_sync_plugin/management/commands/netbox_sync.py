@@ -11,8 +11,11 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         subparsers = parser.add_subparsers(dest="action", required=True)
-        run = subparsers.add_parser("run", help="Run discovery then AssetExplorer")
+        run = subparsers.add_parser("run", help="Run synchronization from NetBox")
         run.add_argument("--skip-assetexplorer", action="store_true")
+        run.add_argument("--assetexplorer-only", action="store_true")
+        run.add_argument("--device-ip", default="")
+        run.add_argument("--device-type", default="")
         run.add_argument("--lock-timeout", type=int, default=0,
                          help="Seconds to wait for shared ownership (default: fail immediately)")
         subparsers.add_parser("schedule", help="Install or update the native recurring job")
@@ -43,8 +46,18 @@ class Command(BaseCommand):
             service.cleanup(state.retention_runs)
             self.stdout.write(self.style.SUCCESS("Synchronization history cleanup completed"))
             return
-        result = service.execute_cli(include_assetexplorer=not options["skip_assetexplorer"],
-                                     lock_timeout=options["lock_timeout"])
+        if options["device_ip"]:
+            result = service.execute_cli(
+                include_assetexplorer=False, lock_timeout=options["lock_timeout"],
+                stage="single_device", target_ip=options["device_ip"],
+                target_family=options["device_type"])
+        elif options["assetexplorer_only"]:
+            result = service.execute_cli(
+                include_assetexplorer=True, lock_timeout=options["lock_timeout"],
+                stage="assetexplorer")
+        else:
+            result = service.execute_cli(include_assetexplorer=not options["skip_assetexplorer"],
+                                         lock_timeout=options["lock_timeout"])
         self.stdout.write(result.summary or f"Synchronization {result.status}")
         if not result.succeeded:
             raise SystemExit(1)

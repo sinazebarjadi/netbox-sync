@@ -33,6 +33,14 @@
 .sync-subtitle, .sync-small { color: var(--sync-muted); font-size: 13px; }
 .sync-subtitle { margin-top: 3px !important; font-size: 15px; }
 .sync-banner-main > span, .sync-worker-state > span, .sync-issue small { display: block; color: var(--sync-muted); font-size: 13px; margin-top: 3px; }
+.sync-run-form { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sync-run-select { min-height: 44px; padding: 8px 12px; border: 1px solid #bccbc1; border-radius: 9px; background: #e8efea; color: var(--sync-ink); }
+.sync-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); border: 0; }
+.sync-single-device { margin-top: 18px; }
+.sync-single-device-form { display: flex; align-items: end; gap: 14px; flex-wrap: wrap; padding: 16px 18px; }
+.sync-single-field { flex: 1 1 200px; }
+.sync-single-field label { display: block; margin-bottom: 5px; color: var(--sync-muted); font-size: 12px; }
+.sync-single-field input, .sync-single-field select { width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid #bccbc1; border-radius: 9px; background: #e8efea; color: var(--sync-ink); }
 .sync-run-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 17px; border: 1px solid #4e6598; border-radius: 9px; background: var(--sync-blue); color: #f5f7fa; font-weight: 650; white-space: nowrap; }
 .sync-run-button:hover { background: #4e669d; color: #fff; }
 .sync-run-button:focus-visible, .sync-operations a:focus-visible, .sync-operations select:focus-visible { outline: 3px solid #8799c0; outline-offset: 3px; }

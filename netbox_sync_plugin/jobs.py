@@ -73,15 +73,30 @@ class SyncPipelineJob(JobRunner):
                             schedule_at=scheduled, interval=job.interval,
                             queue_name=QUEUE_NAME, job_timeout=timeout, **kwargs)
 
-    def execute_run(self, include_assetexplorer=True):
+    def execute_run(self, include_assetexplorer=True, mode="pipeline", target_ip="", target_family=""):
         from .configuration import ConfigurationService
-        return SyncRun.objects.filter(job=self.job).first() or SyncRun.objects.create(
-            trigger="scheduled" if self.job.interval else "manual", job=self.job,
+        existing = SyncRun.objects.filter(job=self.job).first()
+        if existing is not None:
+            return existing
+        kwargs = dict(
+            trigger="scheduled" if self.job.interval else "manual",
+            job=self.job,
             configuration_revision=ConfigurationService().current(),
-            assetexplorer_state="pending" if include_assetexplorer else "skipped")
+            assetexplorer_state="pending" if include_assetexplorer else "skipped",
+        )
+        if mode != "pipeline":
+            kwargs["stage"] = mode
+        if target_ip:
+            kwargs["target_ip"] = target_ip
+        if target_family:
+            kwargs["target_family"] = target_family
+        return SyncRun.objects.create(**kwargs)
 
-    def run(self, *args, include_assetexplorer=True, **kwargs):
-        run = self.execute_run(include_assetexplorer=include_assetexplorer)
+    def run(self, *args, include_assetexplorer=True, mode="pipeline",
+            target_ip="", target_family="", **kwargs):
+        run = self.execute_run(
+            include_assetexplorer=include_assetexplorer,
+            mode=mode, target_ip=target_ip, target_family=target_family)
         try:
             result = self.service.execute(run)
         except KeyboardInterrupt:

@@ -51,7 +51,7 @@ class ConnectionTestView(SuperuserRequiredMixin, FormView):
             "revision", "requester").order_by("-created_at", "-pk")
         selected_target = self.request.GET.get("target", "")
         selected_status = self.request.GET.get("status", "")
-        if selected_target in {"netbox", "assetexplorer", "redfish", "storage", "san_switch",
+        if selected_target in {"netbox", "assetexplorer", "vcenter", "redfish", "storage", "san_switch",
                                "cisco", "fortigate", "ruckus", "hikvision", "dahua", "unv",
                                "fortiweb", "fmc", "unifi"}:
             checks = checks.filter(target=selected_target)

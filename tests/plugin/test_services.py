@@ -316,3 +316,56 @@ def test_schedule_error_is_bounded_and_sanitized():
     assert result is None
     assert "fake-schedule-secret" not in state.last_enqueue_error
     assert "[redacted]" in state.last_enqueue_error
+
+
+def test_enqueue_assetexplorer_and_single_device_modes(monkeypatch):
+    from django.core.exceptions import ValidationError
+    state = SimpleNamespace()
+    monkeypatch.setattr("netbox_sync_plugin.services.SyncState.objects.get_or_create",
+                        lambda key, defaults: (state, False))
+    created_runs = []
+
+    def fake_create(**kwargs):
+        run = SimpleNamespace(job=None, save=lambda **kw: None, **kwargs)
+        created_runs.append(run)
+        return run
+
+    monkeypatch.setattr("netbox_sync_plugin.services.SyncRun.objects.create", fake_create)
+    from netbox_sync_plugin.configuration import ConfigurationService
+    monkeypatch.setattr(ConfigurationService, "current", lambda self: None)
+    service = SyncService(job_runner=JobRunner)
+    monkeypatch.setattr(service, "has_active_run", lambda: None)
+
+    ae_run = service.enqueue(trigger="manual", stage="assetexplorer")
+    assert ae_run.stage == "assetexplorer"
+    assert JobRunner.calls[-1][1]["mode"] == "assetexplorer"
+
+    single_run = service.enqueue(trigger="manual", stage="single_device",
+                                 target_ip="192.0.2.25", target_family="cisco")
+    assert single_run.stage == "single_device"
+    assert single_run.target_ip == "192.0.2.25"
+    assert single_run.target_family == "cisco"
+    assert JobRunner.calls[-1][1]["mode"] == "single_device"
+    assert JobRunner.calls[-1][1]["target_ip"] == "192.0.2.25"
+    assert JobRunner.calls[-1][1]["target_family"] == "cisco"
+
+    with pytest.raises(ValidationError):
+        service.enqueue(trigger="manual", stage="single_device", target_ip="bad-ip")
+
+
+def test_execute_forwards_single_device_mode_and_target():
+    service = SyncService()
+    service.acquire_lock = lambda: object()
+    captured = {}
+    from netbox_sync.worker import WorkerResult
+    service.run_subprocess = lambda **kwargs: captured.update(kwargs) or WorkerResult("succeeded", True)
+    service.persist_result = lambda *args: None
+    run = SimpleNamespace(
+        pk=21, job=None, stage="single_device", target_ip="192.0.2.50",
+        target_family="fortiweb", assetexplorer_state="skipped",
+        status="queued", started_at=None, save=lambda **kwargs: None,
+    )
+    service.execute(run)
+    assert captured["mode"] == "single_device"
+    assert captured["target_ip"] == "192.0.2.50"
+    assert captured["target_family"] == "fortiweb"

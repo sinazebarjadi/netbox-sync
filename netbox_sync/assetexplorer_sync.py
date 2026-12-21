@@ -676,29 +676,3 @@ def _adopt_name_collision(api, rec, payload, orig_exc):
         log("ERROR", f"  name-collision adoption failed for "
                      f"{rec['name']}: {orig_exc}")
         return None
-
-
-def main():
-    try:
-        from netbox_sync.config import _validate_config
-        _validate_config()
-    except RuntimeError as exc:
-        log("ERROR", str(exc))
-        return 1
-    if not (os.getenv("AE_URL") and os.getenv("AE_API_KEY")):
-        log("ERROR", "AE_URL / AE_API_KEY not set — nothing to do.")
-        return 1
-    try:
-        if os.getenv("SYNC_LOCK_BACKEND", "file").lower() == "redis":
-            from netbox_sync.locking import configured_execution_lock
-            with configured_execution_lock():
-                sync_assetexplorer()
-        else:
-            sync_assetexplorer()
-    except KeyboardInterrupt:
-        log("INFO", "Aborted by user.")
-        return 130
-    except Exception:
-        import traceback; traceback.print_exc()
-        return 1
-    return 0

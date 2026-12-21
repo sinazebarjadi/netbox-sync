@@ -399,3 +399,31 @@ def test_hikvision_probe_qualifies_generic_devicename(monkeypatch):
     monkeypatch.setattr(hk, "is_port_open", lambda *a, **k: True)
     out = hk.probe_hikvision("10.31.20.2")
     assert out["hostname"] == "hikvision-10-31-20-2"
+
+
+def test_scanner_excludes_overlapping_ips_across_all_families(monkeypatch):
+    import netbox_sync.scanner as scanner
+
+    probed = []
+    for name in (
+        "BMC_RANGES", "STORAGE_RANGES", "SAN_RANGES", "CISCO_RANGES",
+        "FORTIGATE_RANGES",
+    ):
+        monkeypatch.setattr(scanner, name, [])
+    for name in (
+        "FORTIWEB_RANGES", "FMC_RANGES", "RUCKUS_RANGES", "UNIFI_RANGES",
+        "DAHUA_RANGES", "UNV_RANGES", "HIKVISION_RANGES",
+    ):
+        monkeypatch.setattr(scanner, name, ["192.0.2.1/32"])
+
+    monkeypatch.setattr(scanner, "probe_fortiweb", lambda ip: (probed.append(("fortiweb", ip)), {"ip": ip, "model": "FWB", "serial": "S1"})[1])
+    monkeypatch.setattr(scanner, "probe_ftd", lambda ip: (probed.append(("ftd", ip)), {"ip": ip})[1])
+    monkeypatch.setattr(scanner, "probe_ruckus", lambda ip: (probed.append(("ruckus", ip)), {"ip": ip, "model": "ZD", "serial": "S2"})[1])
+    monkeypatch.setattr(scanner, "probe_unifi", lambda ip: (probed.append(("unifi", ip)), {"ip": ip, "model": "UDM", "serial": "S3"})[1])
+    monkeypatch.setattr(scanner, "probe_dahua", lambda ip: (probed.append(("dahua", ip)), {"ip": ip, "model": "NVR", "serial": "S4"})[1])
+    monkeypatch.setattr(scanner, "probe_unv", lambda ip: (probed.append(("unv", ip)), {"ip": ip, "model": "UNV", "serial": "S5"})[1])
+    monkeypatch.setattr(scanner, "probe_hikvision", lambda ip: (probed.append(("hikvision", ip)), {"ip": ip, "model": "HIK", "serial": "S6"})[1])
+
+    found = scanner.scan_all()
+    assert probed == [("fortiweb", "192.0.2.1")]
+    assert len(found["fortiwebs"]) == 1

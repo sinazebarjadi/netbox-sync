@@ -122,6 +122,9 @@ class SyncConfigurationState(models.Model):
     assetexplorer_credential = models.ForeignKey(SyncCredential, null=True, blank=True,
                                                 on_delete=models.PROTECT,
                                                 related_name="assetexplorer_states")
+    vcenter_credential = models.ForeignKey(SyncCredential, null=True, blank=True,
+                                          on_delete=models.PROTECT,
+                                          related_name="vcenter_states")
     key = models.CharField(max_length=32, unique=True, default="default")
     current_revision = models.ForeignKey(SyncConfigurationRevision, null=True, blank=True,
                                         on_delete=models.PROTECT, related_name="+")

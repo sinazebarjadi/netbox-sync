@@ -97,11 +97,32 @@ def test_keyboard_interrupt_is_not_swallowed(monkeypatch):
         pipeline.run_pipeline()
 
 
-def test_main_only_legacy_entry_remains_successful(monkeypatch):
-    from netbox_sync import main as main_module
+def test_assetexplorer_only_mode_runs_assetexplorer_without_discovery(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pipeline, "run_sync", lambda: calls.append("main"))
+    monkeypatch.setattr(pipeline, "sync_assetexplorer", lambda: calls.append("assetexplorer"))
 
-    monkeypatch.setattr(main_module, "_validate_config", lambda: None)
-    monkeypatch.setattr(main_module, "_acquire_lock", lambda: True)
-    monkeypatch.setattr(main_module, "run_sync", lambda: None)
+    result = pipeline.run_pipeline(mode="assetexplorer")
 
-    assert main_module.main() == 0
+    assert calls == ["assetexplorer"]
+    assert result.main_succeeded is True
+    assert result.assetexplorer_state == "succeeded"
+    assert result.succeeded is True
+
+
+def test_single_device_mode_delegates_to_single_device(monkeypatch):
+    from netbox_sync import single_device
+    calls = []
+    monkeypatch.setattr(
+        single_device, "sync_single_device",
+        lambda ip, family=None, reporter=None: calls.append((ip, family)) or 0,
+    )
+
+    result = pipeline.run_pipeline(mode="single_device", target_ip="192.0.2.10", target_family="cisco")
+
+    assert calls == [("192.0.2.10", "cisco")]
+    assert result.succeeded is True
+
+
+def test_standalone_cli_without_worker_flag_is_retired():
+    assert pipeline.main([]) == 1

@@ -365,8 +365,16 @@ class ConfigurationService:
         return result
 
     @staticmethod
+    def _import_environ(environ):
+        normalized = dict(environ)
+        for name, spec in PUBLIC_SPECS.items():
+            if spec.kind == "cidr-list" and name not in normalized:
+                normalized[name] = ""
+        return normalized
+
+    @staticmethod
     def import_preview(environ):
-        values = from_environment(environ)
+        values = from_environment(ConfigurationService._import_environ(environ))
         return [{"name": name, "category": spec.category,
                  "configured": (bool(environ.get(name)) if name in SECRET_SPECS else
                                 values.get(name, spec.default) != spec.default)}
@@ -376,7 +384,7 @@ class ConfigurationService:
         if SyncConfigurationRevision.objects.exists():
             raise ConfigurationValidationError(
                 "Environment import is available only before the first managed revision.")
-        values = from_environment(environ)
+        values = from_environment(self._import_environ(environ))
         errors = validate(values, set(values) & SECRET_SPECS.keys())
         if errors:
             message = "Import validation failed: " + ", ".join(sorted(errors))

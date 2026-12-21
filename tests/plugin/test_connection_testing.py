@@ -6,9 +6,11 @@ from netbox_sync_plugin.testing import ConnectionProbe, TestOutcome, run_connect
 
 def test_registry_declares_all_supported_targets():
     assert set(ConnectionProbe.registry) == {
-        "netbox", "assetexplorer", "redfish", "storage", "san_switch", "cisco",
+        "netbox", "assetexplorer", "vcenter", "redfish", "storage", "san_switch", "cisco",
         "fortigate", "ruckus", "hikvision", "dahua", "unv", "fortiweb", "fmc", "unifi",
     }
+    assert run_connection_check("vcenter", [], {}) == TestOutcome(
+        "unsupported", "Connection check is not configured.")
 
 
 @pytest.mark.parametrize("target", (
