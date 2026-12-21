@@ -48,11 +48,32 @@ _PLATFORM_CACHE = {}
 # Datacenter-name -> NetBox site-name. NetBox site names differ from the
 # vCenter Datacenter label in a few cases; everything else falls back to the
 # generic resolve_site() (IP-range/hostname) -> SITE_UNKNOWN.
-_DC_SITE_MAP = {
-    "hq": "HQ", "nxp": "NXP", "sadeghiye": "Sadeghiyeh",
-    "molladsadra": "Mollasadra", "pardis": "Pardis", "sharif": "Sharif",
-    "afranet": "Afranet", "azadegan": "Azadegan",
+# Override with VCENTER_DC_SITE_MAP="dc1:Site1,dc2:Site2" in your .env so the
+# real site names never live in the repository.
+_DEFAULT_DC_SITE_MAP = {
+    "hq": "HQ",
 }
+_DC_SITE_MAP = dict(_DEFAULT_DC_SITE_MAP)
+
+
+def _load_dc_site_map():
+    """Parse VCENTER_DC_SITE_MAP ("dc:Site,...") over the built-in default."""
+    from netbox_sync.config import VCENTER_DC_SITE_MAP as raw
+    if not raw:
+        return dict(_DEFAULT_DC_SITE_MAP)
+    out = dict(_DEFAULT_DC_SITE_MAP)
+    for pair in str(raw).split(","):
+        pair = pair.strip()
+        if ":" not in pair:
+            continue
+        key, site = pair.split(":", 1)
+        key, site = key.strip().lower(), site.strip()
+        if key and site:
+            out[key] = site
+    return out
+
+
+_DC_SITE_MAP = _load_dc_site_map()
 
 
 def dc_to_site(dc_name):

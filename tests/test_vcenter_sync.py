@@ -105,15 +105,38 @@ def _vm(**over):
 
 
 # ── datacenter -> site mapping ────────────────────────────────────────────────
-def test_dc_to_site_known():
+def test_dc_to_site_known(monkeypatch):
+    """Site-name overrides come from VCENTER_DC_SITE_MAP (config), so real
+    site names never live in the repository."""
+    monkeypatch.setattr(vs, "_DC_SITE_MAP", {
+        "hq": "HQ", "siteg": "SiteG", "sited": "SiteD",
+        "sitec": "SiteC", "sitef": "SiteF", "sitee": "SiteE",
+        "sitea": "SiteA", "siteb": "SiteB",
+    })
     assert vs.dc_to_site("HQ-DC") == "HQ"
-    assert vs.dc_to_site("NXP-DC") == "NXP"
-    assert vs.dc_to_site("Sadeghiye-DC") == "Sadeghiyeh"
-    assert vs.dc_to_site("Molladsadra-DC") == "Mollasadra"
-    assert vs.dc_to_site("Pardis-DC") == "Pardis"
-    assert vs.dc_to_site("Sharif-DC") == "Sharif"
-    assert vs.dc_to_site("AfraNet-DC") == "Afranet"
-    assert vs.dc_to_site("Azadegan-DC") == "Azadegan"
+    assert vs.dc_to_site("SiteG-DC") == "SiteG"
+    assert vs.dc_to_site("SiteD-DC") == "SiteD"
+    assert vs.dc_to_site("SiteC-DC") == "SiteC"
+    assert vs.dc_to_site("SiteF-DC") == "SiteF"
+    assert vs.dc_to_site("SiteE-DC") == "SiteE"
+    assert vs.dc_to_site("SiteA-DC") == "SiteA"
+    assert vs.dc_to_site("SiteB-DC") == "SiteB"
+
+
+def test_dc_to_site_defaults_to_hq_only(monkeypatch):
+    """Without the env override the built-in map knows only the generic case."""
+    monkeypatch.setattr(vs, "_DC_SITE_MAP", dict(vs._DEFAULT_DC_SITE_MAP))
+    assert vs.dc_to_site("HQ-DC") == "HQ"
+    # an unknown datacenter falls through to its own label
+    assert vs.dc_to_site("SomeDC-DC") == "SomeDC"
+
+
+def test_dc_site_map_env_override(monkeypatch):
+    import netbox_sync.config as cfg
+    monkeypatch.setattr(cfg, "VCENTER_DC_SITE_MAP", "dc1:Alpha,dc2:Beta")
+    got = vs._load_dc_site_map()
+    assert got["dc1"] == "Alpha" and got["dc2"] == "Beta"
+    assert got["hq"] == "HQ"          # default retained
 
 
 # ── full VM sync into fake NetBox ─────────────────────────────────────────────

@@ -1481,7 +1481,7 @@ def _run_attachment_cabling_pass(collected, switch_by_ip):
     if not mac_map:
         return
     api = get_netbox()
-    # Switch device names: CDP hostnames are short ("Pardis-SW") while a stack
+    # Switch device names: CDP hostnames are short ("SiteF-SW") while a stack
     # is modelled as "<name>" + "<name>-M2" sharing one management IP. Resolve
     # the primary member (the one holding the interfaces) for every IP.
     for ip, info in list(switch_by_ip.items()):

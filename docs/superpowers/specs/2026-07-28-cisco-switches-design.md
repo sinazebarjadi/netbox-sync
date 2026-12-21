@@ -67,7 +67,7 @@ CISCO_RANGES ──► probe_cisco_switch(ip)      [ThreadPool, SCAN_WORKERS]
 **Parsers** (pure functions, fixture-tested):
 
 - `_parse_show_version` → hostname, model, serial, ios_version. Must accept both dialects:
-  - classic IOS: `Cisco IOS Software, ... Version 15.0(2)SE`, `Model number: WS-C2960X-48FPS-L`, `Processor board ID FOC12345678`, `<hostname> uptime is ...`
+  - classic IOS: `Cisco IOS Software, ... Version 15.0(2)SE`, `Model number: WS-C2960X-48FPS-L`, `Processor board ID FOC0000AAA3`, `<hostname> uptime is ...`
   - IOS-XE: `Cisco IOS Software [Fuji], ... Version 16.9.4`, `Model Number: C9300-48U`, `System Serial Number: XXX`
 - `_parse_show_inventory` → list of `{name, descr, pid, vid, sn}` from `NAME:/DESCR:/PID:/VID:/SN:` blocks. Role assignment:
   - name/descr contains "power supply" / starts `PS ` → role `PSU`

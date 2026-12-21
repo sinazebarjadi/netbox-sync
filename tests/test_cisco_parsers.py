@@ -20,10 +20,10 @@ Switch#   Role    Mac Address     Priority Version  State
 """
 
 SHOW_INVENTORY_STACK = """NAME: "c38xx Stack", DESCR: "c38xx Stack"
-PID: WS-C3850-24T-S    , VID: V07  , SN: FOC2148U0U9
+PID: WS-C3850-24T-S    , VID: V07  , SN: FOC0000TEST
 
 NAME: "Switch 1", DESCR: "WS-C3850-24T-S"
-PID: WS-C3850-24T-S    , VID: V07  , SN: FOC2148U0U9
+PID: WS-C3850-24T-S    , VID: V07  , SN: FOC0000TEST
 
 NAME: "Switch 1 - Power Supply A", DESCR: "Switch 1 - Power Supply A"
 PID: PWR-C1-350WAC     , VID: V01  , SN: ART2144FABT
@@ -56,7 +56,7 @@ def test_stack_members_joins_serials():
     stack = mod._stack_members(switch_rows, inv_rows)
     assert stack == [
         {"member": 1, "role": "Active", "mac": "247e.1269.0200",
-         "state": "Ready", "serial": "FOC2148U0U9"},
+         "state": "Ready", "serial": "FOC0000TEST"},
         {"member": 2, "role": "Standby", "mac": "247e.12e4.a300",
          "state": "Ready", "serial": "FCW2148F0RA"},
     ]
@@ -69,7 +69,7 @@ def test_stack_members_skips_members_without_serial():
                 if r.get("name") != "Switch 2"]
     stack = mod._stack_members(switch_rows, inv_rows)
     assert len(stack) == 1
-    assert stack[0]["serial"] == "FOC2148U0U9"
+    assert stack[0]["serial"] == "FOC0000TEST"
 
 
 SHOW_VERSION_IOSXE = """Cisco IOS Software [Fuji], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 16.9.4, RELEASE SOFTWARE (fc2)
@@ -94,7 +94,7 @@ SW2 uptime is 30 weeks, 2 days, 1 hour, 5 minutes
 System returned to ROM by power-on
 
 cisco WS-C2960X-48FPS-L (APM86XXX) processor (revision B0) with 524288K bytes of memory.
-Processor board ID FOC98765432
+Processor board ID FOC0000AAA4
 """
 
 
@@ -110,7 +110,7 @@ def test_parse_show_version_classic_ios():
     out = mod._parse_show_version(SHOW_VERSION_CLASSIC)
     assert out["hostname"] == "SW2"
     assert out["model"] == "WS-C2960X-48FPS-L"
-    assert out["serial"] == "FOC98765432"
+    assert out["serial"] == "FOC0000AAA4"
     assert out["ios_version"] == "15.2(2)E7"
 
 

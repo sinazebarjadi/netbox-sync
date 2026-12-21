@@ -203,7 +203,7 @@ SW2 uptime is 30 weeks, 2 days, 1 hour, 5 minutes
 System returned to ROM by power-on
 
 cisco WS-C2960X-48FPS-L (APM86XXX) processor (revision B0) with 524288K bytes of memory.
-Processor board ID FOC98765432
+Processor board ID FOC0000AAA4
 """
 
 
@@ -219,7 +219,7 @@ def test_parse_show_version_classic_ios():
     out = mod._parse_show_version(SHOW_VERSION_CLASSIC)
     assert out["hostname"] == "SW2"
     assert out["model"] == "WS-C2960X-48FPS-L"
-    assert out["serial"] == "FOC98765432"
+    assert out["serial"] == "FOC0000AAA4"
     assert out["ios_version"] == "15.2(2)E7"
 
 

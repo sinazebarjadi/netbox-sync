@@ -5,7 +5,7 @@
 ## Intent
 Physical ESXi servers are synced to NetBox (role `Server`) but have **no NIC interfaces and no cables** today. vCenter knows each host's physical NICs (`vmnic`, MAC) and FC HBAs (`vmhba`, port-WWN). We already read every Cisco switch's MAC table (camera cabling) and every Brocade SAN switch's nameserver (connected-device WWN in the FC interface description). Match host MACs/WWNs against those to cable each host to its ToR switch port and its SAN switch FC port.
 
-## Verified live (afra vCenter + prod NetBox)
+## Verified live (vCenter + prod NetBox)
 - `vmnic0/1/…` per host with MAC (e.g. `02:00:00:…`), driver, link speed.
 - `vmhba1/2/…` per host with `portWorldWideName` / `nodeWorldWideName` (16G FC).
 - SAN switch FC interface descriptions already contain `F-Port <wwn>` — a real host WWN matched an existing FC interface (`<san-sw-02> FC 10`). **FC matching confirmed end-to-end.**

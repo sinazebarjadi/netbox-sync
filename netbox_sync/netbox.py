@@ -223,7 +223,7 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
     else:
         payload = {
             # Store as a host route /32 (single IP). The BMC scan range
-            # (e.g. 10.168.19.32/27) is only for *discovery*, not the
+            # (e.g. 192.0.2.32/27) is only for *discovery*, not the
             # recorded address mask.
             "address": f"{ip}/32",
             "status": "active",
