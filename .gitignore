@@ -47,5 +47,24 @@ netbox_duplicate_audit_*.xlsx
 me_duplicate_asset_tags.xlsx
 me_set_venture.py
 
-
 cookies.txt
+
+# Runtime output that may contain real device data
+logs/
+*.log
+scratch/
+*.xlsx
+
+# Local environment overrides and secrets of any kind
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*_secret*
+secrets.*
+credentials.*
+*.kdbx

@@ -37,6 +37,31 @@ def test_mark_offline_already_offline_records_nothing(monkeypatch):
     assert rows == []
 
 
+def test_mark_offline_already_offline_pynetbox_record_records_nothing(monkeypatch):
+    """pynetbox returns status as a Record whose str() is 'Offline', not the
+    bare string 'offline'. Comparing the object to the string is always True,
+    which logged the same 'offline' row every night for an already-offline
+    device (repeated status rows in the change log)."""
+    rows = _capture(monkeypatch)
+
+    class StatusRecord:
+        """Mimics pynetbox.core.response.Record for a choice field: identity
+        comparison only, so `record != 'offline'` is True even when the
+        stored value IS offline (verified against NetBox 4.5 + pynetbox)."""
+        value = "offline"
+        def __str__(self):
+            return "Offline"
+        def __repr__(self):
+            return "Offline"
+
+    dev = SimpleNamespace(status=StatusRecord())
+    api = SimpleNamespace(dcim=SimpleNamespace(
+        devices=SimpleNamespace(update=lambda p: None, get=lambda **kw: dev)))
+    monkeypatch.setattr(nb, "get_netbox", lambda: api)
+    nb._mark_offline(5, "host-5", "redfish_enabled", "Server")
+    assert rows == []
+
+
 def test_unusable_ip_is_not_recorded(monkeypatch):
     rows = _capture(monkeypatch)
     api = SimpleNamespace()

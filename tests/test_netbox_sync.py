@@ -604,6 +604,40 @@ class _GLO:
         self.object_type = object_type
 
 
+def test_cdp_cable_leaves_host_cabling_cables_alone(monkeypatch):
+    """A cable owned by host_cabling ('netbox-sync: host mgmt ...', iLO) must
+    never be swept by the CDP reconciler: the two modules share the
+    'netbox-sync:' prefix but own different cable kinds. Sweeping it deletes
+    the cable, host_cabling recreates it next run, and every night logs a
+    fresh 'created' row — the change-log noise this guards against."""
+    import netbox_sync.collectors.cisco as cisco
+    ilo = FakeRecord(9, device_id=7,
+                     description="netbox-sync: host mgmt iLO <-> SW2 Gi1/0/9",
+                     a_terminations=[{"object_type": "dcim.interface", "object_id": 99}],
+                     b_terminations=[{"object_type": "dcim.interface", "object_id": 98}])
+    api = _cisco_cable_api([_LOCAL_IFACE], _PEER, [_PEER_IFACE], [ilo])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    cisco.sync_cdp_cables(7, [])   # CDP sees nothing on that port
+
+    assert api.dcim.cables.deleted_ids == []      # iLO cable preserved
+
+
+def test_cdp_cable_still_deletes_own_stale_cable(monkeypatch):
+    """CDP-owned cables must keep the delete-on-absence behaviour."""
+    import netbox_sync.collectors.cisco as cisco
+    stale = FakeRecord(9, device_id=7,
+                       description="netbox-sync: cdp Gi1/0/1 <-> SW2 Gi1/0/24",
+                       a_terminations=[{"object_type": "dcim.interface", "object_id": 11}],
+                       b_terminations=[{"object_type": "dcim.interface", "object_id": 55}])
+    api = _cisco_cable_api([_LOCAL_IFACE], _PEER, [_PEER_IFACE], [stale])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    cisco.sync_cdp_cables(7, [])
+
+    assert api.dcim.cables.deleted_ids == [9]
+
+
 def test_cable_iface_ids_handles_generic_objects():
     """pynetbox returns GenericListObject terminations, not dicts — the
     dedupe must parse them (this was the cable-flap root cause)."""
@@ -665,7 +699,7 @@ SYSINFO = """System Overview:
   Name= WLC-Controller_02
   IP Address= 172.31.2.201
   IPv6 Address= fc00::2
-  MAC Address= 38:45:3b:33:a9:40
+  MAC Address= 02:00:00:00:00:40
   Uptime= 39d 5h 56m
   Model= ZD1200
   Licensed APs= 48
@@ -678,14 +712,14 @@ def test_parse_sysinfo():
     import netbox_sync.collectors.ruckus as ruckus
     out = ruckus._parse_sysinfo(SYSINFO)
     assert out == {"name": "WLC-Controller_02", "ip": "172.31.2.201",
-                   "mac": "38:45:3b:33:a9:40", "model": "ZD1200",
+                   "mac": "02:00:00:00:00:40", "model": "ZD1200",
                    "serial": "352138000XXX", "version": "10.5.1.0 build 276"}
 
 
 AP_ALL = """AP:
   ID:
     1:
-      MAC Address= 70:47:77:1b:a3:80
+      MAC Address= 02:00:00:00:00:80
       Model= r550
       Approved= Yes
       Device Name= F13-AP-W
@@ -696,7 +730,7 @@ AP_ALL = """AP:
         Netmask= 255.255.255.0
         Gateway= 172.31.2.1
     2:
-      MAC Address= 70:47:77:1b:b0:11
+      MAC Address= 02:00:00:00:00:11
       Model= r350
       Approved= Yes
       Device Name= F11-AP-E
@@ -712,7 +746,7 @@ AP_ALL = """AP:
 def test_parse_ap_detail():
     import netbox_sync.collectors.ruckus as ruckus
     detail = ruckus._parse_ap_detail("""
-      MAC Address= 70:47:77:1b:a3:80
+      MAC Address= 02:00:00:00:00:80
       Model= r550
       Serial Number= 1234567890ABC
       Device Name= F13-AP-W
@@ -745,7 +779,7 @@ def test_parse_ap_all():
     import netbox_sync.collectors.ruckus as ruckus
     aps = ruckus._parse_ap_all(AP_ALL)
     assert len(aps) == 2
-    assert aps[0] == {"mac": "70:47:77:1b:a3:80", "model": "r550",
+    assert aps[0] == {"mac": "02:00:00:00:00:80", "model": "r550",
                       "name": "F13-AP-W", "group": "F13",
                       "ip": "172.31.2.214", "approved": True}
     assert aps[1]["model"] == "r350"
@@ -762,13 +796,13 @@ def test_unifi_ap_serial_derived_from_mac(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
 
-    ap = {"mac": "f4:e2:c6:13:da:0f", "model": "U7PG2", "name": "GF-AP",
+    ap = {"mac": "02:00:00:00:00:0f", "model": "U7PG2", "name": "GF-AP",
           "group": "GF", "ip": "10.0.0.1", "approved": True}
     nbx.ensure_ap_device(ap, "unifi-x", manufacturer="Ubiquiti")
-    assert devices_ep.created[0]["serial"] == "f4e2c613da0f"
+    assert devices_ep.created[0]["serial"] == "02000000000f"
 
     # Ruckus AP with a real serial keeps it
-    ap2 = {"mac": "70:47:77:1b:a3:80", "model": "r550", "name": "F13-AP-W",
+    ap2 = {"mac": "02:00:00:00:00:80", "model": "r550", "name": "F13-AP-W",
            "serial": "1234567890ABC"}
     nbx.ensure_ap_device(ap2, "ruckus-x")
     assert devices_ep.created[-1]["serial"] == "1234567890ABC"
@@ -784,14 +818,14 @@ def test_ensure_ap_device_creates_and_matches_by_mac(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
 
-    ap = {"mac": "70:47:77:1b:a3:80", "model": "r550", "name": "F13-AP-W",
-          "group": "F13", "ip": "172.31.2.214", "approved": True}
+    ap = {"mac": "02:00:00:00:00:80", "model": "r550", "name": "F13-AP-W",
+          "group": "F13", "ip": "10.31.2.214", "approved": True}
     dev_id = nbx.ensure_ap_device(ap, "WLC-Controller_02")
 
     payload = devices_ep.created[0]
     assert payload["name"] == "F13-AP-W"
     cf = payload["custom_fields"]
-    assert cf["wap_mac"] == "70:47:77:1b:a3:80"
+    assert cf["wap_mac"] == "02:00:00:00:00:80"
     assert cf["wap_group"] == "F13"
     assert cf["wap_wlc"] == "WLC-Controller_02"
     assert cf["wap_enabled"] is True
@@ -813,24 +847,24 @@ def test_ensure_ap_device_disambiguates_duplicate_names(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
 
-    ap1 = {"mac": "b4:fb:e4:c3:48:4b", "model": "U7PG2", "name": "F1",
-           "group": "Mollasadra", "ip": "192.168.236.17", "approved": True}
-    ap2 = {"mac": "b4:fb:e4:c3:55:68", "model": "U7PG2", "name": "F1",
-           "group": "Pardis", "ip": "192.168.236.18", "approved": True}
+    ap1 = {"mac": "02:00:00:00:00:4b", "model": "U7PG2", "name": "F1",
+           "group": "SiteB", "ip": "10.168.236.17", "approved": True}
+    ap2 = {"mac": "02:00:00:00:00:68", "model": "U7PG2", "name": "F1",
+           "group": "SiteD", "ip": "10.168.236.18", "approved": True}
     nbx.ensure_ap_device(ap1, "unifi-x", manufacturer="Ubiquiti")
     nbx.ensure_ap_device(ap2, "unifi-x", manufacturer="Ubiquiti")
-    assert [p["name"] for p in devices_ep.created] == ["F1", "F1 (5568)"]
+    assert [p["name"] for p in devices_ep.created] == ["F1", "F1 (0068)"]
 
     # repeat run: matched by wap_mac, suffixed name stays, nothing duplicated
     nbx.ensure_ap_device(ap2, "unifi-x", manufacturer="Ubiquiti")
     assert len(devices_ep.created) == 2
-    assert devices_ep.updated[-1]["name"] == "F1 (5568)"
+    assert devices_ep.updated[-1]["name"] == "F1 (0068)"
 
     # a third same-named AP never adopts the first's device via name+site
-    ap3 = {"mac": "b4:fb:e4:c3:99:99", "model": "U7PG2", "name": "F1",
-           "group": "Site-Uni", "ip": "192.168.236.19", "approved": True}
+    ap3 = {"mac": "02:00:00:00:00:99", "model": "U7PG2", "name": "F1",
+           "group": "Site-Uni", "ip": "10.168.236.19", "approved": True}
     nbx.ensure_ap_device(ap3, "unifi-x", manufacturer="Ubiquiti")
-    assert devices_ep.created[-1]["name"] == "F1 (9999)"
+    assert devices_ep.created[-1]["name"] == "F1 (0099)"
     assert devices_ep.created[-1]["custom_fields"]["wap_mac"] == ap3["mac"]
 
 
@@ -930,17 +964,17 @@ UNIFI_SITES = {"meta": {"rc": "ok"}, "data": [
 ]}
 
 UNIFI_DEVICES = {"meta": {"rc": "ok"}, "data": [
-    {"_id": "67a38c6a0cfd72475b8ec7f7", "mac": "f4:e2:c6:13:da:0f",
-     "name": "F5-GamingRoom", "model": "U7PG2", "serial": "F4E2C613DA0F",
-     "ip": "192.168.254.14", "version": "6.6.77.15402", "type": "uap",
+    {"_id": "67a38c6a0cfd72475b8ec7f7", "mac": "02:00:00:00:00:0f",
+     "name": "F5-GamingRoom", "model": "U7PG2", "serial": "02000000000F",
+     "ip": "10.168.254.14", "version": "6.6.77.15402", "type": "uap",
      "state": 0, "adopted": True, "uptime": None},
-    {"_id": "67fa51eb667d7102b6961a55", "mac": "b4:fb:e4:c3:48:4b",
-     "name": "F3-S", "model": "U7PG2", "serial": "B4FBE4C3484B",
-     "ip": "192.168.236.17", "version": "6.8.2.15592", "type": "uap",
+    {"_id": "67fa51eb667d7102b6961a55", "mac": "02:00:00:00:00:4b",
+     "name": "F3-S", "model": "U7PG2", "serial": "02000000004B",
+     "ip": "10.168.236.17", "version": "6.8.2.15592", "type": "uap",
      "state": 1, "adopted": True, "uptime": 954532},
-    {"_id": "6474dfd9ff7ccc11802fa6bb", "mac": "78:45:58:26:96:b4",
-     "name": "usw-mini", "model": "USW-MINI", "serial": "7845582696B4",
-     "ip": "172.31.2.253", "version": "6.6.77.15402", "type": "usw",
+    {"_id": "6474dfd9ff7ccc11802fa6bb", "mac": "02:00:00:00:00:b4",
+     "name": "usw-mini", "model": "USW-MINI", "serial": "0200000000B4",
+     "ip": "10.31.2.253", "version": "6.6.77.15402", "type": "usw",
      "state": 1, "adopted": True, "uptime": 1000},
 ]}
 
@@ -971,11 +1005,11 @@ def test_unifi_parse_sites_devices_wlans_networks():
     ]
     aps = unifi._parse_devices(UNIFI_DEVICES)
     assert aps == [
-        {"mac": "f4:e2:c6:13:da:0f", "model": "U7PG2", "name": "F5-GamingRoom",
-         "group": None, "ip": "192.168.254.14", "approved": True,
+        {"mac": "02:00:00:00:00:0f", "model": "U7PG2", "name": "F5-GamingRoom",
+         "group": None, "ip": "10.168.254.14", "approved": True,
          "firmware": "6.6.77.15402", "state": 0},
-        {"mac": "b4:fb:e4:c3:48:4b", "model": "U7PG2", "name": "F3-S",
-         "group": None, "ip": "192.168.236.17", "approved": True,
+        {"mac": "02:00:00:00:00:4b", "model": "U7PG2", "name": "F3-S",
+         "group": None, "ip": "10.168.236.17", "approved": True,
          "firmware": "6.8.2.15592", "state": 1},
     ]   # type usw filtered out; only uap
     wlans = unifi._parse_wlans(UNIFI_WLANS)
@@ -1010,7 +1044,7 @@ def test_ensure_ruckus_device_cluster_and_secondary_preserves(monkeypatch):
 
     vip_probe = {"ip": "172.31.2.202", "serial": "352138000XXX",
                  "model": "ZD1200", "hostname": "WLC-Controller_02",
-                 "reported_ip": "172.31.2.201", "mac": "38:45:3b:33:a9:40",
+                 "reported_ip": "10.31.2.201", "mac": "02:00:00:00:00:40",
                  "manufacturer": "Ruckus", "firmware": "10.5.1.0 build 276"}
     dev_id = nbx.ensure_ruckus_device(vip_probe, "vip", "172.31.2.202")
     payload = devices_ep.created[0]
@@ -1120,25 +1154,25 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
 
     stack = [
         {"member": 1, "role": "Active", "mac": "247e.1269.0200",
-         "state": "Ready", "serial": "FOC2148U0U9"},
+         "state": "Ready", "serial": "FOC0000TEST"},
         {"member": 2, "role": "Standby", "mac": "247e.12e4.a300",
          "state": "Ready", "serial": "FCW2148F0RA"},
     ]
     active_id = nbx.ensure_cisco_device({
-        "ip": "172.31.1.3", "serial": "FOC2148U0U9",
+        "ip": "172.31.1.3", "serial": "FOC0000TEST",
         "model": "WS-C3850-24T-S", "hostname": "sw-hq-1",
         "manufacturer": "Cisco", "firmware": "16.12.1"}, stack=stack)
 
     assert len(devices_ep.created) == 2
     by_serial = {p["serial"]: p for p in devices_ep.created}
-    assert set(by_serial) == {"FOC2148U0U9", "FCW2148F0RA"}
+    assert set(by_serial) == {"FOC0000TEST", "FCW2148F0RA"}
     # active keeps hostname; standby gets -M2
-    assert by_serial["FOC2148U0U9"]["name"] == "sw-hq-1"
+    assert by_serial["FOC0000TEST"]["name"] == "sw-hq-1"
     assert by_serial["FCW2148F0RA"]["name"] == "sw-hq-1-M2"
     # roles + member count + shared mgmt IP
-    assert by_serial["FOC2148U0U9"]["custom_fields"]["cisco_stack_role"] == "active"
+    assert by_serial["FOC0000TEST"]["custom_fields"]["cisco_stack_role"] == "active"
     assert by_serial["FCW2148F0RA"]["custom_fields"]["cisco_stack_role"] == "standby"
-    assert by_serial["FOC2148U0U9"]["custom_fields"]["cisco_stack_members"] == 2
+    assert by_serial["FOC0000TEST"]["custom_fields"]["cisco_stack_members"] == 2
     for p in devices_ep.created:
         assert p["custom_fields"]["cisco_ip"] == "172.31.1.3"
     # active via ensure_primary_ip, standby via shared
@@ -1146,7 +1180,7 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
     assert len(shared) == 1 and shared[0][1] == "172.31.1.3"
     # active id returned (interfaces/VLANs/cables attach there)
     assert active_id == next(p for p in devices_ep.items
-                             if getattr(p, "serial", None) == "FOC2148U0U9").id
+                             if getattr(p, "serial", None) == "FOC0000TEST").id
 
 
 def test_ensure_cisco_device_single_member_one_device(monkeypatch):
@@ -1159,11 +1193,11 @@ def test_ensure_cisco_device_single_member_one_device(monkeypatch):
     monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
 
     nbx.ensure_cisco_device({
-        "ip": "172.31.1.103", "serial": "JAE26480W8Q",
+        "ip": "10.31.1.103", "serial": "JAE0000TEST",
         "model": "C9200L-48T-4X", "hostname": "sw-single",
         "manufacturer": "Cisco", "firmware": "17.9.4"},
         stack=[{"member": 1, "role": "Active", "mac": "d009.c86a.fc80",
-                "state": "Ready", "serial": "JAE26480W8Q"}])
+                "state": "Ready", "serial": "JAE0000TEST"}])
 
     assert len(devices_ep.created) == 1
     assert "cisco_stack_role" not in devices_ep.created[0]["custom_fields"]
@@ -2341,6 +2375,76 @@ def test_camera_adoption_never_steals_other_cameras_device(monkeypatch):
     assert dev_id != 90                                  # not adopted
     assert devices_ep.created[0]["name"] == "GF-cam12"   # new, suffixed
     assert devices_ep.created[0]["serial"] == "NEW-SERIAL"
+
+
+def test_camera_serial_match_must_not_cross_sites(monkeypatch):
+    """A truncated NVR serial can collide between two sites (e.g. '771948'
+    on a Zahedan camera and a Hamedan camera). Serial matching must stay
+    inside the camera's own site: otherwise the Zahedan camera adopts the
+    Hamedan device, and the next run adopts it back — flipping site, name
+    and management IP every night (the ip/changed noise in the log)."""
+    ham_dev = FakeRecord(11589, name="Salon", site_id=3, role_id=51,
+                         role=SimpleNamespace(name="Camera"),
+                         serial="771948",
+                         custom_fields={"cam_serial": "771948",
+                                        "cam_nvr": "Hamedan-NVR",
+                                        "cam_channel": 1})
+    devices_ep = FakeEndpoint([ham_dev])
+    monkeypatch.setattr(nbx, "get_netbox",
+                        lambda: _fake_api(devices=devices_ep))
+    monkeypatch.setattr(nbx, "get_or_create_manufacturer", lambda name: 5)
+    monkeypatch.setattr(nbx, "get_or_create_role", lambda name, color: 51)
+    monkeypatch.setattr(nbx, "get_or_create_site", lambda name: 9)   # Zahedan
+    monkeypatch.setattr(nbx, "get_or_create_device_type", lambda m, mfr: 77)
+    monkeypatch.setattr(nbx, "resolve_site", lambda name, ip: "Zahedan")
+    # the real find_device searches by serial globally
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, role_name=None: ham_dev)
+
+    cam = {"channel": 2, "name": "Sales", "ip": "192.168.122.69",
+           "model": "DS-2CD1131-I", "serial": "771948", "online": True}
+    dev_id = nbx.ensure_camera_device(cam, "Zahedan-NVR")
+
+    assert dev_id != 11589                    # Hamedan device NOT hijacked
+    assert devices_ep.created, "a new Zahedan camera must be created"
+    assert devices_ep.created[0]["site"] == 9
+    assert ham_dev.site_id == 3               # untouched
+
+
+def test_camera_serial_collision_keeps_own_site_device(monkeypatch):
+    """When the colliding serial exists at two sites, the camera must keep
+    ITS OWN site's device — not be moved to the other site and not be
+    duplicated."""
+    ham_dev = FakeRecord(11589, name="Salon", site_id=3, role_id=51,
+                         role=SimpleNamespace(name="Camera"),
+                         serial="771948",
+                         custom_fields={"cam_serial": "771948",
+                                        "cam_nvr": "Hamedan-NVR",
+                                        "cam_channel": 1})
+    zah_dev = FakeRecord(10065, name="Sales", site_id=9, role_id=51,
+                         role=SimpleNamespace(name="Camera"),
+                         serial="771948060",
+                         custom_fields={"cam_serial": "771948",
+                                        "cam_nvr": "Zahedan-NVR",
+                                        "cam_channel": 2})
+    devices_ep = FakeEndpoint([ham_dev, zah_dev])
+    monkeypatch.setattr(nbx, "get_netbox",
+                        lambda: _fake_api(devices=devices_ep))
+    monkeypatch.setattr(nbx, "get_or_create_manufacturer", lambda name: 5)
+    monkeypatch.setattr(nbx, "get_or_create_role", lambda name, color: 51)
+    monkeypatch.setattr(nbx, "get_or_create_site", lambda name: 9)
+    monkeypatch.setattr(nbx, "get_or_create_device_type", lambda m, mfr: 77)
+    monkeypatch.setattr(nbx, "resolve_site", lambda name, ip: "Zahedan")
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, role_name=None: ham_dev)   # wrong site first
+
+    cam = {"channel": 2, "name": "Sales", "ip": "192.168.122.69",
+           "model": "DS-2CD1131-I", "serial": "771948", "online": True}
+    dev_id = nbx.ensure_camera_device(cam, "Zahedan-NVR")
+
+    assert dev_id == 10065                    # its own site's device
+    assert devices_ep.created == []           # no duplicate created
+    assert ham_dev.site_id == 3               # other site untouched
 
 # ── Custom-field UI visibility normalization ─────────────────────────────────
 

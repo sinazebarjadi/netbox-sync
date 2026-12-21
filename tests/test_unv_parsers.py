@@ -18,8 +18,8 @@ CHANNEL_DETAILS = json.dumps({"Response": {
     "Data": {"Nums": 2, "DetailInfos": [
         {"ID": 1, "Name": "Kitchen", "Status": 1, "Manufacturer": "HIKVISION",
          "DeviceModel": "DS-2CD1131-I",
-         "AddressInfo": {"Address": "192.168.112.67", "Port": 80,
-                         "MAC": "f8:4d:fc:58:ef:c2"}},
+         "AddressInfo": {"Address": "10.168.112.67", "Port": 80,
+                         "MAC": "02:00:00:00:00:c2"}},
         {"ID": 2, "Name": "", "Status": 0, "Manufacturer": "",
          "DeviceModel": "",
          "AddressInfo": {"Address": "192.168.112.68", "Port": 80, "MAC": ""}},
@@ -66,8 +66,8 @@ def test_parse_channel_details():
     assert c1["online"] is True
     assert c1["manufacturer"] == "Hikvision"    # HIKVISION -> capitalize()
     assert c1["model"] == "DS-2CD1131-I"
-    assert c1["ip"] == "192.168.112.67"
-    assert c1["mac"] == "f8:4d:fc:58:ef:c2"
+    assert c1["ip"] == "10.168.112.67"
+    assert c1["mac"] == "02:00:00:00:00:c2"
     assert c2["online"] is False                # Status 0
     assert c2["name"] is None                   # empty -> None (collector fills)
     assert c2["mac"] is None
@@ -101,8 +101,8 @@ def test_unv_collect_skips_empty_channel_slots(monkeypatch):
                 return {"DetailInfos": [
                     {"ID": 1, "Name": "Kitchen", "Status": 1,
                      "Manufacturer": "HIKVISION", "DeviceModel": "DS-2CD1131-I",
-                     "AddressInfo": {"Address": "192.168.112.67",
-                                     "MAC": "f8:4d:fc:58:ef:c2"}},
+                     "AddressInfo": {"Address": "10.168.112.67",
+                                     "MAC": "02:00:00:00:00:c2"}},
                     {"ID": 2, "Name": "IP Camera 2", "Status": 0,
                      "Manufacturer": "", "DeviceModel": "",
                      "AddressInfo": {"Address": "", "MAC": ""}},
@@ -120,4 +120,4 @@ def test_unv_collect_skips_empty_channel_slots(monkeypatch):
     assert len(out["cameras"]) == 1          # the empty slot is dropped
     cam = out["cameras"][0]
     assert cam["serial"] == "SER1"
-    assert cam["mac"] == "f8:4d:fc:58:ef:c2"
+    assert cam["mac"] == "02:00:00:00:00:c2"

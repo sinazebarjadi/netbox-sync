@@ -169,7 +169,7 @@ class GeneralSettingsForm(ConfigurationForm):
         "retention_runs", "max_issues_per_run", "issue_message_max_length",
         "include_assetexplorer", "STORAGE_AUTH_HASH", "SCAN_WORKERS", "OFFLINE_THRESHOLD",
         "LOG_LEVEL", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED", "POWER_FEED_MAX_UTIL",
-        "POWER_DEFAULT_WATTS", "VCENTERS", "VCENTER_SYNC_ENABLED",
+        "POWER_DEFAULT_WATTS", "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED",
         "HOST_CABLING_ENABLED", "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED",
     )
     _secret_names = ()
@@ -181,7 +181,7 @@ class GeneralSettingsForm(ConfigurationForm):
         ("Inventory and power", ("STORAGE_AUTH_HASH", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED",
                                  "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS")),
         ("Virtualization and host cabling", (
-            "VCENTERS", "VCENTER_SYNC_ENABLED", "HOST_CABLING_ENABLED",
+            "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED", "HOST_CABLING_ENABLED",
             "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED")),
     )
 

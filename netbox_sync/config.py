@@ -60,7 +60,7 @@ FMC_USER = os.getenv("FMC_USER")
 FMC_PASS = os.getenv("FMC_PASS")
 
 # ManageEngine AssetExplorer (offline/inventory asset source, opt-in)
-AE_URL     = os.getenv("AE_URL")        # e.g. https://172.31.5.155
+AE_URL     = os.getenv("AE_URL")        # e.g. https://ae.example.local
 AE_API_KEY = os.getenv("AE_API_KEY")    # technician API key
 
 REQUIRED_ENV_VARS = ("NETBOX_URL", "NETBOX_TOKEN")
@@ -312,6 +312,11 @@ def _parse_vcenters(val):
 
 VCENTERS = _parse_vcenters(os.getenv("VCENTERS"))
 VCENTER_SYNC_ENABLED = _env_bool("VCENTER_SYNC_ENABLED", True) and bool(VCENTERS) and bool(VCENTER_USER)
+
+# Optional: vCenter Datacenter name -> NetBox site name overrides, as
+# "dc1:Site1,dc2:Site2". Keeps real site names out of the repository; the
+# built-in map only knows the generic "hq" -> "HQ" case.
+VCENTER_DC_SITE_MAP = os.getenv("VCENTER_DC_SITE_MAP", "")
 
 # Cable physical hosts to their ToR switch (Ethernet, via MAC table) and SAN
 # switch (FC, via port-WWN) using vCenter host adapter data. Runs only when

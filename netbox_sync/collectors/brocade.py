@@ -113,7 +113,7 @@ def _parse_switchshow(text):
             continue
         if in_ports:
             # Brocade port line:
-            #   " 0  0  010000  id  N16  Online  FC  F-Port  51:40:2e:c0:18:1b:52:20"
+            #   " 0  0  010000  id  N16  Online  FC  F-Port  02:00:00:00:18:1b:52:20"
             #   " 5  5  010500  id  N16  No_Light  FC  (Ports on Demand ...)"
             m = re.match(
                 r'^\s*(\d+)\s+(\d+)\s+([0-9a-fA-F]+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$',

@@ -1014,6 +1014,27 @@ CABLE_MARKER = "netbox-sync:"
 # the CDP/LLDP reconciler must never sweep, adopt, or create over them.
 MAC_TABLE_CABLE_MARKER = f"{CABLE_MARKER} mac-table"
 
+# Sub-markers for cables owned by OTHER modules. host_cabling.py writes
+# "netbox-sync: host data|host mgmt|fc host|mac-table host" cables; those are
+# reconciled by host_cabling (keep-on-absence), never by the CDP sweep. The
+# shared "netbox-sync:" prefix used to make the CDP reconciler treat them as
+# its own: it deleted them as "stale" every run, host_cabling recreated them,
+# and the change log filled with a fresh "created" row every night.
+_FOREIGN_CABLE_MARKERS = (
+    f"{CABLE_MARKER} host data",
+    f"{CABLE_MARKER} host mgmt",
+    f"{CABLE_MARKER} fc host",
+    f"{CABLE_MARKER} mac-table",
+)
+
+
+def _cdp_owns(description):
+    """True when a cable's description marks it as CDP/LLDP-owned."""
+    desc = description or ""
+    if not desc.startswith(CABLE_MARKER):
+        return False
+    return not desc.startswith(_FOREIGN_CABLE_MARKERS)
+
 def _cable_iface_ids(cable):
     for t in (getattr(cable, "a_terminations", None) or []) + \
              (getattr(cable, "b_terminations", None) or []):
@@ -1038,10 +1059,10 @@ def sync_cdp_cables(dev_id, neighbors, protocol="cdp"):
         desc = c.description or ""
         if desc.startswith(MAC_TABLE_CABLE_MARKER):
             unmarked.append(c)   # camera cables: protected, never CDP-managed
-        elif desc.startswith(CABLE_MARKER):
+        elif _cdp_owns(desc):
             marked.append(c)
         else:
-            unmarked.append(c)   # manual cables
+            unmarked.append(c)   # manual cables, or cables owned by host_cabling
 
     marked_by_iface = {}
     for c in marked:

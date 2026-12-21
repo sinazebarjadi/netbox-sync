@@ -76,6 +76,8 @@ def _build_specs():
         _spec("POWER_DEFAULT_WATTS_JSON", "Power", "power-map", None),
         _spec("VCENTERS", "Virtualization", "vcenter-map", [],
               help_text="Comma-separated name=host pairs (e.g. hq=vcenter-hq.example.com). Leave blank to disable vCenter sync."),
+        _spec("VCENTER_DC_SITE_MAP", "Virtualization", "site-map", [],
+              help_text="Optional comma-separated datacenter:SiteName overrides (e.g. dc1:Site1)."),
         _spec("VCENTER_SYNC_ENABLED", "Virtualization", "bool", True),
         _spec("HOST_CABLING_ENABLED", "Virtualization", "bool", True),
         _spec("HOST_ETHERNET_ENABLED", "Virtualization", "bool", True),

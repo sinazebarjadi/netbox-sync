@@ -96,7 +96,7 @@ def test_decode_stream_line_prefers_utf8_over_http_default():
     """No charset in Content-Type -> requests claims ISO-8859-1. Decoding raw
     bytes as latin-1 turns Persian into 'Ø³Ø§ÛØª' mojibake; we must use UTF-8."""
     u = _load_utils()
-    raw = 'data: {"text": "سایت Afranet — ۶۵"}'.encode("utf-8")
+    raw = 'data: {"text": "سایت SiteA — ۶۵"}'.encode("utf-8")
     for enc in (None, "ISO-8859-1", "cp1252"):
         out = u.decode_stream_line(raw, enc)
         assert "سایت" in out and "—" in out, (enc, out)
@@ -120,7 +120,7 @@ def test_declared_charset_parsing():
 
 def test_repair_mojibake_restores_persian_history():
     u = _load_utils()
-    fixed = "**سایت: Afranet** — وضعیت: Active"
+    fixed = "**سایت: SiteA** — وضعیت: Active"
     broken = fixed.encode("utf-8").decode("latin-1")
     assert u.repair_mojibake(broken) == fixed
     # plain ASCII / already-correct text is left untouched
