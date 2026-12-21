@@ -38,6 +38,7 @@ cookies.txt
 logs/
 *.log
 scratch/
+*.xlsx
 
 # Local environment overrides and secrets of any kind
 .env.*
