@@ -623,6 +623,23 @@ def ensure_fortigate_device(probe, ha=None):
             ensure_shared_primary_ip(dev_id, probe["ip"], node_probe.get("hostname"))
     return primary_id
 
+def _status_value(status):
+    """Normalize a device status to its bare value.
+
+    pynetbox returns choice fields (like `status`) as a Record object whose
+    str() is the label ('Offline') and whose `.value` is 'offline'. Comparing
+    the Record directly to the string 'offline' is always True, which made
+    _mark_offline log a fresh 'offline' row on every run for a device that was
+    already offline.
+    """
+    if status is None:
+        return None
+    value = getattr(status, "value", None)
+    if value is not None:
+        return str(value)
+    return str(status).strip().lower()
+
+
 def _mark_offline(dev_id, dev_name, cf_key, label):
     try:
         api = get_netbox()
@@ -636,7 +653,7 @@ def _mark_offline(dev_id, dev_name, cf_key, label):
             "id": dev_id, "status": "offline",
             "custom_fields": {cf_key: False},
         }])
-        if previous != "offline":
+        if _status_value(previous) != "offline":
             change_log.record("status", "offline", dev_name, device_id=dev_id,
                               object_desc=f"{label} offline",
                               after="offline",
@@ -948,6 +965,40 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
     dev = None
     if not _invalid_serial(serial):
         dev = find_device(serial, role_name=role)
+        # A truncated NVR serial can be shared by cameras at DIFFERENT sites
+        # (e.g. '771948' on both a Hamedan and a Zahedan camera). Adopting a
+        # device from another site makes the two sites fight over it: each
+        # run moves the device, renames it and reassigns its management IP,
+        # producing endless ip/changed rows. Serial identity is only trusted
+        # within the camera's own site — if this site already has a camera
+        # carrying that cam_serial, that record is the right one.
+        if dev is not None and site_id is not None:
+            dev_site = getattr(dev, "site_id", None)
+            if dev_site is None:
+                dev_site = getattr(getattr(dev, "site", None), "id", None)
+            if dev_site is not None and dev_site != site_id:
+                same_site = None
+                # cam_serial lives in a custom field (cf_* filters are
+                # unreliable here), so compare in Python over this site's
+                # cameras — a small, bounded set.
+                try:
+                    for d in api.dcim.devices.filter(site_id=site_id,
+                                                     role_id=role_id):
+                        if (d.custom_fields or {}).get("cam_serial") == serial:
+                            same_site = d
+                            break
+                except Exception:
+                    same_site = None
+                if same_site is not None:
+                    log("INFO", f"  camera serial {serial} also exists at this "
+                                f"site — using device id={same_site.id} "
+                                f"instead of id={dev.id}")
+                    dev = same_site
+                else:
+                    log("INFO", f"  camera serial {serial} belongs to a device "
+                                f"at another site (id={dev.id}) — creating a "
+                                f"new camera at site {site_id} instead")
+                    dev = None
     if dev is None:
         for cand in names:
             # adopt by name+site+role only when the candidate has no

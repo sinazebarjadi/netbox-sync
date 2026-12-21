@@ -604,6 +604,40 @@ class _GLO:
         self.object_type = object_type
 
 
+def test_cdp_cable_leaves_host_cabling_cables_alone(monkeypatch):
+    """A cable owned by host_cabling ('netbox-sync: host mgmt ...', iLO) must
+    never be swept by the CDP reconciler: the two modules share the
+    'netbox-sync:' prefix but own different cable kinds. Sweeping it deletes
+    the cable, host_cabling recreates it next run, and every night logs a
+    fresh 'created' row — the change-log noise this guards against."""
+    import netbox_sync.collectors.cisco as cisco
+    ilo = FakeRecord(9, device_id=7,
+                     description="netbox-sync: host mgmt iLO <-> SW2 Gi1/0/9",
+                     a_terminations=[{"object_type": "dcim.interface", "object_id": 99}],
+                     b_terminations=[{"object_type": "dcim.interface", "object_id": 98}])
+    api = _cisco_cable_api([_LOCAL_IFACE], _PEER, [_PEER_IFACE], [ilo])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    cisco.sync_cdp_cables(7, [])   # CDP sees nothing on that port
+
+    assert api.dcim.cables.deleted_ids == []      # iLO cable preserved
+
+
+def test_cdp_cable_still_deletes_own_stale_cable(monkeypatch):
+    """CDP-owned cables must keep the delete-on-absence behaviour."""
+    import netbox_sync.collectors.cisco as cisco
+    stale = FakeRecord(9, device_id=7,
+                       description="netbox-sync: cdp Gi1/0/1 <-> SW2 Gi1/0/24",
+                       a_terminations=[{"object_type": "dcim.interface", "object_id": 11}],
+                       b_terminations=[{"object_type": "dcim.interface", "object_id": 55}])
+    api = _cisco_cable_api([_LOCAL_IFACE], _PEER, [_PEER_IFACE], [stale])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    cisco.sync_cdp_cables(7, [])
+
+    assert api.dcim.cables.deleted_ids == [9]
+
+
 def test_cable_iface_ids_handles_generic_objects():
     """pynetbox returns GenericListObject terminations, not dicts — the
     dedupe must parse them (this was the cable-flap root cause)."""
@@ -2337,6 +2371,76 @@ def test_camera_adoption_never_steals_other_cameras_device(monkeypatch):
     assert dev_id != 90                                  # not adopted
     assert devices_ep.created[0]["name"] == "GF-cam12"   # new, suffixed
     assert devices_ep.created[0]["serial"] == "NEW-SERIAL"
+
+
+def test_camera_serial_match_must_not_cross_sites(monkeypatch):
+    """A truncated NVR serial can collide between two sites (e.g. '771948'
+    on a Zahedan camera and a Hamedan camera). Serial matching must stay
+    inside the camera's own site: otherwise the Zahedan camera adopts the
+    Hamedan device, and the next run adopts it back — flipping site, name
+    and management IP every night (the ip/changed noise in the log)."""
+    ham_dev = FakeRecord(11589, name="Salon", site_id=3, role_id=51,
+                         role=SimpleNamespace(name="Camera"),
+                         serial="771948",
+                         custom_fields={"cam_serial": "771948",
+                                        "cam_nvr": "Hamedan-NVR",
+                                        "cam_channel": 1})
+    devices_ep = FakeEndpoint([ham_dev])
+    monkeypatch.setattr(nbx, "get_netbox",
+                        lambda: _fake_api(devices=devices_ep))
+    monkeypatch.setattr(nbx, "get_or_create_manufacturer", lambda name: 5)
+    monkeypatch.setattr(nbx, "get_or_create_role", lambda name, color: 51)
+    monkeypatch.setattr(nbx, "get_or_create_site", lambda name: 9)   # Zahedan
+    monkeypatch.setattr(nbx, "get_or_create_device_type", lambda m, mfr: 77)
+    monkeypatch.setattr(nbx, "resolve_site", lambda name, ip: "Zahedan")
+    # the real find_device searches by serial globally
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, role_name=None: ham_dev)
+
+    cam = {"channel": 2, "name": "Sales", "ip": "192.168.122.69",
+           "model": "DS-2CD1131-I", "serial": "771948", "online": True}
+    dev_id = nbx.ensure_camera_device(cam, "Zahedan-NVR")
+
+    assert dev_id != 11589                    # Hamedan device NOT hijacked
+    assert devices_ep.created, "a new Zahedan camera must be created"
+    assert devices_ep.created[0]["site"] == 9
+    assert ham_dev.site_id == 3               # untouched
+
+
+def test_camera_serial_collision_keeps_own_site_device(monkeypatch):
+    """When the colliding serial exists at two sites, the camera must keep
+    ITS OWN site's device — not be moved to the other site and not be
+    duplicated."""
+    ham_dev = FakeRecord(11589, name="Salon", site_id=3, role_id=51,
+                         role=SimpleNamespace(name="Camera"),
+                         serial="771948",
+                         custom_fields={"cam_serial": "771948",
+                                        "cam_nvr": "Hamedan-NVR",
+                                        "cam_channel": 1})
+    zah_dev = FakeRecord(10065, name="Sales", site_id=9, role_id=51,
+                         role=SimpleNamespace(name="Camera"),
+                         serial="771948060",
+                         custom_fields={"cam_serial": "771948",
+                                        "cam_nvr": "Zahedan-NVR",
+                                        "cam_channel": 2})
+    devices_ep = FakeEndpoint([ham_dev, zah_dev])
+    monkeypatch.setattr(nbx, "get_netbox",
+                        lambda: _fake_api(devices=devices_ep))
+    monkeypatch.setattr(nbx, "get_or_create_manufacturer", lambda name: 5)
+    monkeypatch.setattr(nbx, "get_or_create_role", lambda name, color: 51)
+    monkeypatch.setattr(nbx, "get_or_create_site", lambda name: 9)
+    monkeypatch.setattr(nbx, "get_or_create_device_type", lambda m, mfr: 77)
+    monkeypatch.setattr(nbx, "resolve_site", lambda name, ip: "Zahedan")
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, role_name=None: ham_dev)   # wrong site first
+
+    cam = {"channel": 2, "name": "Sales", "ip": "192.168.122.69",
+           "model": "DS-2CD1131-I", "serial": "771948", "online": True}
+    dev_id = nbx.ensure_camera_device(cam, "Zahedan-NVR")
+
+    assert dev_id == 10065                    # its own site's device
+    assert devices_ep.created == []           # no duplicate created
+    assert ham_dev.site_id == 3               # other site untouched
 
 # ── Custom-field UI visibility normalization ─────────────────────────────────
 
