@@ -64,7 +64,8 @@ if os.getenv("NETBOX_SYNC_ACCEPTANCE_FIXTURES") == "1":
 
     Worker.perform_job = perform_job_with_fixtures
 
-    def fixture_pipeline(*, include_assetexplorer=True, reporter=None, logger=None):
+    def fixture_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
+                         mode="pipeline", target_ip="", target_family="", **_extra):
         from netbox_sync.pipeline import PipelineResult
         result = PipelineResult(main_succeeded=True, succeeded=True)
         child = None
@@ -112,7 +113,7 @@ if os.getenv("NETBOX_SYNC_ACCEPTANCE_FIXTURES") == "1":
                 expression = ("import sitecustomize as fixture, netbox_sync.pipeline as p; "
                               "p.run_pipeline = fixture.fixture_pipeline; "
                               "raise SystemExit(p.main())")
-                command = [command[0], "-c", expression, *command[4:]]
+                command = [command[0], "-c", expression, *command[3:]]
             super().__init__(command, *args, **kwargs)
 
     subprocess.Popen = FixturePopen

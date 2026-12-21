@@ -49,7 +49,7 @@ jobs:
           python-version: "3.10"
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: pip install build
+      - run: pip install build cryptography
       - name: Build the wheel the acceptance image installs
         run: python -m build
       - name: Create synthetic, local-only credentials and env files
