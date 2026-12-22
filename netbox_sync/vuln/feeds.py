@@ -1,6 +1,8 @@
 """Passive advisory feed clients (CISA KEV, NVD API v2.0, Cisco PSIRT, Fortinet, Vendor/Mirror)."""
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import hashlib
 import time
 from xml.etree import ElementTree as ET
 
@@ -132,74 +134,150 @@ def _nvd_ranges(cve_obj):
     return ranges
 
 
+def _nvd_targets_round_robin(fingerprints):
+    """Deduplicate (cpe_prefix, version) and interleave vendors so one vendor never crowds out others."""
+    by_vendor = defaultdict(list)
+    seen = set()
+    for fp in fingerprints or ():
+        prefix = getattr(fp, "cpe_prefix", "") or ""
+        if not prefix:
+            continue
+        ver = getattr(fp, "version", "") or ""
+        vendor = getattr(fp, "vendor", "") or prefix.split(":")[3]
+        key = (prefix, ver)
+        if key in seen:
+            continue
+        seen.add(key)
+        by_vendor[vendor].append((vendor, prefix, ver))
+    ordered = []
+    buckets = [list(by_vendor[v]) for v in sorted(by_vendor)]
+    while any(buckets):
+        for b in buckets:
+            if b:
+                ordered.append(b.pop(0))
+    return ordered
+
+
+def _parse_nvd_payload(payload):
+    records = []
+    for wrapper in payload.get("vulnerabilities") or ():
+        cve_obj = wrapper.get("cve") or {}
+        cve_id = str(cve_obj.get("id") or "").strip().upper()
+        if not cve_id:
+            continue
+        score, severity = _nvd_metrics(cve_obj)
+        descs = cve_obj.get("descriptions") or []
+        en_desc = next((d.get("value") for d in descs if d.get("lang") == "en"), "") or (
+            descs[0].get("value", "") if descs else ""
+        )
+        refs = cve_obj.get("references") or []
+        ref_url = refs[0].get("url", "") if refs else f"https://nvd.nist.gov/vuln/detail/{cve_id}"
+        ranges = _nvd_ranges(cve_obj)
+        fixed = next((r.get("version_end_excluding") for r in ranges if r.get("version_end_excluding")), "")
+        records.append(AdvisoryRecord(
+            cve_id=cve_id,
+            cvss_score=score,
+            severity=severity,
+            is_kev=False,
+            published_at=str(cve_obj.get("published") or ""),
+            modified_at=str(cve_obj.get("lastModified") or ""),
+            summary=str(en_desc)[:1000],
+            fixed_version=str(fixed)[:300],
+            reference_url=str(ref_url)[:500],
+            affected_ranges=ranges,
+            provider="nvd_api",
+        ))
+    return records
+
+
 def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tls=True,
-                  proxy_url="", timeout=25, max_queries=15):
-    """Fetch CVEs from NIST NVD API v2.0 scoped to discovered CPEs or incremental delta window."""
+                  proxy_url="", timeout=25, max_queries=None):
+    """Fetch CVEs from NIST NVD API v2.0 scoped to versioned CPEs or incremental delta window."""
     s = _session(verify_tls, proxy_url)
     if api_key:
         s.headers["apiKey"] = api_key
     base = url or DEFAULT_FEED_URLS["nvd_api"]
-    unique_prefixes = sorted({fp.cpe_prefix for fp in fingerprints if fp.cpe_prefix})
-    queries = []
+    targets = _nvd_targets_round_robin(fingerprints)
+    query_budget = max_queries if max_queries is not None else (60 if api_key else 22)
+    target_digest = hashlib.sha256(
+        "|".join(f"{p}:{v}" for _, p, v in targets).encode("utf-8")
+    ).hexdigest()[:12]
+
     now = datetime.now(timezone.utc)
-    if last_cursor:
-        try:
-            start = datetime.fromisoformat(last_cursor.replace("Z", "+00:00"))
-            start = max(start, now - timedelta(days=119))
-            queries.append({
-                "lastModStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
-                "lastModEndDate": now.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
-                "resultsPerPage": 200,
-            })
-        except ValueError:
-            last_cursor = ""
-    if not queries:
-        for prefix in unique_prefixes[:max_queries]:
-            queries.append({"virtualMatchString": prefix, "resultsPerPage": 100})
-    if not queries:
+    delta_params = None
+    if str(last_cursor or "").startswith("v2:"):
+        parts = str(last_cursor).split(":", 2)
+        ts_str = parts[1] if len(parts) >= 2 else ""
+        prev_digest = parts[2] if len(parts) >= 3 else ""
+        if prev_digest == target_digest and ts_str:
+            try:
+                start = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                start = max(start, now - timedelta(days=119))
+                delta_params = {
+                    "lastModStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
+                    "lastModEndDate": now.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
+                    "resultsPerPage": 200,
+                }
+            except ValueError:
+                delta_params = None
+
+    records = []
+    spacing = 0.7 if api_key else 6.1
+    call_count = 0
+
+    def _nvd_get(params):
+        nonlocal call_count
+        if call_count > 0:
+            time.sleep(spacing)
+        call_count += 1
+        resp = s.get(base, params=params, timeout=timeout)
+        if getattr(resp, "status_code", 200) in (400, 404):
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
+    if delta_params:
+        payload = _nvd_get(delta_params)
+        if payload:
+            records.extend(_parse_nvd_payload(payload))
+    elif targets:
+        probed_prefixes = set()
+        for _, prefix, ver in targets[:query_budget]:
+            got_payload = None
+            if ver:
+                cpe_exact = f"{prefix}:{ver}:*:*:*:*:*:*:*"
+                got_payload = _nvd_get({"cpeName": cpe_exact, "resultsPerPage": 100})
+                if got_payload and got_payload.get("vulnerabilities"):
+                    records.extend(_parse_nvd_payload(got_payload))
+                    continue
+            # Fallback to newest page for the prefix once per prefix when exact cpeName is empty/unsupported.
+            if prefix not in probed_prefixes:
+                probed_prefixes.add(prefix)
+                head = _nvd_get({"virtualMatchString": prefix, "resultsPerPage": 100})
+                if head:
+                    total = int(head.get("totalResults") or 0)
+                    if total > 100:
+                        tail = _nvd_get({
+                            "virtualMatchString": prefix,
+                            "startIndex": max(0, total - 100),
+                            "resultsPerPage": 100,
+                        })
+                        if tail:
+                            records.extend(_parse_nvd_payload(tail))
+                            continue
+                    records.extend(_parse_nvd_payload(head))
+    else:
         start = now - timedelta(days=7)
-        queries.append({
+        payload = _nvd_get({
             "pubStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
             "pubEndDate": now.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
             "resultsPerPage": 100,
         })
+        if payload:
+            records.extend(_parse_nvd_payload(payload))
 
-    records = []
-    spacing = 0.7 if api_key else 6.1
-    for idx, params in enumerate(queries):
-        if idx > 0:
-            time.sleep(spacing)
-        resp = s.get(base, params=params, timeout=timeout)
-        resp.raise_for_status()
-        payload = resp.json()
-        for wrapper in payload.get("vulnerabilities") or ():
-            cve_obj = wrapper.get("cve") or {}
-            cve_id = str(cve_obj.get("id") or "").strip().upper()
-            if not cve_id:
-                continue
-            score, severity = _nvd_metrics(cve_obj)
-            descs = cve_obj.get("descriptions") or []
-            en_desc = next((d.get("value") for d in descs if d.get("lang") == "en"), "") or (
-                descs[0].get("value", "") if descs else ""
-            )
-            refs = cve_obj.get("references") or []
-            ref_url = refs[0].get("url", "") if refs else f"https://nvd.nist.gov/vuln/detail/{cve_id}"
-            ranges = _nvd_ranges(cve_obj)
-            fixed = next((r.get("version_end_excluding") for r in ranges if r.get("version_end_excluding")), "")
-            records.append(AdvisoryRecord(
-                cve_id=cve_id,
-                cvss_score=score,
-                severity=severity,
-                is_kev=False,
-                published_at=str(cve_obj.get("published") or ""),
-                modified_at=str(cve_obj.get("lastModified") or ""),
-                summary=str(en_desc)[:1000],
-                fixed_version=str(fixed)[:300],
-                reference_url=str(ref_url)[:500],
-                affected_ranges=ranges,
-                provider="nvd_api",
-            ))
-    return records, now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    cursor = f"v2:{now.strftime('%Y-%m-%dT%H:%M:%SZ')}:{target_digest}"
+    return records, cursor
 
 
 def fetch_cisco_psirt(url, *, client_id="", client_secret="", verify_tls=True, proxy_url="", timeout=25):

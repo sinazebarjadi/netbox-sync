@@ -497,3 +497,52 @@ def test_mcp_vulnerability_tools_read_only(monkeypatch):
 
     summary = json.loads(server.netbox_vulnerability_summary())
     assert summary["summary"]["kev_count"] == 1
+
+
+def test_nvd_round_robin_versioned_queries_and_cancel_queued_scan(admin_client, monkeypatch):
+    # Verify NVD queries interleave vendors and use exact cpeName when version is present
+    from netbox_sync.vuln.feeds import _nvd_targets_round_robin
+    fps = [
+        extract_fingerprints(devices=[_fake_device(1, "sw1", "Cisco", "C9300", {"cisco_firmware": "16.12.9"})])[0],
+        extract_fingerprints(devices=[_fake_device(2, "sw2", "Cisco", "C9300", {"cisco_firmware": "15.2"})])[0],
+        extract_fingerprints(devices=[_fake_device(3, "fw1", "Fortinet", "FortiGate-200F", {"fortigate_firmware": "7.2.14"})])[0],
+        extract_fingerprints(devices=[_fake_device(4, "esx1", "VMware", "ESXi", {"vc_guest_os": ""})])[0]
+        if False else SimpleNamespace(vendor="vmware", cpe_prefix="cpe:2.3:o:vmware:esxi", version="8.0"),
+    ]
+    ordered = _nvd_targets_round_robin(fps)
+    assert [t[0] for t in ordered[:3]] == ["cisco", "fortinet", "vmware"]
+
+    calls = []
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"totalResults": 1, "vulnerabilities": []}
+
+    class FakeSess:
+        headers = {}
+
+        def get(self, url, params=None, timeout=25):
+            calls.append(params)
+            return FakeResp()
+
+    monkeypatch.setattr("netbox_sync.vuln.feeds._session", lambda *args, **kw: FakeSess())
+    monkeypatch.setattr("netbox_sync.vuln.feeds.time.sleep", lambda s: None)
+    recs, cursor = fetch_nvd_api("https://services.nvd.nist.gov/rest/json/cves/2.0", fingerprints=fps, max_queries=3)
+    assert cursor.startswith("v2:")
+    assert any("cpeName" in c and "fortios:7.2.14" in c["cpeName"] for c in calls)
+
+    # Cancel queued scan endpoint cleanly transitions queued -> cancelled
+    scan = VulnerabilityScanRun.objects.create(trigger="manual", status="queued")
+    tok = _csrf_token(admin_client, _url("vulnerabilities"))
+    resp = admin_client.post(
+        _url("vulnerability_scan_cancel", scan.pk),
+        {"confirm": "yes", "csrfmiddlewaretoken": tok},
+    )
+    assert resp.status_code == 302
+    scan.refresh_from_db()
+    assert scan.status == "cancelled"

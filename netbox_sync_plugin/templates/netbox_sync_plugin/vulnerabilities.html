@@ -29,15 +29,31 @@
   {% endif %}
 
   {% if active_scan %}
-    <section class="sync-live-banner" aria-live="polite">
+    <section class="sync-live-banner" aria-live="polite" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem;">
       <div>
         <div id="vuln-live-title" class="nbx-mono" style="font-weight: 600; font-size: 0.86rem;">
           Vulnerability Scan #{{ active_scan.pk }} &mdash; {{ active_scan.status|capfirst }} ({{ active_scan.trigger }})
         </div>
         <div id="vuln-live-summary" class="nbx-mono" style="font-size: 0.76rem; color: var(--nbx-muted);">
-          {{ active_scan.summary|default:"Syncing advisory feeds and correlating NetBox inventory..." }}
+          {% if active_scan.status == 'queued' and blocked_by_sync %}
+            Waiting in worker queue behind active Device Sync Run #{{ blocked_by_sync.pk }} ({{ blocked_by_sync.status }}).
+          {% else %}
+            {{ active_scan.summary|default:"Syncing advisory feeds and correlating NetBox inventory..." }}
+          {% endif %}
         </div>
       </div>
+      {% if active_scan.status == 'queued' and can_run_scan %}
+        <form method="post" action="{% url 'plugins:netbox_sync_plugin:vulnerability_scan_cancel' scan_id=active_scan.pk %}" data-inline-confirm-wrap>
+          {% csrf_token %}
+          <input type="hidden" name="confirm" value="yes">
+          <button type="button" class="nbx-btn nbx-btn--danger nbx-btn--sm" data-inline-confirm-open>Cancel Queued Scan</button>
+          <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+            <span>Cancel Scan #{{ active_scan.pk }}?</span>
+            <button type="submit" class="nbx-btn nbx-btn--danger nbx-btn--sm">Confirm</button>
+            <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Keep</button>
+          </span>
+        </form>
+      {% endif %}
     </section>
   {% endif %}
 
@@ -111,10 +127,23 @@
       </div>
     </section>
 
+    {% if vendor_breakdown %}
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem;">
+        <a href="?vtab=findings&amp;status={{ filter_status|urlencode }}&amp;severity={{ filter_severity|urlencode }}&amp;q={{ filter_q|urlencode }}{% if filter_kev %}&amp;kev=1{% endif %}"
+           class="nbx-btn nbx-btn--sm {% if not filter_vendor %}nbx-btn--primary{% endif %}">All Vendors ({{ open_total }})</a>
+        {% for vb in vendor_breakdown %}
+          <a href="?vtab=findings&amp;vendor={{ vb.vendor|urlencode }}&amp;status={{ filter_status|urlencode }}&amp;severity={{ filter_severity|urlencode }}&amp;q={{ filter_q|urlencode }}{% if filter_kev %}&amp;kev=1{% endif %}"
+             class="nbx-btn nbx-btn--sm {% if filter_vendor == vb.vendor|lower %}nbx-btn--primary{% endif %}">
+            {{ vb.vendor|title }} ({{ vb.total }})
+          </a>
+        {% endfor %}
+      </div>
+    {% endif %}
+
     <section class="nbx-card nbx-card--flush">
       <div class="nbx-card-header" style="flex-wrap: wrap; gap: 0.75rem;">
         <div>
-          <h2>Correlated Vulnerabilities ({{ findings|length }})</h2>
+          <h2>Correlated Vulnerabilities ({{ page_obj.paginator.count }})</h2>
           <p class="nbx-card-sub">
             Click any finding row to inspect advisory details or triage.
             {% if state.last_scan_at %}Last scan: <span class="nbx-mono">{{ state.last_scan_at|date:"Y-m-d H:i" }}</span>{% endif %}
@@ -123,6 +152,12 @@
         <form method="get" class="vuln-filter-bar" aria-label="Filter findings">
           <input type="hidden" name="vtab" value="findings">
           <input type="search" name="q" value="{{ filter_q }}" placeholder="Filter device, CVE, vendor, firmware...">
+          <select name="vendor" aria-label="Vendor">
+            <option value="">All Vendors</option>
+            {% for vb in vendor_breakdown %}
+              <option value="{{ vb.vendor }}" {% if filter_vendor == vb.vendor|lower %}selected{% endif %}>{{ vb.vendor|title }} ({{ vb.total }})</option>
+            {% endfor %}
+          </select>
           <select name="severity" aria-label="Severity">
             <option value="">All Severities</option>
             <option value="critical" {% if filter_severity == 'critical' %}selected{% endif %}>Critical</option>
@@ -248,6 +283,21 @@
           </tbody>
         </table>
       </div>
+      {% if page_obj.paginator.num_pages > 1 %}
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; padding: 0.75rem 1rem; border-top: 1px solid var(--nbx-border); font-size: 0.8rem;">
+          <span class="nbx-mono" style="color: var(--nbx-muted);">
+            Showing {{ page_obj.start_index }}&ndash;{{ page_obj.end_index }} of {{ page_obj.paginator.count }} (Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }})
+          </span>
+          <div style="display: flex; gap: 0.4rem;">
+            {% if page_obj.has_previous %}
+              <a class="nbx-btn nbx-btn--sm" href="?vtab=findings&amp;page={{ page_obj.previous_page_number }}&amp;vendor={{ filter_vendor|urlencode }}&amp;severity={{ filter_severity|urlencode }}&amp;status={{ filter_status|urlencode }}&amp;q={{ filter_q|urlencode }}{% if filter_kev %}&amp;kev=1{% endif %}">&larr; Previous</a>
+            {% endif %}
+            {% if page_obj.has_next %}
+              <a class="nbx-btn nbx-btn--sm" href="?vtab=findings&amp;page={{ page_obj.next_page_number }}&amp;vendor={{ filter_vendor|urlencode }}&amp;severity={{ filter_severity|urlencode }}&amp;status={{ filter_status|urlencode }}&amp;q={{ filter_q|urlencode }}{% if filter_kev %}&amp;kev=1{% endif %}">Next &rarr;</a>
+            {% endif %}
+          </div>
+        </div>
+      {% endif %}
     </section>
   </section>
 
@@ -391,6 +441,7 @@
               <th>Open / New / Mitigated</th>
               <th>Duration</th>
               <th>Summary</th>
+              {% if can_run_scan %}<th>Action</th>{% endif %}
             </tr>
           </thead>
           <tbody>
@@ -408,13 +459,42 @@
                 <td class="nbx-mono">{{ scan.findings_open }} / +{{ scan.findings_new }} / -{{ scan.findings_mitigated }}</td>
                 <td class="nbx-mono">{% if scan.duration_seconds is not None %}{{ scan.duration_seconds }}s{% else %}-{% endif %}</td>
                 <td style="font-size: 0.78rem;">{{ scan.summary|default:"-" }}</td>
+                {% if can_run_scan %}
+                  <td>
+                    {% if scan.status == 'queued' %}
+                      <form method="post" action="{% url 'plugins:netbox_sync_plugin:vulnerability_scan_cancel' scan_id=scan.pk %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="confirm" value="yes">
+                        <input type="hidden" name="next" value="{{ vulnerabilities_url }}?vtab=history">
+                        <button type="submit" class="nbx-btn nbx-btn--danger nbx-btn--sm">Cancel</button>
+                      </form>
+                    {% else %}
+                      &mdash;
+                    {% endif %}
+                  </td>
+                {% endif %}
               </tr>
             {% empty %}
-              <tr><td colspan="8" style="text-align: center; padding: 1rem; color: var(--nbx-muted);">No vulnerability scans executed yet.</td></tr>
+              <tr><td colspan="{% if can_run_scan %}9{% else %}8{% endif %}" style="text-align: center; padding: 1rem; color: var(--nbx-muted);">No vulnerability scans executed yet.</td></tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
+      {% if page_obj.paginator.num_pages > 1 %}
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.6rem; padding: 0.75rem 1rem; border-top: 1px solid var(--nbx-border); font-size: 0.8rem;">
+          <span class="nbx-mono" style="color: var(--nbx-muted);">
+            Showing {{ page_obj.start_index }}&ndash;{{ page_obj.end_index }} of {{ page_obj.paginator.count }} (Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }})
+          </span>
+          <div style="display: flex; gap: 0.4rem;">
+            {% if page_obj.has_previous %}
+              <a class="nbx-btn nbx-btn--sm" href="?vtab=findings&amp;page={{ page_obj.previous_page_number }}&amp;vendor={{ filter_vendor|urlencode }}&amp;severity={{ filter_severity|urlencode }}&amp;status={{ filter_status|urlencode }}&amp;q={{ filter_q|urlencode }}{% if filter_kev %}&amp;kev=1{% endif %}">&larr; Previous</a>
+            {% endif %}
+            {% if page_obj.has_next %}
+              <a class="nbx-btn nbx-btn--sm" href="?vtab=findings&amp;page={{ page_obj.next_page_number }}&amp;vendor={{ filter_vendor|urlencode }}&amp;severity={{ filter_severity|urlencode }}&amp;status={{ filter_status|urlencode }}&amp;q={{ filter_q|urlencode }}{% if filter_kev %}&amp;kev=1{% endif %}">Next &rarr;</a>
+            {% endif %}
+          </div>
+        </div>
+      {% endif %}
     </section>
   </section>
 

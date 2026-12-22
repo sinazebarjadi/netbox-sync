@@ -1,6 +1,7 @@
 """Vulnerabilities Intelligence & Correlation views, triage, and passive feed management."""
 from django.contrib import messages
 from django.core.exceptions import ValidationError
+from django.core.paginator import Paginator
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404
@@ -84,6 +85,7 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
 
         sev = str(self.request.GET.get("severity") or "").strip().lower()
         status = str(self.request.GET.get("status") or "open").strip().lower()
+        vendor = str(self.request.GET.get("vendor") or "").strip().lower()
         kev_only = str(self.request.GET.get("kev") or "").strip() == "1"
         query = str(self.request.GET.get("q") or "").strip()
 
@@ -92,6 +94,8 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
             findings_qs = findings_qs.filter(status=status)
         if sev in ("critical", "high", "medium", "low"):
             findings_qs = findings_qs.filter(advisory__severity=sev)
+        if vendor:
+            findings_qs = findings_qs.filter(vendor__iexact=vendor)
         if kev_only:
             findings_qs = findings_qs.filter(advisory__is_kev=True)
         if query:
@@ -104,10 +108,12 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
                 | Q(site_name__icontains=query)
                 | Q(detected_version__icontains=query)
             )
-        findings = list(
-            findings_qs.annotate(_sev_rank=_severity_order_expr())
-            .order_by("_sev_rank", "-advisory__cvss_score", "device_name", "advisory__cve_id")[:200]
+        ordered_qs = findings_qs.annotate(_sev_rank=_severity_order_expr()).order_by(
+            "_sev_rank", "-advisory__cvss_score", "device_name", "advisory__cve_id"
         )
+        paginator = Paginator(ordered_qs, 50)
+        page_obj = paginator.get_page(self.request.GET.get("page") or 1)
+        findings = list(page_obj.object_list)
 
         open_qs = DeviceVulnerability.objects.filter(status="open")
         open_total = open_qs.count()
@@ -117,6 +123,17 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
         affected_assets = (
             open_qs.values("object_kind", "netbox_object_id").distinct().count()
         )
+        vendor_breakdown = list(
+            open_qs.exclude(vendor="")
+            .values("vendor")
+            .annotate(total=Count("id"))
+            .order_by("-total", "vendor")
+        )
+        try:
+            from .services import SyncService
+            blocked_by_sync = SyncService().has_active_run()
+        except Exception:
+            blocked_by_sync = None
         sources = list(VulnerabilitySource.objects.select_related("credential").all())
         enabled_feeds = sum(1 for src in sources if src.enabled)
         recent_scans = list(
@@ -158,9 +175,13 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
             "enabled_feeds_count": enabled_feeds,
             "total_feeds_count": len(sources),
             "findings": findings,
+            "page_obj": page_obj,
+            "vendor_breakdown": vendor_breakdown,
+            "blocked_by_sync": blocked_by_sync,
             "recent_scans": recent_scans,
             "filter_severity": sev,
             "filter_status": status,
+            "filter_vendor": vendor,
             "filter_kev": kev_only,
             "filter_q": query,
             "triage_statuses": VULN_FINDING_STATUS_CHOICES,
@@ -229,11 +250,69 @@ class RunVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
         if request.POST.get("confirm") != "yes":
             _notify(request, messages.ERROR, "Confirmation is required to run a vulnerability scan.")
             return HttpResponseRedirect(_vuln_url("vulnerabilities"))
+
+
+class CancelVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
+    """Cancel one queued VulnerabilityScanRun via confirmed POST."""
+
+    http_method_names = ["post", "options"]
+
+    def get_required_permission(self):
+        return "netbox_sync_plugin.run_vulnerabilityscan"
+
+    def post(self, request, scan_id):
+        fallback = _vuln_url("vulnerabilities")
+        if request.POST.get("confirm") != "yes":
+            _notify(request, messages.ERROR, "Confirmation is required to cancel a vulnerability scan.")
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
+        try:
+            scan = VulnerabilityService().cancel_queued_scan(
+                scan_id, requester=request.user, confirm=True
+            )
+        except ValidationError as exc:
+            _notify(request, messages.ERROR, "; ".join(exc.messages))
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
+        if scan is None:
+            _notify(request, messages.ERROR, "Vulnerability scan was not found.")
+        elif scan.status == "cancelled":
+            _notify(request, messages.SUCCESS, f"Queued Vulnerability Scan #{scan.pk} cancelled.")
+        else:
+            _notify(request, messages.INFO, f"Vulnerability Scan #{scan.pk} is {scan.status}.")
+        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         try:
             scan = VulnerabilityService().enqueue_manual(requester=request.user, confirm=True)
         except ValidationError as exc:
             _notify(request, messages.ERROR, "; ".join(exc.messages))
             return HttpResponseRedirect(_vuln_url("vulnerabilities"))
+
+
+class CancelVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
+    """Cancel one queued VulnerabilityScanRun via confirmed POST."""
+
+    http_method_names = ["post", "options"]
+
+    def get_required_permission(self):
+        return "netbox_sync_plugin.run_vulnerabilityscan"
+
+    def post(self, request, scan_id):
+        fallback = _vuln_url("vulnerabilities")
+        if request.POST.get("confirm") != "yes":
+            _notify(request, messages.ERROR, "Confirmation is required to cancel a vulnerability scan.")
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
+        try:
+            scan = VulnerabilityService().cancel_queued_scan(
+                scan_id, requester=request.user, confirm=True
+            )
+        except ValidationError as exc:
+            _notify(request, messages.ERROR, "; ".join(exc.messages))
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
+        if scan is None:
+            _notify(request, messages.ERROR, "Vulnerability scan was not found.")
+        elif scan.status == "cancelled":
+            _notify(request, messages.SUCCESS, f"Queued Vulnerability Scan #{scan.pk} cancelled.")
+        else:
+            _notify(request, messages.INFO, f"Vulnerability Scan #{scan.pk} is {scan.status}.")
+        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         if scan.status == "failed":
             _notify(request, messages.ERROR, scan.summary or "Vulnerability scan failed to queue.")
         elif getattr(scan, "newly_enqueued", False):
@@ -241,6 +320,35 @@ class RunVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
         else:
             _notify(request, messages.INFO, f"Vulnerability Scan #{scan.pk} is already active.")
         return HttpResponseRedirect(_vuln_url("vulnerabilities"))
+
+
+class CancelVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
+    """Cancel one queued VulnerabilityScanRun via confirmed POST."""
+
+    http_method_names = ["post", "options"]
+
+    def get_required_permission(self):
+        return "netbox_sync_plugin.run_vulnerabilityscan"
+
+    def post(self, request, scan_id):
+        fallback = _vuln_url("vulnerabilities")
+        if request.POST.get("confirm") != "yes":
+            _notify(request, messages.ERROR, "Confirmation is required to cancel a vulnerability scan.")
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
+        try:
+            scan = VulnerabilityService().cancel_queued_scan(
+                scan_id, requester=request.user, confirm=True
+            )
+        except ValidationError as exc:
+            _notify(request, messages.ERROR, "; ".join(exc.messages))
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
+        if scan is None:
+            _notify(request, messages.ERROR, "Vulnerability scan was not found.")
+        elif scan.status == "cancelled":
+            _notify(request, messages.SUCCESS, f"Queued Vulnerability Scan #{scan.pk} cancelled.")
+        else:
+            _notify(request, messages.INFO, f"Vulnerability Scan #{scan.pk} is {scan.status}.")
+        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
 
 
 class VulnerabilityScheduleView(SuperuserRequiredMixin, View):
@@ -428,6 +536,7 @@ def serialize_vulnerability_query(request):
     device_id = str(request.GET.get("device_id") or "").strip()
     object_kind = str(request.GET.get("object_kind") or "").strip().lower()
     severity = str(request.GET.get("severity") or "").strip().lower()
+    vendor = str(request.GET.get("vendor") or "").strip().lower()
     status = str(request.GET.get("status") or "open").strip().lower()
     cve = str(request.GET.get("cve") or "").strip().upper()
     if device:
@@ -438,6 +547,8 @@ def serialize_vulnerability_query(request):
         qs = qs.filter(object_kind=object_kind)
     if severity in ("critical", "high", "medium", "low", "unknown"):
         qs = qs.filter(advisory__severity=severity)
+    if vendor:
+        qs = qs.filter(vendor__iexact=vendor)
     if status and status != "all":
         qs = qs.filter(status=status)
     if cve:

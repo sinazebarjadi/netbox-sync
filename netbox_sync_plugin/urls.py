@@ -38,6 +38,7 @@ urlpatterns = [
     path("vulnerabilities/status/", vuln_views.VulnerabilitiesStatusView.as_view(), name="vulnerabilities_status"),
     path("vulnerabilities/api/", vuln_views.VulnerabilityApiView.as_view(), name="vulnerabilities_api"),
     path("vulnerabilities/scan/", vuln_views.RunVulnerabilityScanView.as_view(), name="vulnerability_scan"),
+    path("vulnerabilities/scans/<int:scan_id>/cancel/", vuln_views.CancelVulnerabilityScanView.as_view(), name="vulnerability_scan_cancel"),
     path("vulnerabilities/schedule/", vuln_views.VulnerabilityScheduleView.as_view(), name="vulnerability_schedule"),
     path("vulnerabilities/findings/<uuid:finding_uuid>/triage/", vuln_views.TriageFindingView.as_view(), name="vulnerability_triage"),
     path("vulnerabilities/feeds/", vuln_views.VulnerabilityFeedsView.as_view(), name="vulnerability_feeds"),

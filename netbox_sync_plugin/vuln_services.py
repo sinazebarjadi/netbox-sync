@@ -141,6 +141,23 @@ class VulnerabilityService:
     def has_active_scan(self):
         return VulnerabilityScanRun.objects.filter(status__in=("queued", "running")).first()
 
+    def cancel_queued_scan(self, scan_id, requester, confirm):
+        """Cancel a queued VulnerabilityScanRun and remove its pending RQ job cleanly."""
+        if confirm is not True:
+            raise ValidationError("Explicit confirmation is required to cancel a vulnerability scan.")
+        with _scheduling_lock(), transaction.atomic():
+            scan = VulnerabilityScanRun.objects.select_for_update().filter(pk=scan_id).first()
+            if scan is None or scan.status != "queued":
+                return scan
+            pending_job = scan.job
+            scan.finish("cancelled", f"Cancelled by {getattr(requester, 'username', 'operator')}.")
+        if pending_job is not None and getattr(pending_job, "status", None) in ("pending", "scheduled"):
+            try:
+                pending_job.delete()
+            except Exception:
+                pass
+        return scan
+
     def acquire_lock(self):
         from django_rq import get_connection
         lock = RedisExecutionLock(get_connection(QUEUE_NAME), key="netbox-sync:vuln-scan")
