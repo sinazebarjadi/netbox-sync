@@ -259,11 +259,8 @@
             {% endif %}
           {% endfor %}
         </div>
-        <div class="nbx-confirm-box">
-          <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
-            <input type="checkbox" name="confirm" value="yes">
-            Confirm updating API credential bindings and queue worker activation
-          </label>
+        <input type="hidden" name="confirm" value="yes">
+        <div class="control-center-actions">
           <button type="submit" class="nbx-btn nbx-btn--primary">Save Bindings</button>
         </div>
       </form>

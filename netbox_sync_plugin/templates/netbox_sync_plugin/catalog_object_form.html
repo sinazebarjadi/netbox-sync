@@ -202,11 +202,8 @@
         {% endif %}
 
         {% if base_revision %}<input type="hidden" name="base_revision_id" value="{{ base_revision.uuid }}">{% endif %}
-        <div class="nbx-confirm-box">
-          <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
-            <input type="checkbox" name="confirm" value="yes">
-            Confirm saving this {{ resource }} and updating configuration
-          </label>
+        <input type="hidden" name="confirm" value="yes">
+        <div class="control-center-actions">
           <button type="submit" class="nbx-btn nbx-btn--primary">Save {{ resource }}</button>
         </div>
       </form>

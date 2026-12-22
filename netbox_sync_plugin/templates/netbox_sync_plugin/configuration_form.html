@@ -86,11 +86,8 @@
             </section>
           {% endfor %}
 
-          <div class="nbx-confirm-box" style="margin-top: 0.5rem;">
-            <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
-              <input type="checkbox" name="confirm" value="yes">
-              Confirm saving configuration revision and dispatching worker activation
-            </label>
+          <input type="hidden" name="confirm" value="yes">
+          <div class="control-center-actions" style="margin-top: 0.5rem;">
             <button type="submit" class="nbx-btn nbx-btn--primary">Apply &amp; Activate Settings</button>
           </div>
         </div>
@@ -135,11 +132,8 @@
                 </label>
               </div>
             </div>
-            <div class="nbx-confirm-box">
-              <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
-                <input type="checkbox" name="confirm" value="yes">
-                Confirm saving vulnerability check proxy settings
-              </label>
+            <input type="hidden" name="confirm" value="yes">
+            <div class="control-center-actions">
               <button type="submit" class="nbx-btn nbx-btn--primary">Save Proxy Settings</button>
             </div>
           </form>
