@@ -1,0 +1,47 @@
+<div class="card">
+  <h2 class="card-header d-flex justify-content-between align-items-center">
+    <span>Known Vulnerabilities (CVEs)</span>
+    <span class="badge text-bg-{% if vuln_findings %}danger{% else %}success{% endif %}">{{ vuln_findings|length }}</span>
+  </h2>
+  {% if vuln_findings %}
+    <table class="table table-hover attr-table mb-0">
+      <thead>
+        <tr>
+          <th>CVE</th>
+          <th>Severity</th>
+          <th>Detected</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in vuln_findings %}
+          <tr>
+            <td>
+              {% if item.advisory.reference_url %}
+                <a href="{{ item.advisory.reference_url }}" target="_blank" rel="noopener noreferrer"><code>{{ item.advisory.cve_id }}</code></a>
+              {% else %}
+                <code>{{ item.advisory.cve_id }}</code>
+              {% endif %}
+              {% if item.advisory.is_kev %}<span class="badge text-bg-danger ms-1">KEV</span>{% endif %}
+            </td>
+            <td>
+              <span class="badge text-bg-{% if item.advisory.severity == 'critical' %}danger{% elif item.advisory.severity == 'high' %}warning{% else %}secondary{% endif %}">
+                {{ item.advisory.get_severity_display }}{% if item.advisory.cvss_score %} ({{ item.advisory.cvss_score }}){% endif %}
+              </span>
+            </td>
+            <td><code>{{ item.detected_version|default:"-" }}</code></td>
+            <td>{{ item.get_status_display }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="card-footer text-end">
+      <a href="{% url 'plugins:netbox_sync_plugin:vulnerabilities' %}?q={{ vuln_object_name|urlencode }}" class="btn btn-sm btn-outline-primary">Review in Control Center</a>
+    </div>
+  {% else %}
+    <div class="card-body text-muted">
+      No open CVEs matched for this asset.
+      <a href="{% url 'plugins:netbox_sync_plugin:vulnerabilities' %}?q={{ vuln_object_name|urlencode }}&amp;status=all" class="ms-1">View history</a>
+    </div>
+  {% endif %}
+</div>

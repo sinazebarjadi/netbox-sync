@@ -1,0 +1,550 @@
+"""Worker-side vulnerability feed ingestion, correlation, scheduling, and triage."""
+from datetime import datetime, time as dt_time, timedelta, timezone as dt_timezone
+from decimal import Decimal
+from email.utils import parsedate_to_datetime
+import logging
+import os
+
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
+
+from netbox_sync.locking import RedisExecutionLock, RedisLockError
+from netbox_sync.report import sanitize_text
+from netbox_sync.vuln import correlate_advisory, extract_fingerprints
+from netbox_sync.vuln.feeds import (
+    DEFAULT_FEED_URLS, fetch_cisco_psirt, fetch_cisa_kev, fetch_fortinet_psirt,
+    fetch_nvd_api, fetch_vendor_feed, probe_feed,
+)
+from .constants import QUEUE_NAME
+from .services import _scheduling_lock
+from .vuln_models import (
+    DeviceVulnerability, VulnerabilityAdvisory, VulnerabilityScanRun,
+    VulnerabilitySource, VulnerabilityState,
+)
+
+logger = logging.getLogger("netbox_sync_plugin.vuln")
+
+_CONFIDENCE_RANK = {"exact_cpe": 3, "version_range": 2, "model_only": 1}
+_ACTIVE_FINDING_STATUSES = ("open", "acknowledged")
+
+
+def _parse_advisory_timestamp(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    dt = parse_datetime(text)
+    if dt is None:
+        d = parse_date(text)
+        if d is not None:
+            dt = datetime.combine(d, dt_time.min, tzinfo=dt_timezone.utc)
+    if dt is None:
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            dt = None
+    if dt is None:
+        return None
+    if timezone.is_naive(dt):
+        dt = timezone.make_aware(dt, dt_timezone.utc)
+    return dt
+
+
+def _role_name(record):
+    role = getattr(record, "role", None) or getattr(record, "device_role", None)
+    return str(getattr(role, "name", "") or role or "").strip()
+
+
+def _model_label(record):
+    dt = getattr(record, "device_type", None)
+    if dt is not None:
+        return str(getattr(dt, "model", "") or dt or "").strip()
+    plat = getattr(record, "platform", None)
+    return str(getattr(plat, "name", "") or plat or "").strip()
+
+
+def _default_inventory_fetcher():
+    """Load NetBox Device and VirtualMachine records inside the Django worker or via REST."""
+    try:
+        from dcim.models import Device
+        from virtualization.models import VirtualMachine
+
+        devices = list(
+            Device.objects.select_related(
+                "device_type__manufacturer", "role", "site", "platform", "primary_ip4"
+            ).all()
+        )
+        vms = list(
+            VirtualMachine.objects.select_related(
+                "role", "site", "platform", "primary_ip4"
+            ).all()
+        )
+        return devices, vms
+    except ImportError:
+        pass
+
+    import pynetbox
+    from .configuration import ConfigurationService
+    from .credentials import CredentialStore
+    from .models import SyncCredential
+
+    rev = ConfigurationService(worker=True).current()
+    payload = rev.payload if rev else {}
+    url = str(payload.get("NETBOX_URL") or os.environ.get("NETBOX_URL") or "").strip()
+    cred = SyncCredential.objects.filter(name="NETBOX_TOKEN").select_related("current_version").first()
+    token = ""
+    if cred and cred.current_version_id:
+        token = CredentialStore().decrypt(cred.current_version)
+    else:
+        token = str(os.environ.get("NETBOX_TOKEN") or "").strip()
+    if not url or not token:
+        return [], []
+    nb = pynetbox.api(url, token=token)
+    verify = payload.get("NETBOX_VERIFY_TLS", True)
+    if not verify:
+        nb.http_session.verify = False
+    return list(nb.dcim.devices.all()), list(nb.virtualization.virtual_machines.all())
+
+
+class VulnerabilityService:
+    """Manage background vulnerability scans, feed sync, correlation, and triage."""
+
+    def __init__(self, job_runner=None, inventory_fetcher=None, credential_store=None):
+        self.job_runner = job_runner
+        self.inventory_fetcher = inventory_fetcher or _default_inventory_fetcher
+        self.credential_store = credential_store
+
+    def _job_runner(self):
+        if self.job_runner is None:
+            from .jobs import SyncVulnerabilityJob
+            self.job_runner = SyncVulnerabilityJob
+        return self.job_runner
+
+    @staticmethod
+    def get_state():
+        state, _ = VulnerabilityState.objects.get_or_create(
+            key="default",
+            defaults={
+                "schedule_enabled": False,
+                "interval_minutes": 720,
+                "min_confidence": "version_range",
+                "retention_runs": 60,
+            },
+        )
+        return state
+
+    @property
+    def worker_timeout(self):
+        return 1800
+
+    def has_active_scan(self):
+        return VulnerabilityScanRun.objects.filter(status__in=("queued", "running")).first()
+
+    def acquire_lock(self):
+        from django_rq import get_connection
+        lock = RedisExecutionLock(get_connection(QUEUE_NAME), key="netbox-sync:vuln-scan")
+        if not lock.acquire():
+            raise RedisLockError("Another vulnerability scan owns the execution lock")
+        return lock
+
+    def next_scheduled_scan(self, state):
+        if state is None:
+            return None
+        try:
+            jobs = [
+                job
+                for job in self._job_runner().get_jobs(state)
+                if getattr(job, "interval", None)
+                and getattr(job, "status", None) in ("pending", "scheduled")
+                and getattr(job, "scheduled", None)
+            ]
+            return min(jobs, key=lambda job: job.scheduled).scheduled if jobs else None
+        except Exception:
+            return None
+
+    def enqueue_manual(self, requester, confirm, *, trigger="manual"):
+        if confirm is not True:
+            raise ValidationError("Explicit confirmation is required to run a vulnerability scan.")
+        scan = None
+        try:
+            with _scheduling_lock(), transaction.atomic():
+                existing = VulnerabilityScanRun.objects.select_for_update().filter(
+                    status__in=("queued", "running")
+                ).first()
+                if existing:
+                    existing.newly_enqueued = False
+                    return existing
+                state = self.get_state()
+                scan = VulnerabilityScanRun.objects.create(
+                    trigger=trigger, requester=requester, status="queued"
+                )
+                job = self._job_runner().enqueue(
+                    instance=state,
+                    user=requester,
+                    queue_name=QUEUE_NAME,
+                    job_timeout=self.worker_timeout,
+                    scan_run_id=scan.pk,
+                )
+                scan.job = job
+                scan.save(update_fields=("job",))
+        except Exception as exc:
+            if scan is None:
+                raise
+            scan.finish(
+                "failed",
+                sanitize_text(f"Vulnerability scan could not be queued: {type(exc).__name__}: {exc}"),
+            )
+            scan.newly_enqueued = False
+            return scan
+        scan.newly_enqueued = True
+        return scan
+
+    def reconcile_schedule(self, state):
+        runner = self._job_runner()
+        if not state.schedule_enabled:
+            with _scheduling_lock():
+                for job in runner.get_jobs(state):
+                    if getattr(job, "interval", None) and job.status in ("pending", "scheduled"):
+                        job.delete()
+            state.last_enqueue_error = ""
+            state.save(update_fields=("last_enqueue_error",))
+            return None
+        try:
+            with _scheduling_lock(), transaction.atomic():
+                original_get_jobs = runner.get_jobs
+
+                def recurring_jobs(instance=None):
+                    return original_get_jobs(instance).filter(interval__isnull=False)
+
+                runner.get_jobs = recurring_jobs
+                try:
+                    job = runner.enqueue_once(
+                        instance=state,
+                        interval=state.interval_minutes,
+                        queue_name=QUEUE_NAME,
+                        job_timeout=self.worker_timeout,
+                    )
+                finally:
+                    runner.get_jobs = original_get_jobs
+        except Exception as exc:
+            state.last_enqueue_error = sanitize_text(
+                f"Vulnerability scheduling failed: {type(exc).__name__}: {exc}"
+            )
+            state.save(update_fields=("last_enqueue_error",))
+            return None
+        state.last_enqueue_error = ""
+        state.save(update_fields=("last_enqueue_error",))
+        return job
+
+    def _decrypt_source_secret(self, source):
+        if not source.credential_id or not source.credential.current_version_id:
+            return {}
+        from .credentials import CredentialStore
+        store = self.credential_store or CredentialStore()
+        return store.decrypt_parts(source.credential.current_version)
+
+    def _fetch_source(self, source, fingerprints):
+        secrets = self._decrypt_source_secret(source)
+        provider = source.provider
+        url = source.url or DEFAULT_FEED_URLS.get(provider, "")
+        kwargs = {
+            "verify_tls": source.verify_tls,
+            "proxy_url": source.proxy_url,
+        }
+        if provider == "cisa_kev":
+            return fetch_cisa_kev(url, **kwargs)
+        if provider == "nvd_api":
+            return fetch_nvd_api(
+                url,
+                api_key=secrets.get("value", ""),
+                fingerprints=fingerprints,
+                last_cursor=source.last_cursor,
+                **kwargs,
+            )
+        if provider == "cisco_psirt":
+            return fetch_cisco_psirt(
+                url,
+                client_id=secrets.get("username", ""),
+                client_secret=secrets.get("password", ""),
+                **kwargs,
+            )
+        if provider == "fortinet_psirt":
+            return fetch_fortinet_psirt(url, **kwargs)
+        if provider == "vendor_feed":
+            return fetch_vendor_feed(url, api_token=secrets.get("value", ""), **kwargs)
+        raise ValueError(f"Unsupported vulnerability feed provider '{provider}'")
+
+    def probe_source(self, source):
+        """Perform an explicit read-only connectivity check for one saved feed."""
+        secrets = self._decrypt_source_secret(source)
+        try:
+            status_val, message = probe_feed(
+                source.provider,
+                source.url,
+                api_key=secrets.get("value", ""),
+                client_id=secrets.get("username", ""),
+                client_secret=secrets.get("password", ""),
+                verify_tls=source.verify_tls,
+                proxy_url=source.proxy_url,
+            )
+        except Exception as exc:
+            status_val = "failed"
+            message = sanitize_text(f"{type(exc).__name__}: {exc}")
+        clean_msg = sanitize_text(message)[:500]
+        source.last_status = "ok" if status_val == "succeeded" else "error"
+        source.last_message = clean_msg
+        source.last_synced_at = timezone.now()
+        source.save(update_fields=("last_status", "last_message", "last_synced_at"))
+        return status_val == "succeeded", clean_msg
+
+    @staticmethod
+    def _upsert_advisory(record):
+        score = None
+        if record.cvss_score is not None:
+            try:
+                score = Decimal(str(round(float(record.cvss_score), 1)))
+            except Exception:
+                score = None
+        existing = VulnerabilityAdvisory.objects.filter(cve_id=record.cve_id).first()
+        pub_dt = _parse_advisory_timestamp(record.published_at)
+        mod_dt = _parse_advisory_timestamp(record.modified_at)
+        defaults = {
+            "summary": sanitize_text(record.summary or "")[:1000],
+            "severity": record.severity or "unknown",
+            "cvss_score": score,
+            "is_kev": bool(record.is_kev),
+            "published_at": pub_dt,
+            "modified_at": mod_dt,
+            "source_provider": record.provider or "",
+            "reference_url": (record.reference_url or "")[:500],
+            "remediation": sanitize_text(record.fixed_version or "")[:1000],
+            "affected_ranges": list(record.affected_ranges or ()),
+        }
+        if existing is None:
+            return VulnerabilityAdvisory.objects.create(cve_id=record.cve_id, **defaults)
+        changed = False
+        if defaults["is_kev"] and not existing.is_kev:
+            existing.is_kev = True
+            existing.severity = "critical"
+            changed = True
+        if defaults["cvss_score"] is not None and existing.cvss_score is None:
+            existing.cvss_score = defaults["cvss_score"]
+            existing.severity = defaults["severity"]
+            changed = True
+        if defaults["affected_ranges"] and len(defaults["affected_ranges"]) >= len(existing.affected_ranges or ()):
+            existing.affected_ranges = defaults["affected_ranges"]
+            changed = True
+        if defaults["summary"] and len(defaults["summary"]) > len(existing.summary or ""):
+            existing.summary = defaults["summary"]
+            changed = True
+        if defaults["remediation"] and not existing.remediation:
+            existing.remediation = defaults["remediation"]
+            changed = True
+        if defaults["reference_url"] and not existing.reference_url:
+            existing.reference_url = defaults["reference_url"]
+            changed = True
+        if mod_dt and (existing.modified_at is None or mod_dt > existing.modified_at):
+            existing.modified_at = mod_dt
+            changed = True
+        if changed:
+            existing.save()
+        return existing
+
+    def execute(self, scan, *, use_lock=True):
+        """Sync enabled feeds, correlate against NetBox inventory, and persist findings."""
+        lock = None
+        if use_lock:
+            try:
+                lock = self.acquire_lock()
+            except RedisLockError as exc:
+                msg = sanitize_text(str(exc))
+                scan.finish("failed", msg)
+                return scan
+
+        now = timezone.now()
+        scan.status = "running"
+        scan.started_at = now
+        scan.save(update_fields=("status", "started_at"))
+
+        try:
+            state = self.get_state()
+            min_confidence = state.min_confidence or "version_range"
+
+            devices, vms = self.inventory_fetcher()
+            meta_by_obj = {}
+            for d in devices:
+                oid = int(getattr(d, "id", 0) or 0)
+                if oid:
+                    meta_by_obj[("device", oid)] = {
+                        "role": _role_name(d),
+                        "model": _model_label(d),
+                    }
+            for vm in vms:
+                oid = int(getattr(vm, "id", 0) or 0)
+                if oid:
+                    meta_by_obj[("vm", oid)] = {
+                        "role": _role_name(vm),
+                        "model": _model_label(vm),
+                    }
+            fingerprints = extract_fingerprints(devices=devices, vms=vms)
+            scanned_objects = {
+                ("device" if fp.object_type == "device" else "vm", fp.object_id)
+                for fp in fingerprints
+                if fp.object_id
+            }
+
+            sources = list(
+                VulnerabilitySource.objects.filter(enabled=True)
+                .select_related("credential", "credential__current_version")
+            )
+            feeds_synced = 0
+            feeds_failed = 0
+            advisories_ingested = 0
+            advisory_source_map = {}
+
+            for src in sources:
+                try:
+                    records, cursor = self._fetch_source(src, fingerprints)
+                    for rec in records:
+                        adv = self._upsert_advisory(rec)
+                        advisories_ingested += 1
+                        advisory_source_map.setdefault(adv.pk, src)
+                    src.last_cursor = str(cursor or "")[:120]
+                    src.last_synced_at = timezone.now()
+                    src.last_status = "ok"
+                    src.last_message = f"Synced {len(records)} advisory record(s)."
+                    src.save(update_fields=("last_cursor", "last_synced_at", "last_status", "last_message"))
+                    feeds_synced += 1
+                except Exception as exc:
+                    feeds_failed += 1
+                    src.last_synced_at = timezone.now()
+                    src.last_status = "error"
+                    src.last_message = sanitize_text(f"{type(exc).__name__}: {exc}")[:500]
+                    src.save(update_fields=("last_synced_at", "last_status", "last_message"))
+                    logger.warning("Vulnerability source %s failed: %s", src.name, src.last_message)
+
+            # Correlate cached advisories with affected ranges against every fingerprint.
+            all_advisories = list(VulnerabilityAdvisory.objects.exclude(affected_ranges=[]))
+            matched_keys = set()
+            findings_new = 0
+            scan_ts = timezone.now()
+
+            for adv in all_advisories:
+                ranges = adv.affected_ranges or []
+                if not ranges:
+                    continue
+                for fp in fingerprints:
+                    matched, conf = correlate_advisory(
+                        ranges, fp, min_confidence=min_confidence
+                    )
+                    if not matched:
+                        continue
+                    kind = "device" if fp.object_type == "device" else "vm"
+                    key = (adv.pk, kind, fp.object_id)
+                    matched_keys.add(key)
+                    meta = meta_by_obj.get((kind, fp.object_id), {})
+                    existing = DeviceVulnerability.objects.filter(
+                        advisory=adv, object_kind=kind, netbox_object_id=fp.object_id
+                    ).first()
+                    src = advisory_source_map.get(adv.pk)
+                    if existing is None:
+                        DeviceVulnerability.objects.create(
+                            advisory=adv,
+                            source=src,
+                            last_scan=scan,
+                            object_kind=kind,
+                            netbox_object_id=fp.object_id,
+                            device_name=fp.device_name[:200],
+                            site_name=fp.site_name[:120],
+                            role_name=meta.get("role", "")[:120],
+                            vendor=fp.vendor[:120],
+                            model_name=meta.get("model", fp.product)[:150],
+                            detected_version=fp.version[:120],
+                            match_confidence=conf,
+                            status="open",
+                            first_seen_at=scan_ts,
+                            last_seen_at=scan_ts,
+                        )
+                        findings_new += 1
+                    else:
+                        update_fields = [
+                            "last_scan", "last_seen_at", "device_name", "site_name",
+                            "role_name", "vendor", "model_name", "detected_version",
+                            "match_confidence",
+                        ]
+                        existing.last_scan = scan
+                        existing.last_seen_at = scan_ts
+                        existing.device_name = fp.device_name[:200]
+                        existing.site_name = fp.site_name[:120]
+                        existing.role_name = meta.get("role", "")[:120]
+                        existing.vendor = fp.vendor[:120]
+                        existing.model_name = meta.get("model", fp.product)[:150]
+                        existing.detected_version = fp.version[:120]
+                        existing.match_confidence = conf
+                        if src is not None:
+                            existing.source = src
+                            update_fields.append("source")
+                        # Reopen a previously auto-mitigated finding if firmware regressed.
+                        if existing.status == "mitigated" and existing.triage_note.startswith("Auto-mitigated"):
+                            existing.status = "open"
+                            existing.triage_note = ""
+                            existing.triaged_at = None
+                            update_fields.extend(["status", "triage_note", "triaged_at"])
+                        existing.save(update_fields=tuple(update_fields))
+
+            # Auto-mitigate findings whose device was scanned cleanly this run and no longer matches.
+            findings_mitigated = 0
+            if scanned_objects:
+                active = DeviceVulnerability.objects.filter(status__in=_ACTIVE_FINDING_STATUSES)
+                for finding in active:
+                    obj_ref = (finding.object_kind, finding.netbox_object_id)
+                    if obj_ref not in scanned_objects:
+                        continue
+                    key = (finding.advisory_id, finding.object_kind, finding.netbox_object_id)
+                    if key not in matched_keys:
+                        finding.status = "mitigated"
+                        finding.triaged_at = scan_ts
+                        finding.triage_note = "Auto-mitigated: detected firmware/OS no longer matches advisory."
+                        finding.save(update_fields=("status", "triaged_at", "triage_note"))
+                        findings_mitigated += 1
+
+            open_total = DeviceVulnerability.objects.filter(status="open").count()
+            scan.feeds_synced = feeds_synced
+            scan.feeds_failed = feeds_failed
+            scan.devices_scanned = len(scanned_objects)
+            scan.advisories_ingested = advisories_ingested
+            scan.findings_open = open_total
+            scan.findings_new = findings_new
+            scan.findings_mitigated = findings_mitigated
+
+            if sources and feeds_synced == 0 and feeds_failed > 0:
+                status = "failed"
+                summary = f"All {feeds_failed} enabled vulnerability feed(s) failed."
+            elif feeds_failed > 0:
+                status = "partial"
+                summary = (
+                    f"Scanned {len(scanned_objects)} asset(s): {open_total} open CVE(s) "
+                    f"({findings_new} new, {findings_mitigated} mitigated); {feeds_failed} feed error(s)."
+                )
+            else:
+                status = "succeeded"
+                summary = (
+                    f"Scanned {len(scanned_objects)} asset(s) across {feeds_synced} feed(s): "
+                    f"{open_total} open CVE(s) ({findings_new} new, {findings_mitigated} mitigated)."
+                )
+
+            scan.finish(status, summary)
+            state.last_scan_at = scan.finished_at
+            state.save(update_fields=("last_scan_at",))
+            VulnerabilityScanRun.enforce_retention(state.retention_runs)
+            return scan
+        except Exception as exc:
+            scan.finish("failed", sanitize_text(f"Vulnerability scan error: {type(exc).__name__}: {exc}"))
+            raise
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:
+                    pass

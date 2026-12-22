@@ -1,7 +1,7 @@
 """Plugin URLs; execution and configuration changes are deliberately POST-only."""
 from django.urls import path
 
-from . import cancellation_views, catalog_views, configuration_views, tests_views, views
+from . import cancellation_views, catalog_views, configuration_views, tests_views, views, vuln_views
 
 app_name = "netbox_sync_plugin"
 
@@ -34,4 +34,15 @@ urlpatterns = [
     path("settings/history/<uuid:revision_uuid>/retry/", configuration_views.RetryActivationView.as_view(), name="retry_activation"),
     path("tests/", tests_views.ConnectionTestView.as_view(), name="connection_tests"),
     path("tests/status/", tests_views.ConnectionTestStatusView.as_view(), name="connection_tests_status"),
+    path("vulnerabilities/", vuln_views.VulnerabilitiesView.as_view(), name="vulnerabilities"),
+    path("vulnerabilities/status/", vuln_views.VulnerabilitiesStatusView.as_view(), name="vulnerabilities_status"),
+    path("vulnerabilities/api/", vuln_views.VulnerabilityApiView.as_view(), name="vulnerabilities_api"),
+    path("vulnerabilities/scan/", vuln_views.RunVulnerabilityScanView.as_view(), name="vulnerability_scan"),
+    path("vulnerabilities/schedule/", vuln_views.VulnerabilityScheduleView.as_view(), name="vulnerability_schedule"),
+    path("vulnerabilities/findings/<uuid:finding_uuid>/triage/", vuln_views.TriageFindingView.as_view(), name="vulnerability_triage"),
+    path("vulnerabilities/feeds/", vuln_views.VulnerabilityFeedsView.as_view(), name="vulnerability_feeds"),
+    path("vulnerabilities/feeds/add/", vuln_views.VulnerabilityFeedFormView.as_view(), name="vulnerability_feed_add"),
+    path("vulnerabilities/feeds/<uuid:object_uuid>/edit/", vuln_views.VulnerabilityFeedFormView.as_view(), name="vulnerability_feed_edit"),
+    path("vulnerabilities/feeds/<uuid:object_uuid>/probe/", vuln_views.VulnerabilityFeedProbeView.as_view(), name="vulnerability_feed_probe"),
+    path("vulnerabilities/feeds/<uuid:object_uuid>/toggle/", vuln_views.VulnerabilityFeedToggleView.as_view(), name="vulnerability_feed_toggle"),
 ]

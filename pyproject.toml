@@ -34,6 +34,7 @@ exclude = ["tests*", "netbox-mcp*"]
 netbox_sync_plugin = [
     "migrations/*.py",
     "templates/netbox_sync_plugin/*.html",
+    "templates/netbox_sync_plugin/inc/*.html",
     "static/netbox_sync_plugin/*.css",
     "static/netbox_sync_plugin/*.js",
 ]

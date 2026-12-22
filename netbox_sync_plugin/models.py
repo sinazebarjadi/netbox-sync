@@ -159,6 +159,10 @@ from .configuration_models import (  # noqa: E402
     SyncCredential, SyncCredentialVersion,
 )
 from .catalog_models import SyncCollectorProfile, SyncCollectorSourceOptions, SyncMapping  # noqa: E402
+from .vuln_models import (  # noqa: E402
+    DeviceVulnerability, VulnerabilityAdvisory, VulnerabilityScanRun,
+    VulnerabilitySource, VulnerabilityState,
+)
 
 __all__ = [
     "SyncState", "SyncRun", "SyncFamilyResult", "SyncIssue",
@@ -166,4 +170,6 @@ __all__ = [
     "SyncConfigurationRevision", "SyncConfigurationState", "SyncCredential",
     "SyncCredentialVersion", "SyncConfigurationActivation",
     "SyncConfigurationEvent", "SyncConnectionTest",
+    "VulnerabilityState", "VulnerabilitySource", "VulnerabilityAdvisory",
+    "VulnerabilityScanRun", "DeviceVulnerability",
 ]

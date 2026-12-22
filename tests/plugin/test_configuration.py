@@ -11,9 +11,11 @@ from netbox_sync_plugin.catalog_models import (
 
 from netbox_sync_plugin.configuration import ActivationError, ConfigurationService
 from netbox_sync_plugin.models import (
-    SyncConfigurationActivation, SyncConfigurationEvent, SyncConfigurationRevision,
-    SyncConfigurationState, SyncConnectionTest, SyncCredential, SyncCredentialVersion,
-    SyncFamilyResult, SyncIssue, SyncRun, SyncState,
+    DeviceVulnerability, SyncConfigurationActivation, SyncConfigurationEvent,
+    SyncConfigurationRevision, SyncConfigurationState, SyncConnectionTest,
+    SyncCredential, SyncCredentialVersion, SyncFamilyResult, SyncIssue, SyncRun,
+    SyncState, VulnerabilityAdvisory, VulnerabilityScanRun, VulnerabilitySource,
+    VulnerabilityState,
 )
 
 
@@ -26,6 +28,8 @@ def configuration_tables():
         SyncConfigurationState, SyncState, SyncRun, SyncFamilyResult, SyncIssue,
         SyncConfigurationActivation, SyncConnectionTest, SyncConfigurationEvent,
         SyncCollectorProfile, SyncCollectorSourceOptions, SyncMapping,
+        VulnerabilityState, VulnerabilitySource, VulnerabilityAdvisory,
+        VulnerabilityScanRun, DeviceVulnerability,
     )
     with connection.schema_editor() as editor:
         for model in (Permission, Group, get_user_model(), Job, *models):

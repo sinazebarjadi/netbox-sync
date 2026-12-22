@@ -1,0 +1,53 @@
+/* Vulnerability Intelligence extensions (paired with control-center.css & operations.css) */
+.vuln-kev-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: var(--nbx-err-soft);
+  color: var(--nbx-err);
+  border: 1px solid var(--nbx-err);
+}
+
+.vuln-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.vuln-filter-bar input[type="search"],
+.vuln-filter-bar select {
+  padding: 0.42rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid var(--nbx-border);
+  background: var(--nbx-surface-alt);
+  color: var(--nbx-text);
+  font-size: 0.82rem;
+}
+
+.vuln-filter-bar input[type="search"] {
+  min-width: 15rem;
+  flex: 1 1 15rem;
+}
+
+.vuln-triage-form {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.vuln-triage-form select,
+.vuln-triage-form input[type="text"] {
+  padding: 0.25rem 0.45rem;
+  border-radius: 5px;
+  border: 1px solid var(--nbx-border);
+  background: var(--nbx-surface-alt);
+  color: var(--nbx-text);
+  font-size: 0.75rem;
+}

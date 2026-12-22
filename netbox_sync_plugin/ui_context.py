@@ -21,9 +21,17 @@ def control_center_context(request, *, active_tab, audit_subtab="probes"):
 
     sources_count = None
     creds_count = None
+    vuln_open_count = None
     active_rev = None
     worker_status = "idle"
     worker_label = "Idle"
+
+    try:
+        from .models import DeviceVulnerability
+        count = DeviceVulnerability.objects.filter(status="open").count()
+        vuln_open_count = count if count > 0 else None
+    except Exception:
+        pass
 
     if is_superuser:
         try:
@@ -63,6 +71,13 @@ def control_center_context(request, *, active_tab, audit_subtab="probes"):
             "url": _plugin_url("operations"),
             "active": active_tab == "operations",
             "badge": None,
+        })
+        tabs.append({
+            "key": "vulnerabilities",
+            "label": "Vulnerabilities",
+            "url": _plugin_url("vulnerabilities"),
+            "active": active_tab == "vulnerabilities",
+            "badge": vuln_open_count,
         })
     if is_superuser:
         tabs.extend([
