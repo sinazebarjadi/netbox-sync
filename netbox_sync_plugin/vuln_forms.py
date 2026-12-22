@@ -4,8 +4,11 @@ from django.core.exceptions import ValidationError
 
 from netbox_sync.vuln.feeds import DEFAULT_FEED_URLS
 from .catalog_forms import UUIDModelChoiceField
+from .configuration_forms import WriteOnlyPasswordInput
 from .models import SyncCredential, VulnerabilitySource
-from .vuln_models import VULN_CONFIDENCE_CHOICES, VULN_PROVIDER_CREDENTIAL_KINDS
+from .vuln_models import (
+    VULN_CONFIDENCE_CHOICES, VULN_PROVIDER_CREDENTIAL_KINDS, _validate_http_url,
+)
 
 
 class VulnerabilityScheduleForm(forms.Form):
@@ -93,6 +96,79 @@ class VulnerabilitySourceForm(forms.ModelForm):
                 f"Provider requires credential type {', '.join(allowed)}, got '{cred.kind}'.",
             )
         proxy_url = str(cleaned.get("proxy_url") or "").strip()
-        if proxy_url and not (proxy_url.startswith("http://") or proxy_url.startswith("https://")):
-            raise ValidationError({"proxy_url": "Proxy URL must start with http:// or https://."})
+        if proxy_url:
+            _validate_http_url(
+                proxy_url,
+                label="Proxy URL",
+                allow_blank=True,
+                allowed_schemes=("http", "https", "socks5", "socks5h"),
+            )
+        return cleaned
+
+
+class VulnerabilityProxyForm(forms.Form):
+    """Global HTTP/HTTPS/SOCKS5 proxy + write-only username/password for vendor CVE checks."""
+
+    proxy_url = forms.CharField(
+        required=False,
+        max_length=300,
+        label="Vendor Check Proxy URL",
+        help_text="Proxy server used by the worker when fetching vendor advisories (e.g. http://proxy.corp:3128).",
+        widget=forms.TextInput(attrs={"class": "form-control", "placeholder": "http://proxy.corp:3128"}),
+    )
+    proxy_username = forms.CharField(
+        required=False,
+        max_length=200,
+        label="Proxy Username",
+        help_text="Stored encrypted in Credentials Vault; leave blank to retain saved proxy username/password.",
+        widget=WriteOnlyPasswordInput(attrs={"class": "form-control", "autocomplete": "off"}),
+    )
+    proxy_password = forms.CharField(
+        required=False,
+        strip=False,
+        max_length=500,
+        label="Proxy Password",
+        help_text="Write-only proxy password.",
+        widget=WriteOnlyPasswordInput(attrs={"class": "form-control", "autocomplete": "new-password"}),
+    )
+    proxy_credential = UUIDModelChoiceField(
+        queryset=SyncCredential.objects.none(),
+        required=False,
+        empty_label="Use entered username/password above (or no auth)",
+        label="Or select existing credential",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    clear_proxy = forms.BooleanField(
+        required=False,
+        label="Clear saved proxy URL and unlink proxy authentication",
+    )
+
+    def __init__(self, *args, state=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["proxy_credential"].queryset = SyncCredential.objects.filter(
+            kind="username_password"
+        ).order_by("name")
+        if state is not None and not self.is_bound:
+            self.fields["proxy_url"].initial = state.proxy_url or ""
+            if state.proxy_credential_id:
+                self.fields["proxy_credential"].initial = state.proxy_credential
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("clear_proxy"):
+            return cleaned
+        raw_url = str(cleaned.get("proxy_url") or "").strip()
+        if raw_url:
+            cleaned["proxy_url"] = _validate_http_url(
+                raw_url,
+                label="Proxy URL",
+                allow_blank=True,
+                allowed_schemes=("http", "https", "socks5", "socks5h"),
+            )
+        user = str(cleaned.get("proxy_username") or "").strip()
+        pwd = str(cleaned.get("proxy_password") or "")
+        if bool(user) != bool(pwd):
+            raise ValidationError("Provide both Proxy Username and Proxy Password, or leave both blank.")
+        if (user and pwd) and not raw_url:
+            raise ValidationError("Enter a Proxy URL when setting a proxy username and password.")
         return cleaned

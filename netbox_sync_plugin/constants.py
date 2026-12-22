@@ -26,4 +26,5 @@ SINGLE_DEVICE_FAMILIES = (
     ("hikvision", "Hikvision NVR"),
     ("dahua", "Dahua NVR"),
     ("unv", "Uniview NVR"),
+    ("mikrotik", "MikroTik RouterOS"),
 )

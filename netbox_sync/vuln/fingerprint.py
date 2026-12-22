@@ -6,6 +6,7 @@ import re
 _VERSION_TOKEN_RE = re.compile(
     r"(?:v(?:er)?\.?\s*)?(\d+(?:\.\d+)+(?:[a-zA-Z]\d*|[uU]\d+)?)",
 )
+_MAJOR_TOKEN_RE = re.compile(r"\b(20\d{2}|10|11|\d{1,2})\b")
 
 
 @dataclass(frozen=True)
@@ -23,14 +24,18 @@ class DeviceFingerprint:
     raw_label: str
 
 
-def extract_clean_version(raw):
-    """Extract normalized version string (e.g. '7.2.8', '17.9.4a', '8.0u2') from messy firmware text."""
+def extract_clean_version(raw, *, allow_major_only=False):
+    """Extract normalized version string (e.g. '7.2.8', '17.9.4a', '2022') from firmware/OS text."""
     text = str(raw or "").strip()
     if not text:
         return ""
     match = _VERSION_TOKEN_RE.search(text)
     if match:
         return match.group(1).lower()
+    if allow_major_only:
+        major = _MAJOR_TOKEN_RE.search(text)
+        if major:
+            return major.group(1).lower()
     return ""
 
 
@@ -84,16 +89,24 @@ def fingerprint_device(record):
     ip = _primary_ip_text(record)
     site = _site_name(record)
     out = []
+    seen_keys = set()
 
-    def add(family, vendor, product, raw_ver, cpe_prefix):
+    def add(family, vendor, product, raw_ver, cpe_prefix, *, allow_empty_ver=False):
         ver = extract_clean_version(raw_ver)
-        if not ver and not raw_ver:
+        if not ver and not (raw_ver if allow_empty_ver else False):
             return
+        key = (vendor, product, ver, cpe_prefix)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
         out.append(DeviceFingerprint(
             object_type="device",
             object_id=obj_id,
             device_name=name,
-            device_ip=ip or str(cf.get("bmc_ip") or cf.get("cisco_ip") or cf.get("fortigate_ip") or ""),
+            device_ip=ip or str(
+                cf.get("bmc_ip") or cf.get("cisco_ip") or cf.get("fortigate_ip")
+                or cf.get("cam_ip") or cf.get("nvr_ip") or cf.get("mikrotik_ip") or ""
+            ),
             site_name=site,
             family=family,
             vendor=vendor,
@@ -104,39 +117,100 @@ def fingerprint_device(record):
         ))
 
     if cf.get("fortigate_firmware") or cf.get("fortigate_enabled"):
-        add("fortigate", "fortinet", "fortios", cf.get("fortigate_firmware"), "cpe:2.3:o:fortinet:fortios")
-    if cf.get("cisco_firmware") or cf.get("cisco_enabled"):
-        fw = str(cf.get("cisco_firmware") or "")
-        prod = "ios_xe" if ("xe" in fw.lower() or "c9" in model_l or "3850" in model_l or "3650" in model_l) else "ios"
-        add("cisco", "cisco", prod, fw, f"cpe:2.3:o:cisco:{prod}")
-    if cf.get("redfish_bios_version") or cf.get("redfish_enabled"):
-        if "hpe" in mfr or "hewlett" in mfr or "proliant" in model_l:
-            add("redfish", "hpe", "proliant_system_rom", cf.get("redfish_bios_version"), "cpe:2.3:o:hpe:proliant_system_rom")
-        elif "dell" in mfr or "poweredge" in model_l:
-            add("redfish", "dell", "poweredge_bios", cf.get("redfish_bios_version"), "cpe:2.3:o:dell:poweredge_bios")
+        add("fortigate", "fortinet", "fortios", cf.get("fortigate_firmware") or platform, "cpe:2.3:o:fortinet:fortios")
+
+    fweb_fw = cf.get("fortiweb_firmware") or cf.get("sw_version") or (platform if "fortiweb" in model_l else "")
+    if "fortiweb" in model_l or cf.get("fortiweb_firmware") or cf.get("fortiweb_enabled"):
+        add("fortiweb", "fortinet", "fortiweb", fweb_fw, "cpe:2.3:a:fortinet:fortiweb")
+
+    ftd_fw = cf.get("ftd_firmware") or cf.get("sw_version") or (platform if ("ftd" in model_l or "firepower" in model_l) else "")
+    if "fmc" in model_l or "firepower management" in model_l:
+        add("fmc", "cisco", "firepower_management_center", ftd_fw, "cpe:2.3:a:cisco:firepower_management_center")
+    elif cf.get("ftd_firmware") or cf.get("ftd_enabled") or ("ftd" in model_l or "firepower" in model_l):
+        add("fmc", "cisco", "firepower_threat_defense", ftd_fw, "cpe:2.3:a:cisco:firepower_threat_defense")
+
+    if cf.get("cisco_firmware") or cf.get("cisco_enabled") or ("cisco" in mfr and "ftd" not in model_l and "fmc" not in model_l and platform):
+        fw = str(cf.get("cisco_firmware") or platform or "")
+        if "nx" in model_l or "nexus" in model_l or "nx-os" in platform_l:
+            prod = "nx-os"
+        elif "xe" in fw.lower() or "xe" in platform_l or "c9" in model_l or "3850" in model_l or "3650" in model_l:
+            prod = "ios_xe"
         else:
-            add("redfish", mfr or "generic", "bmc_firmware", cf.get("redfish_bios_version"), "cpe:2.3:o:generic:bmc")
+            prod = "ios"
+        add("cisco", "cisco", prod, fw, f"cpe:2.3:o:cisco:{prod}")
+
+    if cf.get("redfish_bios_version") or cf.get("redfish_enabled"):
+        bios_ver = cf.get("redfish_bios_version")
+        if "hpe" in mfr or mfr == "hp" or "hewlett" in mfr or "proliant" in model_l:
+            add("redfish", "hpe", "proliant_system_rom", bios_ver, "cpe:2.3:o:hpe:proliant_system_rom")
+        elif "dell" in mfr or "poweredge" in model_l:
+            add("redfish", "dell", "poweredge_bios", bios_ver, "cpe:2.3:o:dell:poweredge_bios")
+        else:
+            add("redfish", mfr or "generic", "bmc_firmware", bios_ver, "cpe:2.3:o:generic:bmc")
+
     if cf.get("storage_firmware") or cf.get("storage_enabled"):
-        add("storage", "hpe", "msa_storage", cf.get("storage_firmware"), "cpe:2.3:o:hpe:msa_storage")
-    if cf.get("san_switch_firmware") or cf.get("san_switch_enabled"):
-        add("san_switch", "broadcom", "fabric_os", cf.get("san_switch_firmware"), "cpe:2.3:o:broadcom:fabric_os")
-    if cf.get("wlc_firmware"):
-        add("ruckus", "commscope", "zonedirector", cf.get("wlc_firmware"), "cpe:2.3:o:commscope:zonedirector")
-    if cf.get("unifi_version"):
-        add("unifi", "ui", "unifi_network_application", cf.get("unifi_version"), "cpe:2.3:a:ui:unifi_network_application")
-    if cf.get("nvr_firmware"):
-        if "hikvision" in mfr:
-            add("hikvision", "hikvision", "nvr_firmware", cf.get("nvr_firmware"), "cpe:2.3:o:hikvision:nvr")
-        elif "dahua" in mfr:
-            add("dahua", "dahua", "nvr_firmware", cf.get("nvr_firmware"), "cpe:2.3:o:dahua:nvr")
+        add("storage", "hpe", "msa_storage", cf.get("storage_firmware") or platform, "cpe:2.3:o:hpe:msa_storage")
+
+    if cf.get("san_switch_firmware") or cf.get("san_switch_enabled") or "brocade" in mfr:
+        add("san_switch", "brocade", "fabric_os", cf.get("san_switch_firmware") or platform, "cpe:2.3:o:brocade:fabric_os")
+
+    if cf.get("wlc_firmware") or cf.get("wlc_enabled"):
+        add("ruckus", "commscope", "zonedirector", cf.get("wlc_firmware") or platform, "cpe:2.3:o:commscope:zonedirector")
+
+    if cf.get("unifi_version") or cf.get("unifi_enabled"):
+        add("unifi", "ui", "unifi_network_application", cf.get("unifi_version") or platform, "cpe:2.3:a:ui:unifi_network_application")
+
+    if cf.get("wap_firmware"):
+        if "ubiquiti" in mfr or "unifi" in model_l or "u7" in model_l or "uap" in model_l:
+            add("unifi", "ui", "unifi_ap_firmware", cf.get("wap_firmware"), "cpe:2.3:o:ui:unifi_access_point_firmware")
+        else:
+            add("ruckus", "commscope", "ruckus_ap_firmware", cf.get("wap_firmware"), "cpe:2.3:o:commscope:zonedirector")
+
+    nvr_or_cam_fw = cf.get("nvr_firmware") or cf.get("cam_firmware")
+    if nvr_or_cam_fw:
+        is_cam = bool(cf.get("cam_firmware") and not cf.get("nvr_firmware"))
+        if "hikvision" in mfr or "ds-" in model_l or "hikvision" in model_l:
+            prod = "ip_camera_firmware" if is_cam else "nvr_firmware"
+            cpe = "cpe:2.3:o:hikvision:ip_camera_firmware" if is_cam else "cpe:2.3:o:hikvision:nvr"
+            add("hikvision", "hikvision", prod, nvr_or_cam_fw, cpe)
+        elif "dahua" in mfr or "dh-" in model_l or "ipc" in model_l:
+            add("dahua", "dahua", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:dahua:nvr")
         elif "uniview" in mfr or "unv" in mfr:
-            add("unv", "uniview", "nvr_firmware", cf.get("nvr_firmware"), "cpe:2.3:o:uniview:nvr")
-    if "fortiweb" in model_l and cf.get("sw_version"):
-        add("fortiweb", "fortinet", "fortiweb", cf.get("sw_version"), "cpe:2.3:a:fortinet:fortiweb")
-    if ("ftd" in model_l or "firepower" in model_l) and cf.get("sw_version"):
-        add("fmc", "cisco", "firepower_threat_defense", cf.get("sw_version"), "cpe:2.3:a:cisco:firepower_threat_defense")
+            add("unv", "uniview", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:uniview:nvr")
+        elif "exsem" in mfr:
+            add("hikvision", "exsem", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:exsem:nvr")
+        elif "simaran" in mfr:
+            add("hikvision", "simaran", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:simaran:nvr")
+
+    mt_fw = cf.get("mikrotik_firmware") or (cf.get("sw_version") or platform if "mikrotik" in mfr else "")
+    if mt_fw and ("mikrotik" in mfr or cf.get("mikrotik_firmware") or cf.get("mikrotik_enabled")):
+        add("mikrotik", "mikrotik", "routeros", mt_fw, "cpe:2.3:o:mikrotik:routeros")
+
     if "esxi" in platform_l or "vmware" in platform_l:
-        add("vcenter", "vmware", "esxi", platform, "cpe:2.3:o:vmware:esxi")
+        if "vcenter" in platform_l or "vcsa" in model_l:
+            add("vcenter", "vmware", "vcenter_server", platform, "cpe:2.3:a:vmware:vcenter_server")
+        else:
+            add("vcenter", "vmware", "esxi", platform, "cpe:2.3:o:vmware:esxi")
+
+    # Common enterprise network/storage/security gear via platform or sw_version
+    generic_ver = cf.get("sw_version") or platform
+    if generic_ver:
+        if "palo alto" in mfr or "pan-os" in platform_l:
+            add("firewall", "paloaltonetworks", "pan-os", generic_ver, "cpe:2.3:o:paloaltonetworks:pan-os")
+        elif "juniper" in mfr or "junos" in platform_l:
+            add("switch", "juniper", "junos", generic_ver, "cpe:2.3:o:juniper:junos")
+        elif "aruba" in mfr or "arubaos" in platform_l:
+            add("switch", "arubanetworks", "arubaos", generic_ver, "cpe:2.3:o:arubanetworks:arubaos")
+        elif "synology" in mfr or "dsm" in platform_l:
+            add("storage", "synology", "diskstation_manager", generic_ver, "cpe:2.3:a:synology:diskstation_manager")
+        elif "qnap" in mfr or "qts" in platform_l:
+            add("storage", "qnap", "qts", generic_ver, "cpe:2.3:o:qnap:qts")
+        elif "schneider" in mfr or "apc" in mfr:
+            add("pdu", "schneider-electric", "apc_firmware", generic_ver, "cpe:2.3:o:schneider-electric:apc")
+        elif "pfsense" in platform_l or "pfsense" in model_l:
+            add("firewall", "netgate", "pfsense", generic_ver, "cpe:2.3:a:netgate:pfsense")
+        elif "opnsense" in platform_l or "opnsense" in model_l:
+            add("firewall", "opnsense", "opnsense", generic_ver, "cpe:2.3:a:opnsense:opnsense")
 
     return out
 
@@ -154,15 +228,26 @@ def fingerprint_vm(record):
     site = _site_name(record)
 
     rules = (
+        ("windows server 2025", "microsoft", "windows_server_2025", "cpe:2.3:o:microsoft:windows_server_2025"),
         ("windows server 2022", "microsoft", "windows_server_2022", "cpe:2.3:o:microsoft:windows_server_2022"),
         ("windows server 2019", "microsoft", "windows_server_2019", "cpe:2.3:o:microsoft:windows_server_2019"),
         ("windows server 2016", "microsoft", "windows_server_2016", "cpe:2.3:o:microsoft:windows_server_2016"),
+        ("windows server 2012", "microsoft", "windows_server_2012", "cpe:2.3:o:microsoft:windows_server_2012"),
+        ("windows server 2008", "microsoft", "windows_server_2008", "cpe:2.3:o:microsoft:windows_server_2008"),
+        ("windows 11", "microsoft", "windows_11", "cpe:2.3:o:microsoft:windows_11"),
+        ("windows 10", "microsoft", "windows_10", "cpe:2.3:o:microsoft:windows_10"),
         ("ubuntu", "canonical", "ubuntu_linux", "cpe:2.3:o:canonical:ubuntu_linux"),
         ("red hat", "redhat", "enterprise_linux", "cpe:2.3:o:redhat:enterprise_linux"),
         ("rhel", "redhat", "enterprise_linux", "cpe:2.3:o:redhat:enterprise_linux"),
+        ("rocky linux", "rocky", "rocky_linux", "cpe:2.3:o:rocky:rocky_linux"),
+        ("almalinux", "almalinux", "almalinux", "cpe:2.3:o:almalinux:almalinux"),
+        ("oracle linux", "oracle", "linux", "cpe:2.3:o:oracle:linux"),
         ("centos", "centos", "centos", "cpe:2.3:o:centos:centos"),
         ("debian", "debian", "debian_linux", "cpe:2.3:o:debian:debian_linux"),
+        ("photon os", "vmware", "photon_os", "cpe:2.3:o:vmware:photon_os"),
+        ("vcenter", "vmware", "vcenter_server", "cpe:2.3:a:vmware:vcenter_server"),
         ("vmware", "vmware", "esxi", "cpe:2.3:o:vmware:esxi"),
+        ("freebsd", "freebsd", "freebsd", "cpe:2.3:o:freebsd:freebsd"),
     )
     for keyword, vendor, product, cpe_prefix in rules:
         if keyword in plat_l:
@@ -175,7 +260,7 @@ def fingerprint_vm(record):
                 family="vcenter",
                 vendor=vendor,
                 product=product,
-                version=extract_clean_version(platform),
+                version=extract_clean_version(platform, allow_major_only=True),
                 cpe_prefix=cpe_prefix,
                 raw_label=platform[:120],
             )]

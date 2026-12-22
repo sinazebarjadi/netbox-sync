@@ -17,6 +17,17 @@ VULN_PROVIDER_CHOICES = (
     ("nvd_api", "NIST NVD API v2.0"),
     ("cisco_psirt", "Cisco PSIRT OpenVuln"),
     ("fortinet_psirt", "Fortinet PSIRT"),
+    ("paloalto_api", "Palo Alto Networks Advisories"),
+    ("broadcom_vmsa", "Broadcom / VMware VMSA & Brocade"),
+    ("hpe_bulletin", "HPE Security Bulletins"),
+    ("hikvision_psirt", "Hikvision Security Advisories"),
+    ("mikrotik_rss", "MikroTik Security RSS"),
+    ("ubiquiti_sec", "Ubiquiti Security Advisories"),
+    ("microsoft_msrc", "Microsoft MSRC CVRF"),
+    ("redhat_sec", "Red Hat / CentOS / Rocky API"),
+    ("ubuntu_usn", "Ubuntu Security Notices"),
+    ("debian_tracker", "Debian Security Tracker"),
+    ("osv_api", "OSV Advisory API"),
     ("vendor_feed", "Vendor / Local JSON Feed"),
 )
 
@@ -25,6 +36,17 @@ VULN_PROVIDER_CREDENTIAL_KINDS = {
     "nvd_api": ("api_key",),
     "cisco_psirt": ("username_password",),
     "fortinet_psirt": (),
+    "paloalto_api": (),
+    "broadcom_vmsa": (),
+    "hpe_bulletin": (),
+    "hikvision_psirt": (),
+    "mikrotik_rss": (),
+    "ubiquiti_sec": (),
+    "microsoft_msrc": (),
+    "redhat_sec": (),
+    "ubuntu_usn": (),
+    "debian_tracker": (),
+    "osv_api": (),
     "vendor_feed": ("api_token", "api_key"),
 }
 
@@ -39,6 +61,7 @@ VULN_SEVERITY_CHOICES = (
 VULN_CONFIDENCE_CHOICES = (
     ("exact_cpe", "Exact CPE"),
     ("version_range", "Version range"),
+    ("os_family", "OS / Platform match"),
     ("model_only", "Model / OS match"),
 )
 
@@ -55,20 +78,21 @@ VULN_OBJECT_KIND_CHOICES = (
 )
 
 
-def _validate_http_url(value, *, label="URL", allow_blank=False):
+def _validate_http_url(value, *, label="URL", allow_blank=False, allowed_schemes=("http", "https")):
     text = str(value or "").strip()
     if not text:
         if allow_blank:
             return ""
         raise ValidationError(f"{label} is required.")
     parsed = urlparse(text)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        raise ValidationError(f"{label} must use http:// or https:// with a host.")
+    if parsed.scheme.lower() not in allowed_schemes or not parsed.netloc:
+        schemes = "/".join(f"{s}://" for s in allowed_schemes)
+        raise ValidationError(f"{label} must use {schemes} with a host.")
     return text
 
 
 class VulnerabilityState(JobsMixin, models.Model):
-    """Singleton schedule and policy state for background vulnerability scans."""
+    """Singleton schedule, proxy, and policy state for background vulnerability scans."""
 
     key = models.CharField(max_length=32, unique=True, default="default")
     schedule_enabled = models.BooleanField(default=False)
@@ -77,6 +101,14 @@ class VulnerabilityState(JobsMixin, models.Model):
     )
     min_confidence = models.CharField(
         max_length=20, choices=VULN_CONFIDENCE_CHOICES, default="version_range"
+    )
+    proxy_url = models.CharField(max_length=300, blank=True)
+    proxy_credential = models.ForeignKey(
+        "SyncCredential",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="vulnerability_proxy_states",
     )
     last_enqueue_error = models.CharField(max_length=500, blank=True)
     last_scan_at = models.DateTimeField(null=True, blank=True)
@@ -125,7 +157,8 @@ class VulnerabilitySource(models.Model):
     def clean(self):
         self.url = _validate_http_url(self.url, label="Feed URL", allow_blank=False)
         self.proxy_url = _validate_http_url(
-            self.proxy_url, label="Proxy URL", allow_blank=True
+            self.proxy_url, label="Proxy URL", allow_blank=True,
+            allowed_schemes=("http", "https", "socks5", "socks5h"),
         )
         allowed_kinds = VULN_PROVIDER_CREDENTIAL_KINDS.get(self.provider, ())
         if self.credential_id and allowed_kinds and self.credential.kind not in allowed_kinds:

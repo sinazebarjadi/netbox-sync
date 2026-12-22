@@ -82,13 +82,13 @@ def _fake_device(obj_id=101, name="fw-core-01", mfr="Fortinet", model="FortiGate
     )
 
 
-def _fake_vm(obj_id=202, name="esx-app-01", guest_os="Ubuntu 22.04.3 LTS"):
+def _fake_vm(obj_id=202, name="esx-app-01", guest_os="Ubuntu 22.04.3 LTS", platform_name=None):
     return SimpleNamespace(
         id=obj_id,
         name=name,
         site=SimpleNamespace(name="DC1"),
         role=SimpleNamespace(name="Server"),
-        platform=SimpleNamespace(name="Ubuntu"),
+        platform=SimpleNamespace(name=platform_name) if platform_name else None,
         primary_ip4=SimpleNamespace(address="10.0.1.10/24"),
         custom_field_data={"vc_guest_os": guest_os},
     )
@@ -546,3 +546,152 @@ def test_nvd_round_robin_versioned_queries_and_cancel_queued_scan(admin_client, 
     assert resp.status_code == 302
     scan.refresh_from_db()
     assert scan.status == "cancelled"
+
+
+def test_extended_fingerprints_and_mikrotik_collector(monkeypatch):
+    cam = _fake_device(301, "cam-gate-01", "Hikvision", "DS-2CD1143G0-I", {"cam_firmware": "V5.7.15"})
+    ap = _fake_device(302, "ap-lobby-01", "Ubiquiti", "U7PG2", {"wap_firmware": "6.6.73"})
+    mt = _fake_device(303, "rtr-branch-01", "MikroTik", "CCR2004", {"mikrotik_firmware": "7.15.3"})
+    ftd = _fake_device(304, "ftd-edge-01", "Cisco", "Firepower 1120", {"ftd_firmware": "7.4.1"})
+    fweb = _fake_device(305, "waf-edge-01", "Fortinet", "FortiWeb 1000E", {"fortiweb_firmware": "7.2.12"})
+    vm25 = _fake_vm(306, "win25-app", "Microsoft Windows Server 2025 (64-bit)")
+    vm_rocky = _fake_vm(307, "rocky-db", "Rocky Linux (64-bit)")
+
+    fps = extract_fingerprints(devices=[cam, ap, mt, ftd, fweb], vms=[vm25, vm_rocky])
+    by_name = {fp.device_name: fp for fp in fps}
+    assert by_name["cam-gate-01"].vendor == "hikvision" and by_name["cam-gate-01"].version == "5.7.15"
+    assert by_name["ap-lobby-01"].vendor == "ui" and by_name["ap-lobby-01"].version == "6.6.73"
+    assert by_name["rtr-branch-01"].vendor == "mikrotik" and by_name["rtr-branch-01"].version == "7.15.3"
+    assert by_name["ftd-edge-01"].product == "firepower_threat_defense" and by_name["ftd-edge-01"].version == "7.4.1"
+    assert by_name["waf-edge-01"].product == "fortiweb" and by_name["waf-edge-01"].version == "7.2.12"
+    assert by_name["win25-app"].product == "windows_server_2025" and by_name["win25-app"].version == "2025"
+    assert by_name["rocky-db"].vendor == "rocky"
+
+    # OS-level advisory matches only when min_confidence allows os_family
+    os_ranges = [{"vendor": "microsoft", "product": "windows_server_2025", "os_level": True}]
+    assert correlate_advisory(os_ranges, by_name["win25-app"], min_confidence="version_range") == (False, "")
+    assert correlate_advisory(os_ranges, by_name["win25-app"], min_confidence="os_family") == (True, "os_family")
+
+    # MikroTik collector SSH parser
+    from netbox_sync.collectors import mikrotik
+    monkeypatch.setattr(mikrotik, "is_port_open", lambda ip, port, **kw: True)
+
+    class FakeMtSess:
+        def __init__(self, *a, **kw):
+            pass
+
+        def run(self, cmd):
+            if "resource" in cmd:
+                return "version: 7.15.3 (stable)\nboard-name: CCR2004-1G-12S+2XS\n"
+            if "routerboard" in cmd:
+                return "model: CCR2004-1G-12S+2XS\nserial-number: MT123456\n"
+            return "name: rtr-hq-01\n"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mikrotik, "MikroTikSession", FakeMtSess)
+    probe = mikrotik.probe_mikrotik("192.0.2.50")
+    assert probe["firmware"] == "7.15.3" and probe["serial"] == "MT123456" and probe["hostname"] == "rtr-hq-01"
+
+
+def test_settings_authenticated_proxy_and_worker_resolution(admin_client):
+    settings_url = _url("general_settings")
+    proxy_post_url = _url("vulnerability_proxy_settings")
+    tok = _csrf_token(admin_client, settings_url)
+
+    html = admin_client.get(settings_url).content.decode("utf-8")
+    assert "Vulnerability Check Proxy" in html
+
+    # Save authenticated proxy in Settings
+    resp = admin_client.post(
+        proxy_post_url,
+        {
+            "proxy_url": "http://proxy.corp:3128",
+            "proxy_username": "vuln-bot",
+            "proxy_password": "s3cr3t@ProxyPassword",
+            "confirm": "yes",
+            "csrfmiddlewaretoken": tok,
+        },
+    )
+    assert resp.status_code == 302
+
+    state = VulnerabilityService.get_state()
+    assert state.proxy_url == "http://proxy.corp:3128"
+    assert state.proxy_credential is not None and state.proxy_credential.name == "VULN_PROXY_AUTH"
+
+    # Settings HTML never leaks saved password
+    after_html = admin_client.get(settings_url).content.decode("utf-8")
+    assert "s3cr3t@ProxyPassword" not in after_html
+    assert "Proxy username/password configured" in after_html
+
+    # Worker resolves URL-encoded proxy credentials cleanly in memory
+    src = VulnerabilitySource(name="Test", provider="cisa_kev", url="https://www.cisa.gov/kev.json")
+    resolved = VulnerabilityService()._resolve_proxy(src)
+    assert resolved == "http://vuln-bot:s3cr3t%40ProxyPassword@proxy.corp:3128"
+
+    from netbox_sync_plugin.vuln_services import _scrub_proxy_secrets
+    scrubbed = _scrub_proxy_secrets(f"Failed via {resolved}")
+    assert "s3cr3t" not in scrubbed and "[redacted]@" in scrubbed
+
+    # Clear proxy cleanly
+    admin_client.post(proxy_post_url, {"clear_proxy": "on", "confirm": "yes", "csrfmiddlewaretoken": tok})
+    state.refresh_from_db()
+    assert state.proxy_url == "" and state.proxy_credential is None
+
+
+def test_extended_vendor_and_os_feed_parsers(monkeypatch):
+    from netbox_sync.vuln.feeds import (
+        fetch_broadcom_vmsa, fetch_debian_tracker, fetch_hikvision_psirt,
+        fetch_hpe_bulletin, fetch_microsoft_msrc, fetch_mikrotik_rss,
+        fetch_osv_api, fetch_paloalto_api, fetch_redhat_sec,
+        fetch_ubuntu_usn, fetch_ubiquiti_sec,
+    )
+
+    class FakeResp:
+        def __init__(self, *, json_data=None, text_data="", headers=None, status_code=200):
+            self._json = json_data
+            self.text = text_data
+            self.headers = headers or {}
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json
+
+    class FakeSess:
+        headers = {}
+
+        def get(self, url, params=None, headers=None, timeout=25, stream=False):
+            if "paloaltonetworks" in url:
+                return FakeResp(json_data=[{"cve": ["CVE-2024-3400"], "baseScore": 10.0, "title": "PAN-OS RCE"}])
+            if "microsoft" in url and "updates" in url:
+                return FakeResp(json_data={"value": [{"DocumentUrl": "https://api.msrc.microsoft.com/cvrf/doc1", "InitialReleaseDate": "2026-12-10"}]})
+            if "cvrf/doc1" in url:
+                return FakeResp(json_data={"Vulnerability": [{"CVE": "CVE-2026-2001", "Title": {"Value": "Win Server RCE"}}]})
+            if "redhat" in url:
+                return FakeResp(json_data=[{"CVE": "CVE-2026-3001", "cvss3_score": "7.8", "bugzilla_description": "Kernel bug"}])
+            if "ubuntu" in url:
+                return FakeResp(json_data={"notices": [{"title": "USN-1", "cves_ids": ["CVE-2026-4001"]}]})
+            if "debian" in url:
+                return FakeResp(json_data={"openssl": {"CVE-2026-5001": {"releases": {"bookworm": {"status": "open", "urgency": "high"}}}}})
+            return FakeResp(text_data="<rss><channel><item><title>Advisory CVE-2026-1001</title><description>Brocade and ESXi</description></item></channel></rss>")
+
+        def post(self, url, json=None, timeout=25):
+            return FakeResp(json_data={"vulns": [{"id": "UBUNTU-CVE-2026-6001", "aliases": ["CVE-2026-6001"], "summary": "OSV bug"}]})
+
+    monkeypatch.setattr("netbox_sync.vuln.feeds._session", lambda *a, **kw: FakeSess())
+
+    assert fetch_paloalto_api("")[0][0].cve_id == "CVE-2024-3400"
+    assert fetch_broadcom_vmsa("")[0][0].cve_id == "CVE-2026-1001"
+    assert fetch_hpe_bulletin("")[0][0].cve_id == "CVE-2026-1001"
+    assert fetch_hikvision_psirt("")[0][0].cve_id == "CVE-2026-1001"
+    assert fetch_mikrotik_rss("")[0][0].cve_id == "CVE-2026-1001"
+    assert fetch_ubiquiti_sec("")[0][0].cve_id == "CVE-2026-1001"
+    assert fetch_microsoft_msrc("")[0][0].cve_id == "CVE-2026-2001"
+    assert fetch_redhat_sec("")[0][0].cve_id == "CVE-2026-3001"
+    assert fetch_ubuntu_usn("")[0][0].cve_id == "CVE-2026-4001"
+    assert fetch_debian_tracker("")[0][0].cve_id == "CVE-2026-5001"
+    assert fetch_osv_api("")[0][0].cve_id == "CVE-2026-6001"

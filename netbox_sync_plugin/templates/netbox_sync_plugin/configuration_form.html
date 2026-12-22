@@ -26,69 +26,127 @@
     {% endif %}
   {% endif %}
 
-  <form method="post" style="display: grid; gap: 1rem;">
-    {% csrf_token %}
-    {% if revision %}<input type="hidden" name="base_revision_id" value="{{ revision.uuid }}">{% endif %}
+  <div class="nbx-settings-layout">
+    <aside class="nbx-settings-nav" data-settings-nav aria-label="Settings Categories">
+      {% for heading, names in form.fieldsets %}
+        <button type="button" class="nbx-settings-nav-btn{% if forloop.first %} is-active{% endif %}" data-settings-tab="sec-{{ forloop.counter }}">
+          <span>{{ heading }}</span>
+          <span class="nbx-tab-badge">{{ names|length }}</span>
+        </button>
+      {% endfor %}
+      {% if vuln_proxy_form %}
+        <button type="button" class="nbx-settings-nav-btn" data-settings-tab="sec-vuln-proxy">
+          <span>Vulnerability Check Proxy</span>
+          <span class="nbx-tab-badge">{% if vuln_proxy_state.proxy_url %}On{% else %}Off{% endif %}</span>
+        </button>
+      {% endif %}
+    </aside>
 
-    <div class="nbx-settings-layout">
-      <aside class="nbx-settings-nav" data-settings-nav aria-label="Settings Categories">
-        {% for heading, names in form.fieldsets %}
-          <button type="button" class="nbx-settings-nav-btn{% if forloop.first %} is-active{% endif %}" data-settings-tab="sec-{{ forloop.counter }}">
-            <span>{{ heading }}</span>
-            <span class="nbx-tab-badge">{{ names|length }}</span>
-          </button>
-        {% endfor %}
-      </aside>
+    <div style="display: grid; gap: 1rem;">
+      <form method="post" style="display: grid; gap: 1rem;">
+        {% csrf_token %}
+        {% if revision %}<input type="hidden" name="base_revision_id" value="{{ revision.uuid }}">{% endif %}
 
-      <div class="nbx-card" style="display: grid; gap: 1rem;">
-        <p class="nbx-card-sub" style="margin: 0;">Edits are not yet live until saved; each saved revision applies only after worker activation.</p>
-        {% for heading, names in form.fieldsets %}
-          <section class="is-hidden" data-settings-pane="sec-{{ forloop.counter }}" aria-label="{{ heading }}">
-            <fieldset class="nbx-settings-fieldset" style="border: 0; padding: 0; margin: 0;">
-            <div style="border-bottom: 1px solid var(--nbx-border); padding-bottom: 0.65rem; margin-bottom: 0.9rem;">
-              <h2 class="nbx-card-title">{{ heading }}</h2>
-              {% if heading == "Virtualization and host cabling" %}
-                <p class="nbx-card-sub">
-                  Multi-vCenter endpoints are best managed as separate sources in
-                  <a href="{% url 'plugins:netbox_sync_plugin:collectors' %}?family=vcenter" style="color: var(--nbx-accent);">Sources &rarr; vCenter</a>.
-                  Defaults below govern global host cabling and fallback options.
-                </p>
-              {% endif %}
+        <div class="nbx-card" style="display: grid; gap: 1rem;">
+          <p class="nbx-card-sub" style="margin: 0;">Edits are not yet live until saved; each saved revision applies only after worker activation.</p>
+          {% for heading, names in form.fieldsets %}
+            <section class="is-hidden" data-settings-pane="sec-{{ forloop.counter }}" aria-label="{{ heading }}">
+              <fieldset class="nbx-settings-fieldset" style="border: 0; padding: 0; margin: 0;">
+              <div style="border-bottom: 1px solid var(--nbx-border); padding-bottom: 0.65rem; margin-bottom: 0.9rem;">
+                <h2 class="nbx-card-title">{{ heading }}</h2>
+                {% if heading == "Virtualization and host cabling" %}
+                  <p class="nbx-card-sub">
+                    Multi-vCenter endpoints are best managed as separate sources in
+                    <a href="{% url 'plugins:netbox_sync_plugin:collectors' %}?family=vcenter" style="color: var(--nbx-accent);">Sources &rarr; vCenter</a>.
+                    Defaults below govern global host cabling and fallback options.
+                  </p>
+                {% endif %}
+              </div>
+              <div class="nbx-form-grid">
+                {% for name in names %}
+                  {% with field=form|configuration_field:name %}
+                    {% if field %}
+                      <div class="nbx-field{% if field.errors %} nbx-field-error{% endif %}">
+                        {% if field.field.widget.input_type == "checkbox" %}
+                          <label for="{{ field.id_for_label }}" style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer; padding-top: 0.35rem;">
+                            {{ field }} {{ field.label }}
+                          </label>
+                        {% else %}
+                          <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                          {{ field }}
+                        {% endif %}
+                        {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+                        {{ field.errors }}
+                      </div>
+                    {% endif %}
+                  {% endwith %}
+                {% endfor %}
+              </div>
+              </fieldset>
+            </section>
+          {% endfor %}
+
+          <div class="nbx-confirm-box" style="margin-top: 0.5rem;">
+            <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
+              <input type="checkbox" name="confirm" value="yes">
+              Confirm saving configuration revision and dispatching worker activation
+            </label>
+            <button type="submit" class="nbx-btn nbx-btn--primary">Apply &amp; Activate Settings</button>
+          </div>
+        </div>
+      </form>
+
+      {% if vuln_proxy_form %}
+        <section class="nbx-card is-hidden" data-settings-pane="sec-vuln-proxy" aria-label="Vulnerability Check Proxy">
+          <form method="post" action="{{ vuln_proxy_action }}" style="display: grid; gap: 1rem;">
+            {% csrf_token %}
+            <div style="border-bottom: 1px solid var(--nbx-border); padding-bottom: 0.65rem;">
+              <h2 class="nbx-card-title">Vulnerability Check Proxy</h2>
+              <p class="nbx-card-sub">
+                Default HTTP/HTTPS/SOCKS5 proxy used by the background worker when checking vendor CVE feeds (any per-feed Proxy URL overrides this).
+                {% if vuln_proxy_has_auth %}
+                  <br><span class="nbx-pill nbx-pill--ok" style="margin-top: 0.35rem;">Proxy username/password configured (encrypted &amp; write-only)</span>
+                {% endif %}
+              </p>
             </div>
             <div class="nbx-form-grid">
-              {% for name in names %}
-                {% with field=form|configuration_field:name %}
-                  {% if field %}
-                    <div class="nbx-field{% if field.errors %} nbx-field-error{% endif %}">
-                      {% if field.field.widget.input_type == "checkbox" %}
-                        <label for="{{ field.id_for_label }}" style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer; padding-top: 0.35rem;">
-                          {{ field }} {{ field.label }}
-                        </label>
-                      {% else %}
-                        <label for="{{ field.id_for_label }}">{{ field.label }}</label>
-                        {{ field }}
-                      {% endif %}
-                      {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
-                      {{ field.errors }}
-                    </div>
-                  {% endif %}
-                {% endwith %}
-              {% endfor %}
+              <div class="nbx-field" style="grid-column: 1 / -1;">
+                <label for="{{ vuln_proxy_form.proxy_url.id_for_label }}">{{ vuln_proxy_form.proxy_url.label }}</label>
+                {{ vuln_proxy_form.proxy_url }}
+                <small>{{ vuln_proxy_form.proxy_url.help_text }}</small>
+              </div>
+              <div class="nbx-field">
+                <label for="{{ vuln_proxy_form.proxy_username.id_for_label }}">{{ vuln_proxy_form.proxy_username.label }}</label>
+                {{ vuln_proxy_form.proxy_username }}
+                <small>{{ vuln_proxy_form.proxy_username.help_text }}</small>
+              </div>
+              <div class="nbx-field">
+                <label for="{{ vuln_proxy_form.proxy_password.id_for_label }}">{{ vuln_proxy_form.proxy_password.label }}</label>
+                {{ vuln_proxy_form.proxy_password }}
+                <small>{{ vuln_proxy_form.proxy_password.help_text }}</small>
+              </div>
+              <div class="nbx-field" style="grid-column: 1 / -1;">
+                <label for="{{ vuln_proxy_form.proxy_credential.id_for_label }}">{{ vuln_proxy_form.proxy_credential.label }}</label>
+                {{ vuln_proxy_form.proxy_credential }}
+              </div>
+              <div class="nbx-field" style="grid-column: 1 / -1;">
+                <label style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer;">
+                  {{ vuln_proxy_form.clear_proxy }} {{ vuln_proxy_form.clear_proxy.label }}
+                </label>
+              </div>
             </div>
-            </fieldset>
-          </section>
-        {% endfor %}
-
-        <div class="nbx-confirm-box" style="margin-top: 0.5rem;">
-          <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
-            <input type="checkbox" name="confirm" value="yes">
-            Confirm saving configuration revision and dispatching worker activation
-          </label>
-          <button type="submit" class="nbx-btn nbx-btn--primary">Apply &amp; Activate Settings</button>
-        </div>
-      </div>
+            <div class="nbx-confirm-box">
+              <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; font-weight: 500; cursor: pointer;">
+                <input type="checkbox" name="confirm" value="yes">
+                Confirm saving vulnerability check proxy settings
+              </label>
+              <button type="submit" class="nbx-btn nbx-btn--primary">Save Proxy Settings</button>
+            </div>
+          </form>
+        </section>
+      {% endif %}
     </div>
-  </form>
+  </div>
 </main>
 {% endblock %}
 

@@ -60,6 +60,9 @@ FORTIWEB_PASS = os.getenv("FORTIWEB_PASS") or os.getenv("FORTIGATE_PASS")
 FMC_USER = os.getenv("FMC_USER")
 FMC_PASS = os.getenv("FMC_PASS")
 
+MIKROTIK_USER = os.getenv("MIKROTIK_USER")
+MIKROTIK_PASS = os.getenv("MIKROTIK_PASS")
+
 # ManageEngine AssetExplorer (offline/inventory asset source, opt-in)
 AE_URL     = os.getenv("AE_URL")        # e.g. https://ae.example.local
 AE_API_KEY = os.getenv("AE_API_KEY")    # technician API key
@@ -80,12 +83,14 @@ RANGE_CREDENTIALS = (
     ("DAHUA_RANGES", ("DAHUA_USER", "DAHUA_PASS")),
     ("UNV_RANGES", ("UNV_USER", "UNV_PASS")),
     ("FMC_RANGES", ("FMC_USER", "FMC_PASS")),
+    ("MIKROTIK_RANGES", ("MIKROTIK_USER", "MIKROTIK_PASS")),
 )
 
 RANGE_ENV_VARS = ("BMC_RANGES", "STORAGE_RANGES", "SAN_RANGES",
                   "CISCO_RANGES", "FORTIGATE_RANGES", "FORTIWEB_RANGES",
                   "FMC_RANGES", "RUCKUS_RANGES", "UNIFI_RANGES",
-                  "HIKVISION_RANGES", "DAHUA_RANGES", "UNV_RANGES")
+                  "HIKVISION_RANGES", "DAHUA_RANGES", "UNV_RANGES",
+                  "MIKROTIK_RANGES")
 
 _SECRET_ENV_SUFFIXES = ("_PASS", "_PASSWORD", "_TOKEN", "_API_KEY",
                         "_SECRET", "_KEY")
@@ -237,6 +242,9 @@ FORTIWEB_PORT      = int(os.getenv("FORTIWEB_PORT", "58291"))
 FORTIWEB_ROLE      = os.getenv("DEFAULT_FORTIWEB_ROLE", "WAF")
 FMC_PORT           = int(os.getenv("FMC_PORT", "443"))
 FTD_ROLE           = os.getenv("DEFAULT_FTD_ROLE", "FTD")
+MIKROTIK_RANGES    = _parse_ranges("MIKROTIK_RANGES", [])
+MIKROTIK_PORT      = int(os.getenv("MIKROTIK_PORT", "22"))
+MIKROTIK_ROLE      = os.getenv("DEFAULT_MIKROTIK_ROLE", "Router")
 
 REDFISH_PORT  = int(os.getenv("REDFISH_PORT", "443"))
 STORAGE_PORT  = int(os.getenv("STORAGE_PORT", "443"))

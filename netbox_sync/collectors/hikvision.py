@@ -268,6 +268,25 @@ def hikvision_collect(ip):
                         break
                     except Exception as exc:
                         last_exc = exc
+                if ci is None and cam.get("ip"):
+                    try:
+                        direct = HikvisionSession(cam["ip"], port=80, timeout=4, credentials=sess.session.auth and (sess.session.auth.username, sess.session.auth.password))
+                        try:
+                            ci = _parse_device_info(direct.get("/ISAPI/System/deviceInfo"))
+                        finally:
+                            direct.logout()
+                    except Exception:
+                        ci = None
+                elif ci is not None and not ci.get("firmware") and cam.get("ip"):
+                    try:
+                        direct = HikvisionSession(cam["ip"], port=80, timeout=4, credentials=sess.session.auth and (sess.session.auth.username, sess.session.auth.password))
+                        try:
+                            dci = _parse_device_info(direct.get("/ISAPI/System/deviceInfo"))
+                            ci["firmware"] = dci.get("firmware") or ci.get("firmware")
+                        finally:
+                            direct.logout()
+                    except Exception:
+                        pass
                 if ci is None:
                     log("WARN", f"  camera ch{cam['channel']} deviceInfo "
                                 f"failed after retries: {last_exc}")

@@ -70,7 +70,7 @@ class ConnectionTestView(SuperuserRequiredMixin, FormView):
         selected_status = self.request.GET.get("status", "")
         if selected_target in {"netbox", "assetexplorer", "vcenter", "redfish", "storage", "san_switch",
                                "cisco", "fortigate", "ruckus", "hikvision", "dahua", "unv",
-                               "fortiweb", "fmc", "unifi"}:
+                               "fortiweb", "fmc", "unifi", "mikrotik"}:
             checks = checks.filter(target=selected_target)
         if selected_status in {"queued", "running", "succeeded", "failed", "unsupported"}:
             checks = checks.filter(status=selected_status)

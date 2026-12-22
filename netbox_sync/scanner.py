@@ -11,6 +11,7 @@ from netbox_sync.collectors.hikvision import probe_hikvision
 from netbox_sync.collectors.dahua import probe_dahua
 from netbox_sync.collectors.unv import probe_unv
 from netbox_sync.collectors.msa import probe_storage
+from netbox_sync.collectors.mikrotik import probe_mikrotik
 from netbox_sync.collectors.redfish import probe_redfish
 from netbox_sync.collectors.ruckus import probe_ruckus
 from netbox_sync.collectors.unifi import probe_unifi
@@ -18,7 +19,7 @@ from netbox_sync.config import (BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                 CISCO_RANGES, FORTIGATE_RANGES, RUCKUS_RANGES,
                                 HIKVISION_RANGES, UNIFI_RANGES,
                                 DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
-                                FMC_RANGES, SCAN_WORKERS, log)
+                                FMC_RANGES, MIKROTIK_RANGES, SCAN_WORKERS, log)
 from netbox_sync.utils import expand_ranges
 from netbox_sync.report import classify_error, record_probe_failure
 
@@ -306,4 +307,20 @@ def scan_all():
     else:
         log("INFO", "Hikvision ranges not configured — skipping Hikvision scan.")
 
+    # ── MikroTik RouterOS (SSH, opt-in family) ──────────────────────────────
+    used_ips = used_ips | {h["ip"] for h in all_found["hikvision_nvrs"]}
+    if MIKROTIK_RANGES:
+        all_mt_ips = expand_ranges(MIKROTIK_RANGES)
+        mt_ips = [ip for ip in all_mt_ips if ip not in used_ips]
+        if mt_ips:
+            log("INFO", f"Scanning {len(mt_ips)} IPs for MikroTik RouterOS (SSH) ...")
+            all_found["mikrotiks"] = []
+            ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
+            futures = {ex.submit(probe_mikrotik, ip): ip for ip in mt_ips}
+            def _on_mt(r):
+                log("INFO", f"  + MIKROTIK {r['ip']}  {r['model']}  fw={r.get('firmware')}")
+                all_found["mikrotiks"].append(r)
+            _on_mt.__family__ = "MikroTik"
+            _drain_pool(ex, futures, _on_mt)
+            log("INFO", f"MikroTik scan done: {len(all_found['mikrotiks'])} found.")
     return all_found

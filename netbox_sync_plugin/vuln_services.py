@@ -4,6 +4,8 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import logging
 import os
+import re
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -14,8 +16,11 @@ from netbox_sync.locking import RedisExecutionLock, RedisLockError
 from netbox_sync.report import sanitize_text
 from netbox_sync.vuln import correlate_advisory, extract_fingerprints
 from netbox_sync.vuln.feeds import (
-    DEFAULT_FEED_URLS, fetch_cisco_psirt, fetch_cisa_kev, fetch_fortinet_psirt,
-    fetch_nvd_api, fetch_vendor_feed, probe_feed,
+    DEFAULT_FEED_URLS, fetch_broadcom_vmsa, fetch_cisco_psirt, fetch_cisa_kev,
+    fetch_debian_tracker, fetch_fortinet_psirt, fetch_hikvision_psirt,
+    fetch_hpe_bulletin, fetch_microsoft_msrc, fetch_mikrotik_rss, fetch_nvd_api,
+    fetch_osv_api, fetch_paloalto_api, fetch_redhat_sec, fetch_ubuntu_usn,
+    fetch_ubiquiti_sec, fetch_vendor_feed, probe_feed,
 )
 from .constants import QUEUE_NAME
 from .services import _scheduling_lock
@@ -26,8 +31,13 @@ from .vuln_models import (
 
 logger = logging.getLogger("netbox_sync_plugin.vuln")
 
-_CONFIDENCE_RANK = {"exact_cpe": 3, "version_range": 2, "model_only": 1}
+_CONFIDENCE_RANK = {"exact_cpe": 4, "version_range": 3, "os_family": 2, "model_only": 1}
 _ACTIVE_FINDING_STATUSES = ("open", "acknowledged")
+_PROXY_CREDS_RE = re.compile(r"(https?|socks5h?)://[^/\s@]+@", re.IGNORECASE)
+
+
+def _scrub_proxy_secrets(text):
+    return sanitize_text(_PROXY_CREDS_RE.sub(r"\1://[redacted]@", str(text or "")))
 
 
 def _parse_advisory_timestamp(raw):
@@ -261,13 +271,36 @@ class VulnerabilityService:
         store = self.credential_store or CredentialStore()
         return store.decrypt_parts(source.credential.current_version)
 
+    def _resolve_proxy(self, source):
+        """Return per-source proxy URL or global VulnerabilityState proxy with decrypted auth."""
+        if source and source.proxy_url:
+            return source.proxy_url
+        state = self.get_state()
+        raw_proxy = (state.proxy_url or "").strip()
+        if not raw_proxy or not state.proxy_credential_id:
+            return raw_proxy
+        cred = state.proxy_credential
+        if not cred or not cred.current_version_id:
+            return raw_proxy
+        from .credentials import CredentialStore
+        store = self.credential_store or CredentialStore()
+        parts = store.decrypt_parts(cred.current_version)
+        user = parts.get("username") or ""
+        pwd = parts.get("password") or ""
+        if not (user and pwd):
+            return raw_proxy
+        parsed = urlsplit(raw_proxy)
+        host_port = parsed.netloc.rsplit("@", 1)[-1]
+        auth_netloc = f"{quote(user, safe='')}:{quote(pwd, safe='')}@{host_port}"
+        return urlunsplit((parsed.scheme, auth_netloc, parsed.path, parsed.query, parsed.fragment))
+
     def _fetch_source(self, source, fingerprints):
         secrets = self._decrypt_source_secret(source)
         provider = source.provider
         url = source.url or DEFAULT_FEED_URLS.get(provider, "")
         kwargs = {
             "verify_tls": source.verify_tls,
-            "proxy_url": source.proxy_url,
+            "proxy_url": self._resolve_proxy(source),
         }
         if provider == "cisa_kev":
             return fetch_cisa_kev(url, **kwargs)
@@ -286,15 +319,32 @@ class VulnerabilityService:
                 client_secret=secrets.get("password", ""),
                 **kwargs,
             )
-        if provider == "fortinet_psirt":
-            return fetch_fortinet_psirt(url, **kwargs)
         if provider == "vendor_feed":
             return fetch_vendor_feed(url, api_token=secrets.get("value", ""), **kwargs)
+        if provider == "osv_api":
+            return fetch_osv_api(url, fingerprints=fingerprints, **kwargs)
+        simple_fetchers = {
+            "fortinet_psirt": fetch_fortinet_psirt,
+            "paloalto_api": fetch_paloalto_api,
+            "broadcom_vmsa": fetch_broadcom_vmsa,
+            "hpe_bulletin": fetch_hpe_bulletin,
+            "hikvision_psirt": fetch_hikvision_psirt,
+            "mikrotik_rss": fetch_mikrotik_rss,
+            "ubiquiti_sec": fetch_ubiquiti_sec,
+            "microsoft_msrc": fetch_microsoft_msrc,
+            "redhat_sec": fetch_redhat_sec,
+            "ubuntu_usn": fetch_ubuntu_usn,
+            "debian_tracker": fetch_debian_tracker,
+        }
+        fn = simple_fetchers.get(provider)
+        if fn is not None:
+            return fn(url, **kwargs)
         raise ValueError(f"Unsupported vulnerability feed provider '{provider}'")
 
     def probe_source(self, source):
         """Perform an explicit read-only connectivity check for one saved feed."""
         secrets = self._decrypt_source_secret(source)
+        resolved_proxy = self._resolve_proxy(source)
         try:
             status_val, message = probe_feed(
                 source.provider,
@@ -303,12 +353,12 @@ class VulnerabilityService:
                 client_id=secrets.get("username", ""),
                 client_secret=secrets.get("password", ""),
                 verify_tls=source.verify_tls,
-                proxy_url=source.proxy_url,
+                proxy_url=resolved_proxy,
             )
         except Exception as exc:
             status_val = "failed"
-            message = sanitize_text(f"{type(exc).__name__}: {exc}")
-        clean_msg = sanitize_text(message)[:500]
+            message = _scrub_proxy_secrets(f"{type(exc).__name__}: {exc}")
+        clean_msg = _scrub_proxy_secrets(message)[:500]
         source.last_status = "ok" if status_val == "succeeded" else "error"
         source.last_message = clean_msg
         source.last_synced_at = timezone.now()
@@ -437,7 +487,7 @@ class VulnerabilityService:
                     feeds_failed += 1
                     src.last_synced_at = timezone.now()
                     src.last_status = "error"
-                    src.last_message = sanitize_text(f"{type(exc).__name__}: {exc}")[:500]
+                    src.last_message = _scrub_proxy_secrets(f"{type(exc).__name__}: {exc}")[:500]
                     src.save(update_fields=("last_synced_at", "last_status", "last_message"))
                     logger.warning("Vulnerability source %s failed: %s", src.name, src.last_message)
 

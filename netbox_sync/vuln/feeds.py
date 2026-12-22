@@ -14,6 +14,17 @@ DEFAULT_FEED_URLS = {
     "nvd_api": "https://services.nvd.nist.gov/rest/json/cves/2.0",
     "cisco_psirt": "https://apix.cisco.com/security/advisories/v2/OSType/iosxe",
     "fortinet_psirt": "https://filestore.fortinet.com/product-downloads/psirt/fortinet-psirt.rss",
+    "paloalto_api": "https://security.paloaltonetworks.com/json",
+    "broadcom_vmsa": "https://support.broadcom.com/web/ecx/security-advisory?segment=VC",
+    "hpe_bulletin": "https://support.hpe.com/hpesc/public/api/document/rss?category=security-bulletins",
+    "hikvision_psirt": "https://www.hikvision.com/en/support/cybersecurity/security-advisory/",
+    "mikrotik_rss": "https://mikrotik.com/download.rss",
+    "ubiquiti_sec": "https://community.ui.com/rss/security-advisories",
+    "microsoft_msrc": "https://api.msrc.microsoft.com/cvrf/v3.0/updates",
+    "redhat_sec": "https://access.redhat.com/hydra/rest/securitydata/cve.json",
+    "ubuntu_usn": "https://ubuntu.com/security/notices.json",
+    "debian_tracker": "https://security-tracker.debian.org/tracker/data/json",
+    "osv_api": "https://api.osv.dev/v1/query",
     "vendor_feed": "",
 }
 
@@ -236,13 +247,23 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
         resp.raise_for_status()
         return resp.json()
 
+    _NVD_KEYWORD_HINTS = {
+        "hikvision": "Hikvision",
+        "dahua": "Dahua",
+        "uniview": "Uniview",
+        "mikrotik": "MikroTik RouterOS",
+        "hpe": "HPE iLO",
+        "brocade": "Brocade Fabric OS",
+        "commscope": "Ruckus ZoneDirector",
+    }
     if delta_params:
         payload = _nvd_get(delta_params)
         if payload:
             records.extend(_parse_nvd_payload(payload))
     elif targets:
         probed_prefixes = set()
-        for _, prefix, ver in targets[:query_budget]:
+        keyword_probed = set()
+        for vendor_key, prefix, ver in targets[:query_budget]:
             got_payload = None
             if ver:
                 cpe_exact = f"{prefix}:{ver}:*:*:*:*:*:*:*"
@@ -251,6 +272,7 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
                     records.extend(_parse_nvd_payload(got_payload))
                     continue
             # Fallback to newest page for the prefix once per prefix when exact cpeName is empty/unsupported.
+            matched_prefix = False
             if prefix not in probed_prefixes:
                 probed_prefixes.add(prefix)
                 head = _nvd_get({"virtualMatchString": prefix, "resultsPerPage": 100})
@@ -262,10 +284,17 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
                             "startIndex": max(0, total - 100),
                             "resultsPerPage": 100,
                         })
-                        if tail:
+                        if tail and tail.get("vulnerabilities"):
                             records.extend(_parse_nvd_payload(tail))
-                            continue
-                    records.extend(_parse_nvd_payload(head))
+                            matched_prefix = True
+                    if not matched_prefix and head.get("vulnerabilities"):
+                        records.extend(_parse_nvd_payload(head))
+                        matched_prefix = True
+            if not matched_prefix and vendor_key in _NVD_KEYWORD_HINTS and vendor_key not in keyword_probed:
+                keyword_probed.add(vendor_key)
+                kw_payload = _nvd_get({"keywordSearch": _NVD_KEYWORD_HINTS[vendor_key], "resultsPerPage": 100})
+                if kw_payload and kw_payload.get("vulnerabilities"):
+                    records.extend(_parse_nvd_payload(kw_payload))
     else:
         start = now - timedelta(days=7)
         payload = _nvd_get({
@@ -336,33 +365,321 @@ def fetch_cisco_psirt(url, *, client_id="", client_secret="", verify_tls=True, p
     return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def fetch_fortinet_psirt(url, *, verify_tls=True, proxy_url="", timeout=25):
-    """Fetch Fortinet PSIRT RSS advisories and map CVE identifiers cleanly."""
+def _parse_rss_advisories(xml_or_html, *, provider, default_vendor, product_resolver):
+    """Extract CVE advisories from vendor RSS/Atom XML or text pages cleanly."""
     import re
-    s = _session(verify_tls, proxy_url)
-    resp = s.get(url or DEFAULT_FEED_URLS["fortinet_psirt"], timeout=timeout)
-    resp.raise_for_status()
-    root = ET.fromstring(resp.text)
     cve_re = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
     records = []
-    for item in root.findall(".//item"):
-        title = item.findtext("title") or ""
-        desc = item.findtext("description") or ""
-        link = item.findtext("link") or ""
-        pub = item.findtext("pubDate") or ""
-        text = f"{title} {desc}"
-        cves = sorted({m.upper() for m in cve_re.findall(text)})
-        product = "fortiweb" if "fortiweb" in text.lower() else "fortios"
-        for cve_id in cves:
+    try:
+        root = ET.fromstring(xml_or_html)
+        items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+        for item in items:
+            title = item.findtext("title") or item.findtext("{http://www.w3.org/2005/Atom}title") or ""
+            desc = (
+                item.findtext("description")
+                or item.findtext("{http://www.w3.org/2005/Atom}summary")
+                or ""
+            )
+            link = item.findtext("link") or ""
+            if not link:
+                link_el = item.find("{http://www.w3.org/2005/Atom}link")
+                link = link_el.attrib.get("href", "") if link_el is not None else ""
+            pub = (
+                item.findtext("pubDate")
+                or item.findtext("{http://www.w3.org/2005/Atom}updated")
+                or ""
+            )
+            text = f"{title} {desc}"
+            cves = sorted({m.upper() for m in cve_re.findall(text)})
+            product = product_resolver(text.lower())
+            for cve_id in cves:
+                records.append(AdvisoryRecord(
+                    cve_id=cve_id,
+                    severity="high",
+                    published_at=pub[:64],
+                    summary=title[:1000],
+                    reference_url=link[:500],
+                    affected_ranges=[{"vendor": default_vendor, "product": product}],
+                    provider=provider,
+                ))
+    except ET.ParseError:
+        for cve_id in sorted({m.upper() for m in cve_re.findall(xml_or_html or "")}):
             records.append(AdvisoryRecord(
                 cve_id=cve_id,
                 severity="high",
-                published_at=pub[:64],
-                summary=title[:1000],
-                reference_url=link[:500],
-                affected_ranges=[{"vendor": "fortinet", "product": product}],
-                provider="fortinet_psirt",
+                summary=f"{default_vendor.title()} security advisory {cve_id}",
+                reference_url=f"https://nvd.nist.gov/vuln/detail/{cve_id}",
+                affected_ranges=[{"vendor": default_vendor, "product": product_resolver("")}],
+                provider=provider,
             ))
+    return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_fortinet_psirt(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Fortinet PSIRT RSS advisories and map CVE identifiers cleanly."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["fortinet_psirt"], timeout=timeout)
+    resp.raise_for_status()
+    return _parse_rss_advisories(
+        resp.text,
+        provider="fortinet_psirt",
+        default_vendor="fortinet",
+        product_resolver=lambda t: "fortiweb" if "fortiweb" in t else "fortios",
+    )
+
+
+def fetch_paloalto_api(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Palo Alto Networks public security advisory JSON list."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["paloalto_api"], timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
+    items = data.get("data", data) if isinstance(data, dict) else data
+    records = []
+    for item in items if isinstance(items, list) else ():
+        cves = item.get("cve") or ([item.get("cve_id")] if item.get("cve_id") else [])
+        score = item.get("baseScore") or item.get("cvss_score")
+        sev = normalize_severity(score, item.get("severity"))
+        for cve_id in cves:
+            cve = str(cve_id or "").strip().upper()
+            if not cve.startswith("CVE-"):
+                continue
+            records.append(AdvisoryRecord(
+                cve_id=cve,
+                cvss_score=float(score) if score is not None else None,
+                severity=sev,
+                published_at=str(item.get("date") or ""),
+                summary=str(item.get("title") or "")[:1000],
+                reference_url=f"https://security.paloaltonetworks.com/{cve}",
+                affected_ranges=[{"vendor": "paloaltonetworks", "product": "pan-os"}],
+                provider="paloalto_api",
+            ))
+    return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_broadcom_vmsa(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Broadcom/VMware VMSA & Brocade security advisories."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["broadcom_vmsa"], timeout=timeout)
+    resp.raise_for_status()
+    if "json" in (resp.headers.get("Content-Type") or "").lower():
+        data = resp.json()
+        return _parse_rss_advisories(
+            str(data),
+            provider="broadcom_vmsa",
+            default_vendor="vmware",
+            product_resolver=lambda t: "fabric_os" if "brocade" in t or "fabric" in t else "esxi",
+        )
+    return _parse_rss_advisories(
+        resp.text,
+        provider="broadcom_vmsa",
+        default_vendor="vmware",
+        product_resolver=lambda t: (
+            "fabric_os" if ("brocade" in t or "fabric" in t)
+            else ("vcenter_server" if "vcenter" in t else "esxi")
+        ),
+    )
+
+
+def fetch_hpe_bulletin(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch HPE ProLiant/iLO/MSA security bulletins."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["hpe_bulletin"], timeout=timeout)
+    resp.raise_for_status()
+    return _parse_rss_advisories(
+        resp.text,
+        provider="hpe_bulletin",
+        default_vendor="hpe",
+        product_resolver=lambda t: "msa_storage" if "msa" in t else "proliant_system_rom",
+    )
+
+
+def fetch_hikvision_psirt(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Hikvision security advisory CVEs (cameras & NVRs)."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["hikvision_psirt"], timeout=timeout)
+    resp.raise_for_status()
+    return _parse_rss_advisories(
+        resp.text,
+        provider="hikvision_psirt",
+        default_vendor="hikvision",
+        product_resolver=lambda t: "nvr_firmware" if "nvr" in t else "ip_camera_firmware",
+    )
+
+
+def fetch_mikrotik_rss(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch MikroTik RouterOS advisories and release CVEs."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["mikrotik_rss"], timeout=timeout)
+    resp.raise_for_status()
+    return _parse_rss_advisories(
+        resp.text,
+        provider="mikrotik_rss",
+        default_vendor="mikrotik",
+        product_resolver=lambda t: "routeros",
+    )
+
+
+def fetch_ubiquiti_sec(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Ubiquiti UniFi security advisories."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["ubiquiti_sec"], timeout=timeout)
+    resp.raise_for_status()
+    return _parse_rss_advisories(
+        resp.text,
+        provider="ubiquiti_sec",
+        default_vendor="ui",
+        product_resolver=lambda t: "unifi_ap_firmware" if "access point" in t or "uap" in t else "unifi_network_application",
+    )
+
+
+def fetch_microsoft_msrc(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch recent Microsoft MSRC CVRF updates for Windows Server VMs."""
+    s = _session(verify_tls, proxy_url)
+    base = url or DEFAULT_FEED_URLS["microsoft_msrc"]
+    resp = s.get(base, headers={"Accept": "application/json"}, timeout=timeout)
+    resp.raise_for_status()
+    updates = (resp.json().get("value") or [])[-2:]
+    records = []
+    for upd in updates:
+        doc_url = upd.get("DocumentUrl") or ""
+        if not doc_url:
+            continue
+        doc = s.get(doc_url, headers={"Accept": "application/json"}, timeout=timeout)
+        if doc.status_code != 200:
+            continue
+        body = doc.json()
+        for v in (body.get("Vulnerability") or [])[:150]:
+            cve = str(v.get("CVE") or "").strip().upper()
+            if not cve:
+                continue
+            title = (v.get("Title") or {}).get("Value") or ""
+            records.append(AdvisoryRecord(
+                cve_id=cve,
+                severity="high",
+                published_at=str(upd.get("InitialReleaseDate") or ""),
+                summary=str(title)[:1000],
+                reference_url=f"https://msrc.microsoft.com/update-guide/vulnerability/{cve}",
+                affected_ranges=[
+                    {"vendor": "microsoft", "product": "windows_server_2022", "os_level": True},
+                    {"vendor": "microsoft", "product": "windows_server_2019", "os_level": True},
+                    {"vendor": "microsoft", "product": "windows_server_2016", "os_level": True},
+                    {"vendor": "microsoft", "product": "windows_server_2025", "os_level": True},
+                ],
+                provider="microsoft_msrc",
+            ))
+    return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_redhat_sec(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch recent Red Hat / CentOS / Rocky CVEs from Red Hat Security Data API."""
+    s = _session(verify_tls, proxy_url)
+    after = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
+    resp = s.get(url or DEFAULT_FEED_URLS["redhat_sec"], params={"after": after, "per_page": 100}, timeout=timeout)
+    resp.raise_for_status()
+    records = []
+    for item in resp.json() or ():
+        cve = str(item.get("CVE") or "").strip().upper()
+        if not cve:
+            continue
+        score = item.get("cvss3_score")
+        records.append(AdvisoryRecord(
+            cve_id=cve,
+            cvss_score=float(score) if score else None,
+            severity=normalize_severity(score, item.get("severity")),
+            published_at=str(item.get("public_date") or ""),
+            summary=str(item.get("bugzilla_description") or "")[:1000],
+            reference_url=str(item.get("resource_url") or f"https://access.redhat.com/security/cve/{cve}")[:500],
+            affected_ranges=[
+                {"vendor": "redhat", "product": "enterprise_linux", "os_level": True},
+                {"vendor": "centos", "product": "centos", "os_level": True},
+                {"vendor": "rocky", "product": "rocky_linux", "os_level": True},
+            ],
+            provider="redhat_sec",
+        ))
+    return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_ubuntu_usn(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch recent Ubuntu Security Notices JSON feed."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["ubuntu_usn"], timeout=timeout)
+    resp.raise_for_status()
+    notices = (resp.json().get("notices") or [])[:60]
+    records = []
+    for notice in notices:
+        summary = str(notice.get("title") or notice.get("description") or "")[:1000]
+        pub = str(notice.get("published") or "")
+        for cve in notice.get("cves_ids") or ():
+            cve_id = str(cve or "").strip().upper()
+            if not cve_id.startswith("CVE-"):
+                continue
+            records.append(AdvisoryRecord(
+                cve_id=cve_id,
+                severity="medium",
+                published_at=pub,
+                summary=summary,
+                reference_url=f"https://ubuntu.com/security/{cve_id}",
+                affected_ranges=[{"vendor": "canonical", "product": "ubuntu_linux", "os_level": True}],
+                provider="ubuntu_usn",
+            ))
+    return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_debian_tracker(url, *, verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Debian Security Tracker recent high/open CVEs."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.get(url or DEFAULT_FEED_URLS["debian_tracker"], timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
+    records = []
+    seen = set()
+    for pkg, cves in (data.items() if isinstance(data, dict) else ()):
+        for cve_id, info in (cves.items() if isinstance(cves, dict) else ()):
+            if cve_id in seen or not str(cve_id).startswith("CVE-202"):
+                continue
+            releases = info.get("releases") or {}
+            bookworm = releases.get("bookworm") or {}
+            if bookworm.get("status") != "open":
+                continue
+            seen.add(cve_id)
+            records.append(AdvisoryRecord(
+                cve_id=cve_id.upper(),
+                severity="high" if bookworm.get("urgency") in ("high", "critical") else "medium",
+                summary=f"Debian package {pkg}: {info.get('description') or ''}"[:1000],
+                reference_url=f"https://security-tracker.debian.org/tracker/{cve_id}",
+                affected_ranges=[{"vendor": "debian", "product": "debian_linux", "os_level": True}],
+                provider="debian_tracker",
+            ))
+            if len(records) >= 150:
+                return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_osv_api(url, *, fingerprints=(), verify_tls=True, proxy_url="", timeout=25):
+    """Query OSV.dev REST API cleanly for Linux/firmware packages."""
+    s = _session(verify_tls, proxy_url)
+    resp = s.post(
+        url or DEFAULT_FEED_URLS["osv_api"],
+        json={"package": {"ecosystem": "Ubuntu:22.04", "name": "linux"}},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    records = []
+    for vuln in (resp.json().get("vulns") or [])[:100]:
+        aliases = [a for a in (vuln.get("aliases") or ()) if str(a).startswith("CVE-")]
+        cve_id = aliases[0].upper() if aliases else str(vuln.get("id") or "").upper()
+        if not cve_id:
+            continue
+        records.append(AdvisoryRecord(
+            cve_id=cve_id,
+            severity="medium",
+            published_at=str(vuln.get("published") or ""),
+            summary=str(vuln.get("summary") or vuln.get("details") or "")[:1000],
+            reference_url=f"https://osv.dev/vulnerability/{vuln.get('id')}",
+            affected_ranges=[{"vendor": "canonical", "product": "ubuntu_linux", "os_level": True}],
+            provider="osv_api",
+        ))
     return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -415,11 +732,27 @@ def probe_feed(provider, url, *, api_key="", client_id="", client_secret="", ver
         return "succeeded", "Cisco OpenVuln OAuth2 token check succeeded."
     if not target_url:
         return "failed", "Feed URL is required."
-    params = {"resultsPerPage": 1} if provider == "nvd_api" else None
+    if provider == "osv_api":
+        resp = s.post(
+            target_url,
+            json={"package": {"ecosystem": "Ubuntu:22.04", "name": "openssl"}},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        return "succeeded", f"OSV API responded HTTP {resp.status_code}."
+    params = (
+        {"resultsPerPage": 1} if provider == "nvd_api"
+        else {"per_page": 1} if provider == "redhat_sec"
+        else None
+    )
     if provider == "nvd_api" and api_key:
         s.headers["apiKey"] = api_key
     elif provider == "vendor_feed" and api_key:
         s.headers["Authorization"] = f"Bearer {api_key}"
-    resp = s.get(target_url, params=params, timeout=timeout)
+    req_kwargs = {"params": params, "timeout": timeout}
+    if provider == "debian_tracker":
+        req_kwargs["stream"] = True
+    resp = s.get(target_url, **req_kwargs)
     resp.raise_for_status()
-    return "succeeded", f"Feed responded HTTP {resp.status_code} ({len(resp.content)} bytes)."
+    size = 0 if provider == "debian_tracker" else len(resp.content)
+    return "succeeded", f"Feed responded HTTP {resp.status_code} ({size} bytes)."

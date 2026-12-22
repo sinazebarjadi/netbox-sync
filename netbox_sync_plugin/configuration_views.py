@@ -117,7 +117,76 @@ class GeneralSettingsView(ConfigurationFormView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(title="Settings", **kwargs)
         context.update(control_center_context(self.request, active_tab="settings"))
+        try:
+            from .vuln_forms import VulnerabilityProxyForm
+            from .vuln_services import VulnerabilityService
+            v_state = VulnerabilityService.get_state()
+            context["vuln_proxy_state"] = v_state
+            context["vuln_proxy_form"] = VulnerabilityProxyForm(state=v_state)
+            context["vuln_proxy_has_auth"] = bool(
+                v_state.proxy_credential_id and v_state.proxy_credential.current_version_id
+            )
+            context["vuln_proxy_action"] = configuration_url("vulnerability_proxy_settings")
+        except Exception:
+            context["vuln_proxy_form"] = None
         return context
+
+
+class VulnerabilityProxySettingsView(SuperuserRequiredMixin, View):
+    """Save or clear authenticated proxy used by worker when checking vendor feeds."""
+
+    http_method_names = ("post", "options")
+
+    def post(self, request):
+        target = configuration_url("general_settings") + "?section=vuln-proxy"
+        if request.POST.get("confirm") != "yes":
+            messages.error(request, "Confirmation checkbox is required to update proxy settings.")
+            return HttpResponseRedirect(target)
+        from .vuln_forms import VulnerabilityProxyForm
+        from .vuln_services import VulnerabilityService
+        state = VulnerabilityService.get_state()
+        form = VulnerabilityProxyForm(data=request.POST, state=state)
+        if not form.is_valid():
+            err_text = "; ".join(
+                str(msg) for msgs in form.errors.values() for msg in msgs
+            ) or "Invalid proxy configuration."
+            messages.error(request, err_text)
+            return HttpResponseRedirect(target)
+
+        cleaned = form.cleaned_data
+        if cleaned.get("clear_proxy"):
+            state.proxy_url = ""
+            state.proxy_credential = None
+            state.save(update_fields=("proxy_url", "proxy_credential"))
+            messages.success(request, "Vulnerability check proxy cleared.")
+            return HttpResponseRedirect(target)
+
+        proxy_url = cleaned.get("proxy_url", "").strip()
+        proxy_user = cleaned.get("proxy_username", "").strip()
+        proxy_pass = cleaned.get("proxy_password", "")
+        selected_cred = cleaned.get("proxy_credential")
+
+        if proxy_user and proxy_pass:
+            try:
+                cred = CredentialStore().replace_parts(
+                    name="VULN_PROXY_AUTH",
+                    kind="username_password",
+                    parts={"username": proxy_user, "password": proxy_pass},
+                    actor=request.user,
+                )
+            except (ImproperlyConfigured, CredentialError, ValueError) as exc:
+                messages.error(request, f"Could not encrypt proxy credential: {exc}")
+                return HttpResponseRedirect(target)
+            state.proxy_credential = cred
+        elif selected_cred is not None:
+            state.proxy_credential = selected_cred
+        elif not proxy_url:
+            state.proxy_credential = None
+
+        state.proxy_url = proxy_url
+        state.save(update_fields=("proxy_url", "proxy_credential"))
+        messages.success(request, "Vulnerability check proxy settings saved.")
+        return HttpResponseRedirect(target)
 
 
 class CollectorsView(ConfigurationFormView):

@@ -39,11 +39,12 @@ from netbox_sync.collectors.ruckus import (ruckus_collect, probe_ruckus,
                                            _ruckus_role_and_cluster,
                                            _parse_ha_map)
 from netbox_sync.collectors.unifi import unifi_collect
+from netbox_sync.collectors.mikrotik import mikrotik_collect
 from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                  CISCO_RANGES, FORTIGATE_RANGES, RUCKUS_RANGES,
                                  RUCKUS_HA_MAP, HIKVISION_RANGES, UNIFI_RANGES,
                                  DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
-                                 FMC_RANGES, POWER_SYNC_ENABLED,
+                                 FMC_RANGES, MIKROTIK_RANGES, POWER_SYNC_ENABLED,
                                  VCENTER_SYNC_ENABLED, HOST_CABLING_ENABLED,
                                  HOST_ETHERNET_ENABLED, HOST_ILO_ENABLED,
                                  power_watts_for_model)
@@ -64,6 +65,7 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 ensure_storage_device, ensure_san_switch_device,
                                 ensure_cisco_device, ensure_fortigate_device,
                                 ensure_fortiweb_device, ensure_ftd_device,
+                                ensure_mikrotik_device,
                                 ensure_ruckus_device, ensure_ap_device,
                                 ensure_hikvision_device, ensure_camera_device,
                                 ensure_dahua_device, ensure_unv_device,
@@ -73,7 +75,7 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 mark_server_offline, mark_storage_offline,
                                 mark_san_offline, mark_cisco_offline,
                                 mark_fortigate_offline, mark_fortiweb_offline,
-                                mark_ftd_offline, mark_ap_offline,
+                                mark_ftd_offline, mark_mikrotik_offline, mark_ap_offline,
                                 mark_ruckus_offline, mark_hikvision_offline,
                                 mark_dahua_offline, mark_unv_offline,
                                 mark_camera_offline, check_device_missing,
@@ -1067,6 +1069,24 @@ def run_sync():
         log("INFO", f"  [OK] FMC {fmc_ip} — {len(data['ftds'])} FTDs synced")
 
     reporter.finish_family("ftds")
+    # ── Process MikroTik RouterOS ──────────────────────────────────────────
+    live_mikrotik_ips = set()
+    mt_found = found.get("mikrotiks") or []
+    if mt_found:
+        reporter.start_family("mikrotiks", "MikroTik RouterOS")
+        for probe in mt_found:
+            ip = probe["ip"]
+            try:
+                data = mikrotik_collect(ip)
+                eff_probe = data.get("summary") or probe
+                dev_id = ensure_mikrotik_device(eff_probe)
+                if dev_id:
+                    live_mikrotik_ips.add(ip)
+                    ensure_primary_ip(dev_id, ip, eff_probe.get("hostname"))
+            except Exception as e:
+                log("ERROR", f"  MikroTik collection failed for {ip}: {e}")
+                record_processing_failure("mikrotiks", ip, classify_error(e))
+        reporter.finish_family("mikrotiks")
     # ── Process Ruckus ZoneDirectors ──────────────────────────────────────────
     reporter.start_family("ruckus", "Ruckus")
     live_ruckus_ips = {h["ip"] for h in found["ruckus"]}
@@ -1116,8 +1136,11 @@ def run_sync():
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
 
         seen_macs = set()
+        wlc_fw = data["summary"].get("version") or probe.get("firmware")
         for ap in data["aps"]:
             try:
+                if not ap.get("firmware") and wlc_fw:
+                    ap = dict(ap, firmware=wlc_fw)
                 ap_dev = ensure_ap_device(ap, wlc_name)
                 seen_macs.add(ap["mac"])
                 if ap.get("ip"):
@@ -1372,6 +1395,8 @@ def run_sync():
                    mfr="Uniview")
     _offline_sweep(api, bool(UNIFI_RANGES), "cf_unifi_enabled", "unifi_ip",
                    live_unifi_ips, mark_unifi_offline, "UniFi consoles")
+    _offline_sweep(api, bool(MIKROTIK_RANGES), "cf_mikrotik_enabled", "mikrotik_ip",
+                   live_mikrotik_ips, mark_mikrotik_offline, "MikroTik routers")
 
     reporter.finish_family("offline_sweeps")
     # Custom-field hygiene: every CF stays ui_visible=if-set (including any

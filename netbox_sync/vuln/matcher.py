@@ -7,18 +7,35 @@ _PART_SPLIT_RE = re.compile(r"(\d+|[a-zA-Z]+)")
 VENDOR_ALIASES = {
     "fortinet": {"fortinet"},
     "cisco": {"cisco"},
-    "hpe": {"hpe", "hp", "hewlett_packard_enterprise"},
-    "dell": {"dell"},
+    "hpe": {"hpe", "hp", "hewlett_packard_enterprise", "hewlett-packard"},
+    "hp": {"hp", "hpe", "hewlett_packard_enterprise"},
+    "dell": {"dell", "dell_emc"},
     "vmware": {"vmware", "broadcom"},
-    "broadcom": {"broadcom", "brocade"},
-    "ui": {"ui", "ubiquiti"},
+    "brocade": {"brocade", "broadcom"},
+    "broadcom": {"broadcom", "brocade", "vmware"},
+    "ui": {"ui", "ubiquiti", "ubiquiti_networks"},
     "commscope": {"commscope", "ruckus", "ruckuswireless"},
     "hikvision": {"hikvision"},
-    "dahua": {"dahua"},
+    "dahua": {"dahua", "dahuasecurity"},
     "uniview": {"uniview", "unv"},
+    "mikrotik": {"mikrotik"},
+    "paloaltonetworks": {"paloaltonetworks", "palo_alto_networks"},
+    "juniper": {"juniper", "juniper_networks"},
+    "arubanetworks": {"arubanetworks", "aruba", "hpe", "hp"},
+    "synology": {"synology"},
+    "qnap": {"qnap"},
+    "netgate": {"netgate", "pfsense"},
+    "opnsense": {"opnsense", "deciso"},
+    "schneider-electric": {"schneider-electric", "apc"},
     "microsoft": {"microsoft"},
-    "canonical": {"canonical"},
-    "redhat": {"redhat"},
+    "canonical": {"canonical", "ubuntu"},
+    "redhat": {"redhat", "red_hat"},
+    "rocky": {"rocky", "redhat", "rocky_linux"},
+    "almalinux": {"almalinux", "redhat"},
+    "centos": {"centos", "redhat"},
+    "debian": {"debian"},
+    "freebsd": {"freebsd"},
+    "oracle": {"oracle"},
 }
 
 PRODUCT_ALIASES = {
@@ -26,15 +43,37 @@ PRODUCT_ALIASES = {
     "fortiweb": {"fortiweb"},
     "ios_xe": {"ios_xe", "ios"},
     "ios": {"ios", "ios_xe"},
+    "nx-os": {"nx-os", "nxos"},
     "firepower_threat_defense": {"firepower_threat_defense", "ftd"},
-    "proliant_system_rom": {"proliant_system_rom", "integrated_lights-out_5", "integrated_lights-out_4", "ilo"},
-    "poweredge_bios": {"poweredge_bios", "idrac"},
-    "msa_storage": {"msa_storage", "msa_2040_san_firmware", "msa_2050_san_firmware", "msa_2060_firmware"},
-    "fabric_os": {"fabric_os"},
-    "zonedirector": {"zonedirector"},
-    "unifi_network_application": {"unifi_network_application", "unifi_controller"},
+    "firepower_management_center": {"firepower_management_center", "fmc"},
+    "proliant_system_rom": {
+        "proliant_system_rom", "integrated_lights-out_5", "integrated_lights-out_5_firmware",
+        "integrated_lights-out_4", "integrated_lights-out_4_firmware", "ilo_5", "ilo_4",
+        "ilo", "proliant",
+    },
+    "poweredge_bios": {"poweredge_bios", "idrac", "idrac9", "idrac8"},
+    "msa_storage": {
+        "msa_storage", "msa_2040_san_firmware", "msa_2050_san_firmware",
+        "msa_2060_firmware", "msa",
+    },
+    "fabric_os": {"fabric_os", "brocade_fabric_os"},
+    "zonedirector": {"zonedirector", "ruckus_zonedirector", "ruckus_ap_firmware", "smartzone"},
+    "ruckus_ap_firmware": {"ruckus_ap_firmware", "zonedirector", "smartzone"},
+    "unifi_network_application": {"unifi_network_application", "unifi_controller", "unifi"},
+    "unifi_ap_firmware": {"unifi_ap_firmware", "unifi_access_point_firmware", "unifi"},
+    "nvr_firmware": {"nvr_firmware", "nvr", "ip_camera", "ip_camera_firmware"},
+    "ip_camera_firmware": {"ip_camera_firmware", "ip_camera", "nvr_firmware", "nvr"},
+    "routeros": {"routeros"},
     "esxi": {"esxi", "vsphere_esxi"},
-    "nvr_firmware": {"nvr_firmware", "nvr"},
+    "vcenter_server": {"vcenter_server", "vcenter"},
+    "photon_os": {"photon_os"},
+    "pan-os": {"pan-os", "panos"},
+    "junos": {"junos"},
+    "arubaos": {"arubaos", "arubaos-cx"},
+    "diskstation_manager": {"diskstation_manager", "dsm"},
+    "qts": {"qts"},
+    "pfsense": {"pfsense"},
+    "opnsense": {"opnsense"},
 }
 
 
@@ -82,9 +121,11 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
     """Check if an advisory's affected_ranges matches DeviceFingerprint.
 
     Returns (matched: bool, confidence: str) where confidence is one of
-    'exact_cpe', 'version_range', or 'model_only'.
+    'exact_cpe', 'version_range', 'os_family', or 'model_only'.
     """
+    allow_os_family = min_confidence in ("os_family", "model_only")
     allow_model_only = min_confidence == "model_only"
+
     for entry in advisory_ranges or ():
         if not isinstance(entry, dict) or not _match_vendor_product(entry, fp):
             continue
@@ -112,6 +153,9 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
             if v_end_exc and compare_versions(fp.version, v_end_exc) >= 0:
                 continue
             return True, "version_range"
+
+        if entry.get("os_level") and allow_os_family:
+            return True, "os_family"
 
         if allow_model_only:
             return True, "model_only"

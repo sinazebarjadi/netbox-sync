@@ -224,7 +224,15 @@
       btn.addEventListener("click", () => activatePane(btn.dataset.settingsTab));
     });
     const errorPane = panes.find((p) => p.querySelector(".nbx-field-error, .errorlist"));
-    activatePane(errorPane ? errorPane.dataset.settingsPane : (buttons[0]?.dataset.settingsTab || ""));
+    const sectionParam = (() => {
+      try { return new URLSearchParams(window.location.search).get("section"); } catch (_) { return ""; }
+    })();
+    const requestedPane = sectionParam ? panes.find((p) => p.dataset.settingsPane === `sec-${sectionParam}`) : null;
+    activatePane(
+      errorPane ? errorPane.dataset.settingsPane
+      : requestedPane ? requestedPane.dataset.settingsPane
+      : (buttons[0]?.dataset.settingsTab || "")
+    );
   }
 
   // Connection Tests: quick saved-host picker

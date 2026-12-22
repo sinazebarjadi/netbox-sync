@@ -25,7 +25,7 @@ def _parse_show_version(text):
         m = re.match(r'^(\S+)\s+uptime is\b', s, re.IGNORECASE)
         if m and not out["hostname"]:
             out["hostname"] = m.group(1)
-        m = re.search(r'Version\s+(\S+?)(?:,|\s+RELEASE)', s)
+        m = re.search(r'Version\s+(\S+?)(?:,|\s+RELEASE|$)', s)
         if m and not out["ios_version"]:
             out["ios_version"] = m.group(1)
         m = re.match(r'^cisco\s+(\S+)\s+\(', s, re.IGNORECASE)

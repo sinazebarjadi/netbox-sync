@@ -71,6 +71,7 @@ def _build_specs():
         _spec("DEFAULT_FORTIWEB_ROLE", "Mappings", default="WAF", required=True),
         _spec("DEFAULT_FTD_ROLE", "Mappings", default="FTD", required=True),
         _spec("DEFAULT_CISCO_ROLE", "Mappings", default="Switch", required=True),
+        _spec("DEFAULT_MIKROTIK_ROLE", "Mappings", default="Router", required=True),
         _spec("RUCKUS_HA_MAP", "Mappings", "ha-map", []),
         _spec("SITE_KEYWORD_MAP", "Mappings", "site-map", DEFAULT_SITE_KEYWORDS),
         _spec("SITE_IP_MAP", "Mappings", "ip-map", []),
@@ -100,6 +101,7 @@ def _build_specs():
         ("fortiweb", "FortiWeb", "FORTIWEB_RANGES", [], "FORTIWEB", 58291),
         ("fmc", "FMC", "FMC_RANGES", [], "FMC", 443),
         ("unifi", "UniFi", "UNIFI_RANGES", [], "UNIFI", 8443),
+        ("mikrotik", "MikroTik", "MIKROTIK_RANGES", [], "MIKROTIK", 22),
     )
     for key, label, range_name, defaults, prefix, port in families:
         specs.append(_spec(range_name, label, "cidr-list", defaults, family=key))

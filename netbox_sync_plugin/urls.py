@@ -12,6 +12,7 @@ urlpatterns = [
     path("sync-device/", views.SyncSingleDeviceView.as_view(), name="sync_device"),
     path("runs/<int:run_id>/cancel/", cancellation_views.CancelSyncView.as_view(), name="cancel"),
     path("settings/general/", configuration_views.GeneralSettingsView.as_view(), name="general_settings"),
+    path("settings/vulnerability-proxy/", configuration_views.VulnerabilityProxySettingsView.as_view(), name="vulnerability_proxy_settings"),
     path("settings/collectors/", catalog_views.CollectorCatalogView.as_view(), name="collectors"),
     path("settings/mappings/", catalog_views.MappingCatalogView.as_view(), name="mappings"),
     path("settings/credentials/", catalog_views.CredentialCatalogView.as_view(), name="credentials"),

@@ -174,6 +174,8 @@ def _parse_ap_all(text):
             cur["ip"] = val
         elif key == "approved":
             cur["approved"] = val.lower() == "yes"
+        elif key in ("firmware version", "software version", "version") and val:
+            cur["firmware"] = val
     if cur and cur.get("mac"):
         aps.append(cur)
     for ap in aps:

@@ -63,6 +63,8 @@ ConnectionProbe.registry = {
                        "/api/v2.0/system/status"),
     "fmc": _probe("fmc", "FMC", "ftd", "FMCSession", "get", ""),
     "unifi": _probe("unifi", "UNIFI", "unifi", "UniFiSession", "get", "/api/self/sites"),
+    "mikrotik": _probe("mikrotik", "MIKROTIK", "mikrotik", "MikroTikSession", "run",
+                       "/system/resource/print"),
 }
 
 

@@ -909,6 +909,29 @@ def mark_fortiweb_offline(dev_id, dev_name):
     return _mark_offline(dev_id, dev_name, "fortiweb_enabled", "FortiWeb")
 
 
+def ensure_mikrotik_device(probe, extra=None):
+    """Ensure NetBox device for a MikroTik RouterOS router or switch."""
+    from netbox_sync.config import MIKROTIK_ROLE
+    return _ensure_device(
+        probe=probe,
+        manufacturer=probe.get("manufacturer") or "MikroTik",
+        role_name=MIKROTIK_ROLE, role_color="1565c0",
+        model_map=None, prefix="mikrotik", log_label="MikroTik",
+        default_model="MikroTik RouterOS",
+        adopt_any_role=True,
+        cf={
+            "mikrotik_ip": probe["ip"],
+            "mikrotik_enabled": True,
+            "mikrotik_model": probe.get("model"),
+            "mikrotik_firmware": probe.get("firmware"),
+        },
+    )
+
+
+def mark_mikrotik_offline(dev_id, dev_name):
+    return _mark_offline(dev_id, dev_name, "mikrotik_enabled", "MikroTik")
+
+
 def ensure_ftd_device(ftd, fmc_ip=None):
     """Ensure the NetBox device for a Cisco FTD (discovered via FMC). Identity
     = chassis serial (metadata.deviceSerialNumber), matched regardless of role
@@ -988,10 +1011,11 @@ def ensure_ap_device(ap, wlc_name, role_name=None, manufacturer="Ruckus",
         "name": name, "status": "active", "site": site_id,
         "device_type": dtype_id, "role": role_id,
         "custom_fields": _successful_reconciliation_fields(dev, {
-            "wap_mac":    mac,
-            "wap_enabled": True,
-            "wap_group":  ap.get("group"),
-            "wap_wlc":    wlc_name,
+            "wap_mac":      mac,
+            "wap_enabled":  True,
+            "wap_group":    ap.get("group"),
+            "wap_wlc":      wlc_name,
+            "wap_firmware": ap.get("firmware"),
         }),
     }
     if ap.get("serial") and not _invalid_serial(ap["serial"]):
@@ -1361,6 +1385,12 @@ CUSTOM_FIELDS = [
     ("wap_enabled",               "boolean", "AP enabled"),
     ("wap_group",                 "text",    "AP group / site"),
     ("wap_wlc",                   "text",    "Controller name"),
+    ("wap_firmware",              "text",    "AP firmware"),
+    # MikroTik routers
+    ("mikrotik_ip",               "text",    "MikroTik IP"),
+    ("mikrotik_enabled",          "boolean", "MikroTik enabled"),
+    ("mikrotik_model",            "text",    "Model"),
+    ("mikrotik_firmware",         "text",    "RouterOS version"),
     # NVRs (Hikvision / Dahua / Uniview) + cameras
     ("nvr_ip",                    "text",    "NVR IP"),
     ("nvr_enabled",               "boolean", "NVR enabled"),

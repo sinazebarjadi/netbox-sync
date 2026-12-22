@@ -13,6 +13,7 @@ from netbox_sync.collectors.fortigate import fortigate_collect, probe_fortigate
 from netbox_sync.collectors.fortiweb import fortiweb_collect, probe_fortiweb
 from netbox_sync.collectors.ftd import ftd_collect, probe_ftd
 from netbox_sync.collectors.hikvision import hikvision_collect, probe_hikvision
+from netbox_sync.collectors.mikrotik import mikrotik_collect, probe_mikrotik
 from netbox_sync.collectors.msa import probe_storage, storage_collect_inventory
 from netbox_sync.collectors.redfish import probe_redfish, rf_collect_inventory
 from netbox_sync.collectors.ruckus import probe_ruckus, ruckus_collect
@@ -25,7 +26,7 @@ from netbox_sync.ipam import (
 from netbox_sync.netbox import (
     ensure_ap_device, ensure_cisco_device, ensure_custom_fields,
     ensure_dahua_device, ensure_fortigate_device, ensure_fortiweb_device,
-    ensure_ftd_device, ensure_hikvision_device, ensure_primary_ip,
+    ensure_ftd_device, ensure_hikvision_device, ensure_mikrotik_device, ensure_primary_ip,
     ensure_ruckus_device, ensure_san_switch_device, ensure_server_device,
     ensure_storage_device, ensure_unifi_console, ensure_unv_device,
     get_netbox, mark_ap_offline, sync_inventory,
@@ -48,6 +49,7 @@ FAMILIES = {
     "dahua":     (probe_dahua, dahua_collect, ensure_dahua_device),
     "unv":       (probe_unv, unv_collect, ensure_unv_device),
     "ftd":       (probe_ftd, ftd_collect, ensure_ftd_device),
+    "mikrotik":  (probe_mikrotik, mikrotik_collect, ensure_mikrotik_device),
 }
 
 _REPORTER_FAMILIES = {
@@ -63,6 +65,7 @@ _REPORTER_FAMILIES = {
     "hikvision": "hikvision_nvrs",
     "dahua": "dahua_nvrs",
     "unv": "unv_nvrs",
+    "mikrotik": "mikrotiks",
 }
 
 
