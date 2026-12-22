@@ -5,6 +5,7 @@ after load_dotenv() runs, so importing any netbox_sync module picks up the
 user's .env exactly like the old monolith did.
 """
 import ipaddress
+import json
 import os
 from datetime import datetime
 
@@ -386,3 +387,68 @@ def _parse_site_ip_map(env_value):
     return out
 
 SITE_IP_MAP = _parse_site_ip_map(os.getenv("SITE_IP_MAP"))
+
+
+_COLLECTOR_PROFILE_CACHE = {"raw": None, "parsed": {}}
+
+
+def _compiled_collector_profiles():
+    raw = os.getenv("NETBOX_SYNC_COLLECTOR_PROFILES_JSON") or ""
+    if raw == _COLLECTOR_PROFILE_CACHE["raw"]:
+        return _COLLECTOR_PROFILE_CACHE["parsed"]
+    by_family = {}
+    if raw:
+        try:
+            items = json.loads(raw)
+        except Exception:
+            items = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            family = str(item.get("family") or "").strip()
+            if not family:
+                continue
+            nets = []
+            for addr in item.get("addresses") or []:
+                try:
+                    nets.append(ipaddress.ip_network(str(addr).strip(), strict=False))
+                except ValueError:
+                    continue
+            if not nets:
+                continue
+            by_family.setdefault(family, []).append({
+                "networks": nets,
+                "username": item.get("username") or "",
+                "password": item.get("password") or "",
+                "primary_port": int(item.get("primary_port") or 443),
+                "additional_ports": dict(item.get("additional_ports") or {}),
+                "options": dict(item.get("options") or {}),
+            })
+    _COLLECTOR_PROFILE_CACHE["raw"] = raw
+    _COLLECTOR_PROFILE_CACHE["parsed"] = by_family
+    return by_family
+
+
+def resolve_collector_profile(family, host, default_credentials, default_port, default_ssh_port=None):
+    """Resolve per-profile (credentials, primary_port, ssh_port, options) for a host/IP."""
+    profiles = _compiled_collector_profiles().get(family)
+    if not profiles:
+        return default_credentials, default_port, default_ssh_port, {}
+    ip_str = str(host or "").strip()
+    if ":" in ip_str:
+        ip_str = ip_str.split(":", 1)[0].strip()
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return default_credentials, default_port, default_ssh_port, {}
+    for prof in profiles:
+        if any(addr in net for net in prof["networks"]):
+            creds = (
+                (prof["username"], prof["password"])
+                if prof["username"] and prof["password"]
+                else default_credentials
+            )
+            port = prof["primary_port"] or default_port
+            ssh_port = prof["additional_ports"].get("FORTIGATE_SSH_PORT", default_ssh_port)
+            return creds, port, ssh_port, prof["options"]
+    return default_credentials, default_port, default_ssh_port, {}

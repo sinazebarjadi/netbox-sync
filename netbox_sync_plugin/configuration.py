@@ -193,6 +193,11 @@ class ConfigurationService:
         if vcenter_entries:
             environment["NETBOX_SYNC_VCENTERS_JSON"] = json.dumps(vcenter_entries, separators=(",", ":"))
             secret_values.extend(vc_secrets)
+        collector_entries, col_secrets = CatalogService.collector_runtime_entries(revision, store)
+        if collector_entries:
+            environment["NETBOX_SYNC_COLLECTOR_PROFILES_JSON"] = json.dumps(
+                collector_entries, separators=(",", ":"))
+            secret_values.extend(col_secrets)
 
         # Support targeted single-source runs in discovery stage and multi-credential CIDR profiles.
         if (getattr(run, "stage", "") == "discovery"

@@ -8,7 +8,7 @@ from netmiko import ConnectHandler
 
 from netbox_sync import netbox
 from netbox_sync.config import (FORTIGATE_USER, FORTIGATE_PASS, FORTIGATE_PORT,
-                                FORTIGATE_SSH_PORT, log)
+                                FORTIGATE_SSH_PORT, resolve_collector_profile, log)
 from netbox_sync.models import FORTIGATE_MODEL_MAP
 from netbox_sync.utils import (normalize_model, _invalid_serial,
                                 _make_add_item, is_port_open)
@@ -25,11 +25,14 @@ class FortiGateSession:
     alternative to api-user tokens). Re-logs in on 401 (expired session)."""
 
     def __init__(self, ip, port, timeout=30, credentials=None):
-        self.base = f"https://{ip}:{port}"
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "fortigate", ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
+        effective_port = resolved_port if port in (None, FORTIGATE_PORT) else port
+        self.base = f"https://{ip}:{effective_port}"
         self.s = requests.Session()
         self.s.verify = False
         self.timeout = timeout
-        self.username, self.password = credentials or (FORTIGATE_USER, FORTIGATE_PASS)
+        self.username, self.password = credentials or creds
         try:
             self._login()
         except Exception:
@@ -236,9 +239,11 @@ class FortiGateSSHSession:
         self.conn = None
 
     def login(self):
+        creds, _, ssh_port, _ = resolve_collector_profile(
+            "fortigate", self.ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
         self.conn = ConnectHandler(
-            device_type="fortinet", host=self.ip, port=FORTIGATE_SSH_PORT,
-            username=FORTIGATE_USER, password=FORTIGATE_PASS,
+            device_type="fortinet", host=self.ip, port=ssh_port or FORTIGATE_SSH_PORT,
+            username=creds[0], password=creds[1],
             conn_timeout=self.timeout, auth_timeout=self.timeout,
             banner_timeout=self.timeout)
 
@@ -300,8 +305,9 @@ def _parse_transceivers(text):
 # ── probe + collect ──────────────────────────────────────────────────────────
 
 def probe_fortigate(ip, retries=2, retry_delay=3):
-    port = FORTIGATE_PORT
-    if not (FORTIGATE_USER and FORTIGATE_PASS):
+    creds, port, _, _ = resolve_collector_profile(
+        "fortigate", ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
+    if not (creds[0] and creds[1]):
         log("DEBUG", f"  no FortiGate basic-auth creds configured — skipping {ip}")
         return None
     for attempt in range(1, retries + 1):
@@ -337,10 +343,11 @@ def probe_fortigate(ip, retries=2, retry_delay=3):
     return None
 
 def fortigate_collect(ip):
-    if not (FORTIGATE_USER and FORTIGATE_PASS):
+    creds, port, _, _ = resolve_collector_profile(
+        "fortigate", ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
+    if not (creds[0] and creds[1]):
         raise RuntimeError(f"no FortiGate basic-auth creds configured")
-    port = FORTIGATE_PORT
-    fg = FortiGateSession(ip, port)
+    fg = FortiGateSession(ip, port, credentials=creds)
     status = _fg_status(fg.get("/api/v2/monitor/system/status"))
     mon = fg.get("/api/v2/monitor/system/interface")
     cmdb = fg.get("/api/v2/cmdb/system/interface?vdom=root")

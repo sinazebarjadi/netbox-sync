@@ -8,7 +8,8 @@ from netmiko import ConnectHandler
 
 from netbox_sync import netbox
 from netbox_sync import change_log
-from netbox_sync.config import (CISCO_USER, CISCO_PASS, CISCO_PORT, log)
+from netbox_sync.config import (CISCO_USER, CISCO_PASS, CISCO_PORT,
+                                resolve_collector_profile, log)
 from netbox_sync.models import CISCO_MODEL_MAP
 from netbox_sync.utils import (normalize_model, _invalid_serial,
                                 _make_add_item, is_port_open)
@@ -420,10 +421,12 @@ class CiscoSwitchSession:
 
     def __init__(self, ip, port=None, timeout=20, credentials=None):
         self.ip = ip
-        self.port = port or CISCO_PORT
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "cisco", ip, (CISCO_USER, CISCO_PASS), CISCO_PORT)
+        self.port = port or resolved_port
         self.timeout = timeout
         self.conn = None
-        self.username, self.password = credentials or (CISCO_USER, CISCO_PASS)
+        self.username, self.password = credentials or creds
 
     def login(self):
         self.conn = ConnectHandler(
@@ -449,13 +452,15 @@ class CiscoSwitchSession:
 # ── probe + inventory collection ─────────────────────────────────────────────
 
 def probe_cisco_switch(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "cisco", ip, (CISCO_USER, CISCO_PASS), CISCO_PORT)
     for attempt in range(1, retries + 1):
         # One quick port check is enough for dead IPs (a dead host fails
         # fast and definitively); OFFLINE_THRESHOLD covers transient drops.
-        if not is_port_open(ip, CISCO_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Cisco switch", ip, "unreachable",
-                                 f"port {CISCO_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
         sess = CiscoSwitchSession(ip)
         try:

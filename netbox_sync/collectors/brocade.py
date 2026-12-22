@@ -7,7 +7,7 @@ import paramiko
 
 from netbox_sync import netbox
 from netbox_sync.config import (SWITCH_USER, SWITCH_PASS, SWITCH_PORT,
-                                _env_bool, log)
+                                _env_bool, resolve_collector_profile, log)
 from netbox_sync.models import SWITCH_MODEL_MAP
 from netbox_sync.netbox import get_or_create_inventory_role
 from netbox_sync.utils import (normalize_model, _invalid_serial,
@@ -24,14 +24,17 @@ class BrocadeSwitchSession:
 
     def __init__(self, ip, port=22, timeout=20, credentials=None):
         self.ip = ip
-        self.port = port
+        creds, resolved_port, _, opts = resolve_collector_profile(
+            "san_switch", ip, (SWITCH_USER, SWITCH_PASS), SWITCH_PORT)
+        self.port = resolved_port if port in (None, SWITCH_PORT) else port
         self.timeout = timeout
         self.client = None
-        self.username, self.password = credentials or (SWITCH_USER, SWITCH_PASS)
+        self.username, self.password = credentials or creds
+        self.strict_host_key = bool(opts.get("strict_host_key", _env_bool("SWITCH_STRICT_HOST_KEY", False)))
 
     def login(self):
         self.client = paramiko.SSHClient()
-        if _env_bool("SWITCH_STRICT_HOST_KEY", False):
+        if self.strict_host_key:
             # Verify switch host keys against the system known_hosts
             self.client.load_system_host_keys()
             self.client.set_missing_host_key_policy(paramiko.RejectPolicy())
@@ -251,13 +254,15 @@ def _parse_chassisshow(text):
 # ── probe + inventory collection ─────────────────────────────────────────────
 
 def probe_san_switch(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "san_switch", ip, (SWITCH_USER, SWITCH_PASS), SWITCH_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, SWITCH_PORT):
+        if not is_port_open(ip, port):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("SAN switch", ip, "unreachable",
-                                 f"port {SWITCH_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        sess = BrocadeSwitchSession(ip, SWITCH_PORT)
+        sess = BrocadeSwitchSession(ip, port)
         try:
             sess.login()
             sw = sess.run("switchshow")

@@ -9,7 +9,8 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from netbox_sync.config import (STORAGE_USER, STORAGE_PASS, STORAGE_PORT,
-                                STORAGE_AUTH_HASH, DEFAULT_MFR, log)
+                                STORAGE_AUTH_HASH, DEFAULT_MFR,
+                                resolve_collector_profile, log)
 from netbox_sync.models import STORAGE_MODEL_MAP
 from netbox_sync.netbox import get_or_create_inventory_role
 from netbox_sync.utils import (normalize_model, gib_from_bytes, _make_add_item,
@@ -45,13 +46,17 @@ class StorageSession:
 
     def __init__(self, ip, port=443, credentials=None, timeout=30):
         self.ip = ip
-        self.base = f"https://{ip}:{port}"
+        creds, resolved_port, _, opts = resolve_collector_profile(
+            "storage", ip, (STORAGE_USER, STORAGE_PASS), STORAGE_PORT)
+        effective_port = resolved_port if port in (None, STORAGE_PORT) else port
+        self.base = f"https://{ip}:{effective_port}"
         self.session = requests.Session()
         self.session.mount("https://", _LegacyTLSAdapter())
         self.session.verify = False
         self.session_key = None
         self.timeout = timeout
-        self.username, self.password = credentials or (STORAGE_USER, STORAGE_PASS)
+        self.username, self.password = credentials or creds
+        self.auth_hash = opts.get("auth_hash") or STORAGE_AUTH_HASH
 
     def _credential_hash(self, hash_type):
         cred = f"{self.username}_{self.password}".encode()
@@ -61,7 +66,7 @@ class StorageSession:
 
     def login(self):
         errors = []
-        for hash_type in (STORAGE_AUTH_HASH, "sha256", "md5"):
+        for hash_type in (getattr(self, "auth_hash", STORAGE_AUTH_HASH), "sha256", "md5"):
             if hash_type in errors: continue
             try:
                 xml = self._request(f"login/{self._credential_hash(hash_type)}")
@@ -227,13 +232,15 @@ def _extract_chassis_serial(storage, system_row=None):
 
 
 def probe_storage(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "storage", ip, (STORAGE_USER, STORAGE_PASS), STORAGE_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, STORAGE_PORT):
+        if not is_port_open(ip, port):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Storage", ip, "unreachable",
-                                 f"port {STORAGE_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        storage = StorageSession(ip, STORAGE_PORT)
+        storage = StorageSession(ip, port)
         if not storage.quick_probe():
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Storage", ip, "no data",

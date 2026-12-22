@@ -13,7 +13,8 @@ import time
 import requests
 import urllib3
 
-from netbox_sync.config import (FMC_USER, FMC_PASS, FMC_PORT, log)
+from netbox_sync.config import (FMC_USER, FMC_PASS, FMC_PORT,
+                                resolve_collector_profile, log)
 from netbox_sync.utils import is_port_open
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -29,13 +30,16 @@ class FMCSession:
     get_items(path) follows 'items' paging and returns the full list."""
 
     def __init__(self, ip, port=None, timeout=25, credentials=None):
-        self.base = f"https://{ip}:{port or FMC_PORT}"
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "fmc", ip, (FMC_USER, FMC_PASS), FMC_PORT)
+        effective_port = port or resolved_port
+        self.base = f"https://{ip}:{effective_port}"
         self.timeout = timeout
         self.s = requests.Session()
         self.s.verify = False
         self.domain_uuid = None
         self.domain_name = None
-        self.username, self.password = credentials or (FMC_USER, FMC_PASS)
+        self.username, self.password = credentials or creds
         try:
             self._login()
         except Exception:
@@ -112,12 +116,14 @@ def _parse_device_detail(rec):
 def probe_ftd(ip, retries=2, retry_delay=3):
     """Identify a reachable FMC (token generation succeeds + domain uuid).
     The FMC itself is NOT a device target — this only gates FTD enumeration."""
+    _, port, _, _ = resolve_collector_profile(
+        "fmc", ip, (FMC_USER, FMC_PASS), FMC_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, FMC_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             return None
         try:
-            sess = FMCSession(ip)
+            sess = FMCSession(ip, port=port)
             if not sess.domain_uuid:
                 raise RuntimeError("no domain uuid from FMC")
             return {

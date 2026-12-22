@@ -6,7 +6,8 @@ import time
 import requests
 import urllib3
 
-from netbox_sync.config import (UNIFI_USER, UNIFI_PASS, UNIFI_PORT, log)
+from netbox_sync.config import (UNIFI_USER, UNIFI_PASS, UNIFI_PORT,
+                                resolve_collector_profile, log)
 from netbox_sync.utils import is_port_open
 from netbox_sync.report import classify_error, record_probe_failure
 
@@ -22,9 +23,11 @@ class UniFiSession:
 
     def __init__(self, ip, port=UNIFI_PORT, timeout=20, credentials=None):
         self.ip = ip
-        self.port = port
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "unifi", ip, (UNIFI_USER, UNIFI_PASS), UNIFI_PORT)
+        self.port = resolved_port if port in (None, UNIFI_PORT) else port
         self.timeout = timeout
-        self.base = f"https://{ip}:{port}"
+        self.base = f"https://{ip}:{self.port}"
         self.session = requests.Session()
         self.session.verify = False
         self.username, self.password = credentials or (UNIFI_USER, UNIFI_PASS)
@@ -163,19 +166,21 @@ def _status(ip, port, timeout=10):
 def probe_unifi(ip, retries=2, retry_delay=3):
     """Identify a UniFi OS console: TCP reachable + /status answers 'up' +
     login succeeds. Returns the standard probe dict or None."""
+    _, port, _, _ = resolve_collector_profile(
+        "unifi", ip, (UNIFI_USER, UNIFI_PASS), UNIFI_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, UNIFI_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("UniFi console", ip, "unreachable",
-                                 f"port {UNIFI_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        st = _status(ip, UNIFI_PORT)
+        st = _status(ip, port)
         if not st:
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("UniFi console", ip, "no data",
                                  "status API did not report a running console")
             return None
-        sess = UniFiSession(ip)
+        sess = UniFiSession(ip, port=port)
         try:
             try:
                 sess.login()

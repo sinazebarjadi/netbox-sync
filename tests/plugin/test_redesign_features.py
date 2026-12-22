@@ -223,3 +223,51 @@ def test_migration_0006_backfills_legacy_vcenters(monkeypatch):
     assert vcs[0].options["dc_site_map"] == [["dc1", "Site1"]]
     assert vcs[0].options["ethernet_enabled"] is False
 
+
+@pytest.mark.usefixtures("db")
+def test_non_vcenter_multi_credential_profiles_compile_and_resolve(monkeypatch):
+    from django.contrib.auth import get_user_model
+    from netbox_sync.config import resolve_collector_profile
+    from netbox_sync.collectors.fortigate import FortiGateSession
+    from netbox_sync.collectors.redfish import RedfishSession
+
+    monkeypatch.setenv("NETBOX_SYNC_ENCRYPTION_KEYS", json.dumps({"test": CredentialStore.generate_key()}))
+    monkeypatch.setenv("NETBOX_SYNC_ACTIVE_ENCRYPTION_KEY", "test")
+    actor = get_user_model().objects.create(username="multi-col-actor")
+    store = CredentialStore()
+    store.replace("NETBOX_TOKEN", "nb-secret-token", actor)
+    base = activate_initial()
+    c_a = store.replace_parts("SiteA Auth", "username_password", {"username": "userA", "password": "passA"}, actor)
+    c_b = store.replace_parts("SiteB Auth", "username_password", {"username": "userB", "password": "passB"}, actor)
+
+    SyncCollectorProfile.objects.create(
+        name="Site A Redfish", family="redfish", enabled=True, credential=c_a,
+        addresses=["10.10.0.0/24"], primary_port=443)
+    SyncCollectorProfile.objects.create(
+        name="Site B Redfish", family="redfish", enabled=True, credential=c_b,
+        addresses=["10.20.0.0/24"], primary_port=8443)
+    SyncCollectorProfile.objects.create(
+        name="Branch FortiGate", family="fortigate", enabled=True, credential=c_b,
+        addresses=["10.20.1.1/32"], primary_port=4433,
+        additional_ports={"FORTIGATE_SSH_PORT": 2222})
+
+    rev = CatalogService().save_revision(actor, base)
+    run = SyncRun.objects.create(trigger="manual", stage="pipeline", configuration_revision=rev)
+    env, redact = ConfigurationService(worker=True).selected_for_run(run)
+    assert "NETBOX_SYNC_COLLECTOR_PROFILES_JSON" in env
+    assert "passA" not in redact("err passA") and "passB" not in redact("err passB")
+
+    monkeypatch.setenv("NETBOX_SYNC_COLLECTOR_PROFILES_JSON", env["NETBOX_SYNC_COLLECTOR_PROFILES_JSON"])
+    creds_a, port_a, _, _ = resolve_collector_profile("redfish", "10.10.0.5", ("def", "def"), 443)
+    creds_b, port_b, _, _ = resolve_collector_profile("redfish", "10.20.0.5", ("def", "def"), 443)
+    assert creds_a == ("userA", "passA") and port_a == 443
+    assert creds_b == ("userB", "passB") and port_b == 8443
+    rf_b = RedfishSession("10.20.0.5")
+    assert rf_b.base == "https://10.20.0.5:8443" and rf_b.username == "userB" and rf_b.password == "passB"
+
+    creds_fg, port_fg, ssh_fg, _ = resolve_collector_profile("fortigate", "10.20.1.1", ("def", "def"), 443, 22)
+    assert creds_fg == ("userB", "passB") and port_fg == 4433 and ssh_fg == 2222
+    monkeypatch.setattr(FortiGateSession, "_login", lambda self: None)
+    fg = FortiGateSession("10.20.1.1", 443)
+    assert fg.base == "https://10.20.1.1:4433" and fg.username == "userB"
+

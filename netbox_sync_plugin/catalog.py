@@ -214,6 +214,48 @@ class CatalogService:
         return values
 
     @staticmethod
+    def collector_runtime_entries(revision, store):
+        """Resolve per-profile runtime credentials, ports, and options for non-vCenter collectors."""
+        collectors = (revision.catalog_payload or {}).get("collectors") or []
+        items = [
+            item for item in collectors
+            if item.get("family") in FAMILY_SPECS and item.get("enabled") and item.get("addresses")
+        ]
+        if not items:
+            return [], []
+        version_uuids = {
+            str(item["credential_version_uuid"])
+            for item in items if item.get("credential_version_uuid")
+        }
+        versions = {
+            str(ver.uuid): ver
+            for ver in SyncCredentialVersion.objects.filter(uuid__in=version_uuids)
+        }
+        entries = []
+        secret_strings = []
+        for item in sorted(items, key=lambda x: x.get("position", 0)):
+            ver = versions.get(str(item.get("credential_version_uuid") or ""))
+            if ver is None or not ver.structured:
+                continue
+            parts = store.decrypt_parts(ver)
+            user = parts.get("username") or ""
+            pwd = parts.get("password") or ""
+            if not user or not pwd:
+                continue
+            secret_strings.extend((user, pwd))
+            entries.append({
+                "uuid": str(item.get("uuid") or ""),
+                "family": item["family"],
+                "addresses": list(item.get("addresses") or []),
+                "primary_port": int(item.get("primary_port") or 443),
+                "additional_ports": dict(item.get("additional_ports") or {}),
+                "options": dict(item.get("options") or {}),
+                "username": user,
+                "password": pwd,
+            })
+        return entries, secret_strings
+
+    @staticmethod
     def vcenter_runtime_entries(revision, store):
         """Resolve per-vCenter runtime connection configs and decrypted secrets for worker execution."""
         collectors = (revision.catalog_payload or {}).get("collectors") or []

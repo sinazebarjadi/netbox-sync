@@ -3,7 +3,8 @@ import time
 
 import requests
 
-from netbox_sync.config import REDFISH_USER, REDFISH_PASS, REDFISH_PORT, log
+from netbox_sync.config import (REDFISH_USER, REDFISH_PASS, REDFISH_PORT,
+                                resolve_collector_profile, log)
 from netbox_sync.models import SERVER_MODEL_MAP
 from netbox_sync.netbox import get_or_create_inventory_role
 from netbox_sync.utils import (normalize_model, gib_from_bytes, _to_int,
@@ -16,15 +17,14 @@ from netbox_sync.report import classify_error, record_probe_failure
 
 class RedfishSession:
     def __init__(self, host, credentials=None, timeout=30):
-        # iLOs in this environment listen on REDFISH_PORT (default 443), NOT
-        # necessarily 443 — honour the configured port when building the base
-        # URL. host may be a bare IP or already carry :port.
+        creds, port, _, _ = resolve_collector_profile(
+            "redfish", host, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
         if ":" in host:
             self.base = f"https://{host}"
         else:
-            self.base = f"https://{host}:{REDFISH_PORT}"
+            self.base = f"https://{host}:{port}"
         self.timeout = timeout
-        self.username, self.password = credentials or (REDFISH_USER, REDFISH_PASS)
+        self.username, self.password = credentials or creds
         self.s    = requests.Session()
         self.s.headers.update({"OData-Version": "4.0"})
         self.token = None
@@ -64,13 +64,16 @@ class RedfishSession:
 class Ilo4JsonSession:
     def __init__(self, host):
         self.base = f"https://{host}"
+        self.host_ip = str(host).split(":")[0]
         self.s = requests.Session()
         self.s.verify = False
 
     def login(self):
+        creds, _, _, _ = resolve_collector_profile(
+            "redfish", self.host_ip, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
         r = self.s.post(f"{self.base}/json/login_session",
-                        json={"method": "login", "user_login": REDFISH_USER,
-                              "password": REDFISH_PASS},
+                        json={"method": "login", "user_login": creds[0],
+                              "password": creds[1]},
                         timeout=30)
         r.raise_for_status()
         return r.json().get("session_key")
@@ -193,13 +196,15 @@ def _manager_ilo_mac(rf):
 
 
 def probe_redfish(ip, retries=3, retry_delay=5):
+    _, port, _, _ = resolve_collector_profile(
+        "redfish", ip, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, REDFISH_PORT):
+        if not is_port_open(ip, port):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Server", ip, "unreachable",
-                                 f"port {REDFISH_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        host = f"{ip}:{REDFISH_PORT}"
+        host = f"{ip}:{port}"
         try:
             rf = RedfishSession(host)
             rf.login()

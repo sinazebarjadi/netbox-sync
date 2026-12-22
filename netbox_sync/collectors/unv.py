@@ -15,7 +15,8 @@ import requests
 from requests.auth import HTTPDigestAuth
 from requests.exceptions import ChunkedEncodingError
 
-from netbox_sync.config import UNV_USER, UNV_PASS, UNV_PORT, log
+from netbox_sync.config import (UNV_USER, UNV_PASS, UNV_PORT,
+                                resolve_collector_profile, log)
 from netbox_sync.utils import is_port_open
 from netbox_sync.report import classify_error, record_probe_failure
 from netbox_sync.collectors.hikvision import _extract_camera_serial
@@ -27,10 +28,12 @@ class UnvSession:
     raises on non-zero ResponseCode or transport errors."""
 
     def __init__(self, ip, port=None, timeout=15, credentials=None):
-        self.base = f"http://{ip}:{port or UNV_PORT}"
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "unv", ip, (UNV_USER, UNV_PASS), UNV_PORT)
+        self.base = f"http://{ip}:{port or resolved_port}"
         self.timeout = timeout
         self.s = requests.Session()
-        self.s.auth = HTTPDigestAuth(*(credentials or (UNV_USER, UNV_PASS)))
+        self.s.auth = HTTPDigestAuth(*(credentials or creds))
         self.s.verify = False
         self.s.headers.update({"Accept": "application/json"})
 
@@ -115,13 +118,15 @@ def _parse_ipc_device_infos(text):
 # ── probe + collect ──────────────────────────────────────────────────────────
 
 def probe_unv(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "unv", ip, (UNV_USER, UNV_PASS), UNV_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, UNV_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Uniview NVR", ip, "unreachable",
-                                 f"port {UNV_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        sess = UnvSession(ip)
+        sess = UnvSession(ip, port=port)
         try:
             info = _parse_device_info(sess.get("/LAPI/V1.0/System/DeviceInfo"))
             if not (info.get("serial") or info.get("model")):

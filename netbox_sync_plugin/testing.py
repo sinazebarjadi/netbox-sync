@@ -201,6 +201,23 @@ def _api_check(target, environ, timeout, selected_address=""):
 def _session_check(probe, address, environ, timeout):
     credentials = (environ[probe.username_name], environ[probe.password_name])
     port = int(environ.get(probe.port_name) or 443)
+    raw_profiles = environ.get("NETBOX_SYNC_COLLECTOR_PROFILES_JSON")
+    if raw_profiles:
+        import json as _json
+        try:
+            target_ip = ip_address(address)
+            for item in _json.loads(raw_profiles):
+                if any(target_ip in ip_network(cidr, strict=False) for cidr in (item.get("addresses") or [])):
+                    if item.get("username") and item.get("password") and (
+                        getattr(probe, "range_name", "") == f"{item.get('family', '').upper()}_RANGES"
+                        or (item.get("family") == "redfish" and probe.range_name == "BMC_RANGES")
+                        or (item.get("family") == "san_switch" and probe.range_name == "SAN_RANGES")
+                    ):
+                        credentials = (item["username"], item["password"])
+                        port = int(item.get("primary_port") or port)
+                        break
+        except Exception:
+            pass
     options = {"credentials": credentials, "timeout": timeout}
     if probe.module_name == "redfish":
         session = get_session_class(probe.module_name, probe.class_name)(

@@ -6,7 +6,7 @@ import time
 import paramiko
 
 from netbox_sync.config import (RUCKUS_USER, RUCKUS_PASS, RUCKUS_PORT,
-                                RUCKUS_HA_MAP, log)
+                                RUCKUS_HA_MAP, resolve_collector_profile, log)
 from netbox_sync.utils import is_port_open
 from netbox_sync.report import classify_error, record_probe_failure
 
@@ -34,11 +34,13 @@ class RuckusSession:
 
     def __init__(self, ip, timeout=20, credentials=None, *, port=None):
         self.ip = ip
-        self.port = port or RUCKUS_PORT
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "ruckus", ip, (RUCKUS_USER, RUCKUS_PASS), RUCKUS_PORT)
+        self.port = port or resolved_port
         self.timeout = timeout
         self.client = None
         self.chan = None
-        self.username, self.password = credentials or (RUCKUS_USER, RUCKUS_PASS)
+        self.username, self.password = credentials or creds
 
     def login(self):
         self.client = paramiko.SSHClient()
@@ -184,13 +186,15 @@ def _parse_ap_all(text):
 
 
 def probe_ruckus(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "ruckus", ip, (RUCKUS_USER, RUCKUS_PASS), RUCKUS_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, RUCKUS_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Ruckus", ip, "unreachable",
-                                 f"port {RUCKUS_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        sess = RuckusSession(ip)
+        sess = RuckusSession(ip, port=port)
         try:
             sess.login()
             info = _parse_sysinfo(sess.run("show sysinfo"))

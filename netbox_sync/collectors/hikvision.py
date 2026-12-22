@@ -9,7 +9,7 @@ import requests
 from requests.auth import HTTPDigestAuth
 
 from netbox_sync.config import (HIKVISION_USER, HIKVISION_PASS, HIKVISION_PORT,
-                                log)
+                                resolve_collector_profile, log)
 from netbox_sync.utils import is_port_open
 from netbox_sync.report import classify_error, record_probe_failure
 
@@ -21,11 +21,13 @@ class HikvisionSession:
 
     def __init__(self, ip, port=None, timeout=15, credentials=None):
         self.ip = ip
-        self.port = port or HIKVISION_PORT
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "hikvision", ip, (HIKVISION_USER, HIKVISION_PASS), HIKVISION_PORT)
+        self.port = port or resolved_port
         self.base = f"http://{ip}:{self.port}"
         self.timeout = timeout
         self.session = requests.Session()
-        self.session.auth = HTTPDigestAuth(*(credentials or (HIKVISION_USER, HIKVISION_PASS)))
+        self.session.auth = HTTPDigestAuth(*(credentials or creds))
         self.session.verify = False
 
     def get(self, path):
@@ -124,13 +126,15 @@ def _unique_hostname(name, ip):
 # ── probe / collect ──────────────────────────────────────────────────────────
 
 def probe_hikvision(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "hikvision", ip, (HIKVISION_USER, HIKVISION_PASS), HIKVISION_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, HIKVISION_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Hikvision NVR", ip, "unreachable",
-                                 f"port {HIKVISION_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        sess = HikvisionSession(ip)
+        sess = HikvisionSession(ip, port=port)
         try:
             info = _parse_device_info(sess.get("/ISAPI/System/deviceInfo"))
             if not (info.get("serial") or info.get("model")):
