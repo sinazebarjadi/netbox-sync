@@ -180,7 +180,7 @@ def probe_unifi(ip, retries=2, retry_delay=3):
             record_probe_failure("UniFi console", ip, "no data",
                                  "status API did not report a running console")
             return None
-        sess = UniFiSession(ip, port=port)
+        sess = UniFiSession(ip)
         try:
             try:
                 sess.login()
