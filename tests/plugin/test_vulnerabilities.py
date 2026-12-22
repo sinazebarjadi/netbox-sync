@@ -386,8 +386,18 @@ def test_permissions_views_triage_and_template_extension(db, django_user_model, 
     ro.force_login(viewer)
 
     assert ro.get(_url("vulnerabilities")).status_code == 200
-    assert "CVE-2025-1111" in ro.get(_url("vulnerabilities")).content.decode("utf-8")
-    assert ro.get(_url("vulnerabilities_status")).status_code == 200
+    ro_html = ro.get(_url("vulnerabilities")).content.decode("utf-8")
+    assert "CVE-2025-1111" in ro_html
+    assert 'data-vtab="findings"' in ro_html
+    assert 'data-vtab="history"' in ro_html
+    assert 'data-vtab="feeds"' not in ro_html
+    assert 'vuln-drawer-backdrop' in ro_html
+    status_json = ro.get(_url("vulnerabilities_status")).json()
+    assert "has_active" in status_json
+
+    admin_html = admin_client.get(_url("vulnerabilities")).content.decode("utf-8")
+    assert 'data-vtab="feeds"' in admin_html
+    assert 'vpane-feeds' in admin_html
     api_resp = ro.get(_url("vulnerabilities_api") + "?device=fw-branch")
     assert api_resp.status_code == 200
     assert api_resp.json()["count"] == 1

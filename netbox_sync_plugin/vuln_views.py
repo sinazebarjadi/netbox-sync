@@ -137,9 +137,16 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
         )
 
         context.update(control_center_context(self.request, active_tab="vulnerabilities"))
+        requested_vtab = str(self.request.GET.get("vtab") or "findings").strip().lower()
+        if requested_vtab not in ("findings", "feeds", "history"):
+            requested_vtab = "findings"
+        if requested_vtab == "feeds" and not is_superuser:
+            requested_vtab = "findings"
+        latest_scan = recent_scans[0] if recent_scans else None
         context.update({
             "state": state,
             "active_scan": active_scan,
+            "latest_scan": latest_scan,
             "next_scan_at": next_scan,
             "open_total": open_total,
             "critical_count": critical_count,
@@ -160,10 +167,13 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
             "can_run_scan": can_run_scan,
             "can_triage": can_triage,
             "is_superuser": is_superuser,
+            "active_vtab": requested_vtab,
             "schedule_form": schedule_form,
             "scan_action": _vuln_url("vulnerability_scan"),
             "schedule_action": _vuln_url("vulnerability_schedule"),
             "feeds_url": _vuln_url("vulnerability_feeds") if is_superuser else "",
+            "add_feed_url": _vuln_url("vulnerability_feed_add") if is_superuser else "",
+            "vulnerabilities_url": _vuln_url("vulnerabilities"),
             "status_poll_url": _vuln_url("vulnerabilities_status"),
         })
         return context
@@ -179,6 +189,7 @@ class VulnerabilitiesStatusView(VulnerabilityViewerMixin, View):
         latest = VulnerabilityScanRun.objects.order_by("-queued_at", "-pk").first()
         open_qs = DeviceVulnerability.objects.filter(status="open")
         return JsonResponse({
+            "has_active": active is not None,
             "active_scan": (
                 {
                     "id": active.pk,
@@ -201,6 +212,7 @@ class VulnerabilitiesStatusView(VulnerabilityViewerMixin, View):
             ),
             "open_total": open_qs.count(),
             "critical_count": open_qs.filter(advisory__severity="critical").count(),
+            "high_count": open_qs.filter(advisory__severity="high").count(),
             "kev_count": open_qs.filter(advisory__is_kev=True).count(),
         })
 
@@ -237,13 +249,14 @@ class VulnerabilityScheduleView(SuperuserRequiredMixin, View):
     http_method_names = ["post", "options"]
 
     def post(self, request):
+        fallback = _vuln_url("vulnerabilities") + "?vtab=feeds"
         if request.POST.get("confirm") != "yes":
             _notify(request, messages.ERROR, "Confirmation is required to update scan schedule.")
-            return HttpResponseRedirect(_vuln_url("vulnerabilities"))
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         form = VulnerabilityScheduleForm(data=request.POST)
         if not form.is_valid():
             _notify(request, messages.ERROR, "Please fix invalid schedule values.")
-            return HttpResponseRedirect(_vuln_url("vulnerabilities"))
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         state = VulnerabilityService.get_state()
         state.schedule_enabled = bool(form.cleaned_data["schedule_enabled"])
         state.interval_minutes = int(form.cleaned_data["interval_minutes"])
@@ -264,7 +277,7 @@ class VulnerabilityScheduleView(SuperuserRequiredMixin, View):
             _notify(request, messages.SUCCESS, f"Automatic vulnerability scans scheduled every {state.interval_minutes} min.")
         else:
             _notify(request, messages.SUCCESS, "Automatic vulnerability scans disabled.")
-        return HttpResponseRedirect(_vuln_url("vulnerabilities"))
+        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
 
 
 class TriageFindingView(ContentTypePermissionRequiredMixin, View):
@@ -369,9 +382,10 @@ class VulnerabilityFeedProbeView(SuperuserRequiredMixin, View):
     http_method_names = ["post", "options"]
 
     def post(self, request, object_uuid):
+        fallback = _vuln_url("vulnerability_feeds")
         if request.POST.get("confirm") != "yes":
             _notify(request, messages.ERROR, "Confirmation is required to probe a feed.")
-            return HttpResponseRedirect(_vuln_url("vulnerability_feeds"))
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         source = get_object_or_404(VulnerabilitySource, uuid=object_uuid)
         try:
             from .jobs import SyncVulnerabilityProbeJob
@@ -386,7 +400,7 @@ class VulnerabilityFeedProbeView(SuperuserRequiredMixin, View):
             _notify(request, messages.SUCCESS, f"Feed probe for '{source.name}' queued (Job #{job.pk}). Refresh in a moment.")
         except Exception as exc:
             _notify(request, messages.ERROR, sanitize_text(f"Could not queue probe: {type(exc).__name__}: {exc}"))
-        return HttpResponseRedirect(_vuln_url("vulnerability_feeds"))
+        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
 
 
 class VulnerabilityFeedToggleView(SuperuserRequiredMixin, View):
@@ -395,15 +409,16 @@ class VulnerabilityFeedToggleView(SuperuserRequiredMixin, View):
     http_method_names = ["post", "options"]
 
     def post(self, request, object_uuid):
+        fallback = _vuln_url("vulnerability_feeds")
         if request.POST.get("confirm") != "yes":
             _notify(request, messages.ERROR, "Confirmation is required to toggle a feed.")
-            return HttpResponseRedirect(_vuln_url("vulnerability_feeds"))
+            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         source = get_object_or_404(VulnerabilitySource, uuid=object_uuid)
         source.enabled = not source.enabled
         source.save(update_fields=("enabled",))
         state_word = "enabled" if source.enabled else "disabled"
         _notify(request, messages.SUCCESS, f"Vulnerability feed '{source.name}' {state_word}.")
-        return HttpResponseRedirect(_vuln_url("vulnerability_feeds"))
+        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
 
 
 def serialize_vulnerability_query(request):

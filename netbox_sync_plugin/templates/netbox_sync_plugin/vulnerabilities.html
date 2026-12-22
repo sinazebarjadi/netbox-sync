@@ -13,7 +13,10 @@
 <main class="nbx-shell vuln-operations"
       aria-labelledby="control-center-heading"
       data-status-url="{{ status_poll_url|default:'' }}"
-      data-has-active="{% if active_scan %}1{% else %}0{% endif %}">
+      data-has-active="{% if active_scan %}1{% else %}0{% endif %}"
+      data-latest-scan-id="{% if latest_scan %}{{ latest_scan.pk }}{% endif %}"
+      data-latest-scan-status="{% if latest_scan %}{{ latest_scan.status }}{% endif %}"
+      data-active-vtab="{{ active_vtab|default:'findings' }}">
 
   {% include "netbox_sync_plugin/control_center_shell.html" %}
 
@@ -28,7 +31,7 @@
   {% if active_scan %}
     <section class="sync-live-banner" aria-live="polite">
       <div>
-        <div class="nbx-mono" style="font-weight: 600; font-size: 0.86rem;">
+        <div id="vuln-live-title" class="nbx-mono" style="font-weight: 600; font-size: 0.86rem;">
           Vulnerability Scan #{{ active_scan.pk }} &mdash; {{ active_scan.status|capfirst }} ({{ active_scan.trigger }})
         </div>
         <div id="vuln-live-summary" class="nbx-mono" style="font-size: 0.76rem; color: var(--nbx-muted);">
@@ -38,257 +41,437 @@
     </section>
   {% endif %}
 
-  <section class="sync-kpi-grid" aria-label="Vulnerability Summary">
-    <div class="sync-kpi-card">
-      <div class="sync-kpi-label">Critical / KEV Open</div>
-      <div class="sync-kpi-value">
-        <strong style="color: var(--nbx-err);">{{ critical_count }}</strong>
-        <span class="vuln-kev-badge">{{ kev_count }} KEV</span>
-      </div>
+  <!-- Sub-navigation matching Control Center Vulnerabilities Prototype -->
+  <div class="vuln-subtab-bar">
+    <div class="vuln-subtabs" role="tablist" aria-label="Vulnerability Views">
+      <button type="button" role="tab" class="vuln-subtab{% if active_vtab == 'findings' %} is-active{% endif %}" data-vtab="findings">
+        Findings Explorer
+        <span class="nbx-tab-badge">{{ open_total }}</span>
+      </button>
+      {% if is_superuser %}
+        <button type="button" role="tab" class="vuln-subtab{% if active_vtab == 'feeds' %} is-active{% endif %}" data-vtab="feeds">
+          Advisory Feeds &amp; Schedule
+          <span class="nbx-tab-badge">{{ enabled_feeds_count }}/{{ total_feeds_count }}</span>
+        </button>
+      {% endif %}
+      <button type="button" role="tab" class="vuln-subtab{% if active_vtab == 'history' %} is-active{% endif %}" data-vtab="history">
+        Scan History
+        <span class="nbx-tab-badge">{{ recent_scans|length }}</span>
+      </button>
     </div>
-    <div class="sync-kpi-card">
-      <div class="sync-kpi-label">Open Findings Total</div>
-      <div class="sync-kpi-value">
-        <strong>{{ open_total }}</strong>
-        <span class="nbx-pill nbx-pill--warn">{{ high_count }} High</span>
-      </div>
-    </div>
-    <div class="sync-kpi-card">
-      <div class="sync-kpi-label">Affected NetBox Assets</div>
-      <div class="sync-kpi-value">
-        <strong>{{ affected_assets_count }}</strong>
-        <span class="nbx-pill nbx-pill--muted">{{ advisory_count }} Cached CVEs</span>
-      </div>
-    </div>
-    <div class="sync-kpi-card">
-      <div class="sync-kpi-label">Advisory Feeds</div>
-      <div class="sync-kpi-value">
-        <strong>{{ enabled_feeds_count }}/{{ total_feeds_count }}</strong>
-        <span class="nbx-pill {% if next_scan_at %}nbx-pill--ok{% else %}nbx-pill--muted{% endif %}">
-          {% if state.schedule_enabled %}Every {{ state.interval_minutes }}m{% else %}Manual only{% endif %}
+
+    {% if can_run_scan %}
+      <form method="post" action="{{ scan_action }}" data-inline-confirm-wrap>
+        {% csrf_token %}
+        <input type="hidden" name="confirm" value="yes">
+        <button type="button" class="nbx-btn nbx-btn--primary" data-inline-confirm-open {% if active_scan %}disabled{% endif %}>
+          {% if active_scan %}Vulnerability Scan Active...{% else %}Run Vulnerability Scan{% endif %}
+        </button>
+        <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+          <span>Queue passive CVE scan?</span>
+          <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm</button>
+          <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
         </span>
+      </form>
+    {% endif %}
+  </div>
+
+  <!-- SUB-VIEW 1: FINDINGS EXPLORER -->
+  <section id="vpane-findings" data-vpane="findings" class="{% if active_vtab != 'findings' %}is-hidden{% endif %}" style="display: grid; gap: 1rem;">
+    <section class="sync-kpi-grid" aria-label="Vulnerability Summary">
+      <div class="sync-kpi-card">
+        <div class="sync-kpi-label">Critical / KEV Open</div>
+        <div class="sync-kpi-value">
+          <strong id="kpi-critical" style="color: var(--nbx-err);">{{ critical_count }}</strong>
+          <span id="kpi-kev" class="vuln-kev-badge">{{ kev_count }} KEV</span>
+        </div>
       </div>
-    </div>
+      <div class="sync-kpi-card">
+        <div class="sync-kpi-label">Open Findings Total</div>
+        <div class="sync-kpi-value">
+          <strong id="kpi-open">{{ open_total }}</strong>
+          <span id="kpi-high" class="nbx-pill nbx-pill--warn">{{ high_count }} High</span>
+        </div>
+      </div>
+      <div class="sync-kpi-card">
+        <div class="sync-kpi-label">Affected NetBox Assets</div>
+        <div class="sync-kpi-value">
+          <strong>{{ affected_assets_count }}</strong>
+          <span class="nbx-pill nbx-pill--muted">{{ advisory_count }} Cached CVEs</span>
+        </div>
+      </div>
+      <div class="sync-kpi-card">
+        <div class="sync-kpi-label">Advisory Feeds</div>
+        <div class="sync-kpi-value">
+          <strong>{{ enabled_feeds_count }}/{{ total_feeds_count }}</strong>
+          <span class="nbx-pill {% if next_scan_at %}nbx-pill--ok{% else %}nbx-pill--muted{% endif %}">
+            {% if state.schedule_enabled %}Every {{ state.interval_minutes }}m{% else %}Manual only{% endif %}
+          </span>
+        </div>
+      </div>
+    </section>
+
+    <section class="nbx-card nbx-card--flush">
+      <div class="nbx-card-header" style="flex-wrap: wrap; gap: 0.75rem;">
+        <div>
+          <h2>Correlated Vulnerabilities ({{ findings|length }})</h2>
+          <p class="nbx-card-sub">
+            Click any finding row to inspect advisory details or triage.
+            {% if state.last_scan_at %}Last scan: <span class="nbx-mono">{{ state.last_scan_at|date:"Y-m-d H:i" }}</span>{% endif %}
+          </p>
+        </div>
+        <form method="get" class="vuln-filter-bar" aria-label="Filter findings">
+          <input type="hidden" name="vtab" value="findings">
+          <input type="search" name="q" value="{{ filter_q }}" placeholder="Filter device, CVE, vendor, firmware...">
+          <select name="severity" aria-label="Severity">
+            <option value="">All Severities</option>
+            <option value="critical" {% if filter_severity == 'critical' %}selected{% endif %}>Critical</option>
+            <option value="high" {% if filter_severity == 'high' %}selected{% endif %}>High</option>
+            <option value="medium" {% if filter_severity == 'medium' %}selected{% endif %}>Medium</option>
+            <option value="low" {% if filter_severity == 'low' %}selected{% endif %}>Low</option>
+          </select>
+          <select name="status" aria-label="Finding Status">
+            <option value="open" {% if filter_status == 'open' %}selected{% endif %}>Open</option>
+            <option value="acknowledged" {% if filter_status == 'acknowledged' %}selected{% endif %}>Acknowledged</option>
+            <option value="mitigated" {% if filter_status == 'mitigated' %}selected{% endif %}>Mitigated</option>
+            <option value="false_positive" {% if filter_status == 'false_positive' %}selected{% endif %}>False positive</option>
+            <option value="all" {% if filter_status == 'all' %}selected{% endif %}>All statuses</option>
+          </select>
+          <label style="display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem;">
+            <input type="checkbox" name="kev" value="1" {% if filter_kev %}checked{% endif %}> CISA KEV only
+          </label>
+          <button type="submit" class="nbx-btn nbx-btn--sm">Filter</button>
+        </form>
+      </div>
+
+      <div class="control-center-preview">
+        <table class="nbx-table">
+          <thead>
+            <tr>
+              <th>Asset</th>
+              <th>Platform / Version</th>
+              <th>CVE Advisory</th>
+              <th>Severity</th>
+              <th>Confidence</th>
+              <th>Status</th>
+              {% if can_triage %}<th>Triage</th>{% endif %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for item in findings %}
+              <tr class="vuln-row-clickable"
+                  data-vuln-row
+                  data-cve="{{ item.advisory.cve_id }}"
+                  data-device="{{ item.device_name }}"
+                  data-device-url="{{ item.netbox_url }}"
+                  data-vendor="{{ item.vendor|title }}"
+                  data-model="{{ item.model_name }}"
+                  data-version="{{ item.detected_version|default:'-' }}"
+                  data-severity="{{ item.advisory.get_severity_display }}{% if item.advisory.cvss_score %} ({{ item.advisory.cvss_score }}){% endif %}"
+                  data-kev="{% if item.advisory.is_kev %}1{% else %}0{% endif %}"
+                  data-confidence="{{ item.get_match_confidence_display }}"
+                  data-status="{{ item.status }}"
+                  data-status-label="{{ item.get_status_display }}"
+                  data-summary="{{ item.advisory.summary|default:'No summary supplied by feed.' }}"
+                  data-remediation="{{ item.advisory.remediation|default:'' }}"
+                  data-ref="{{ item.advisory.reference_url|default:'' }}"
+                  data-triage-url="{% url 'plugins:netbox_sync_plugin:vulnerability_triage' finding_uuid=item.uuid %}"
+                  data-note="{{ item.triage_note|default:'' }}">
+                <td>
+                  <a href="{{ item.netbox_url }}" style="font-weight: 600;">{{ item.device_name }}</a>
+                  <div class="nbx-mono" style="font-size: 0.74rem; color: var(--nbx-muted);">
+                    {{ item.get_object_kind_display }}{% if item.site_name %} &bull; {{ item.site_name }}{% endif %}{% if item.role_name %} &bull; {{ item.role_name }}{% endif %}
+                  </div>
+                </td>
+                <td>
+                  <div>{{ item.vendor|title }} {{ item.model_name }}</div>
+                  <div class="nbx-mono" style="font-size: 0.76rem; color: var(--nbx-muted);">{{ item.detected_version|default:"-" }}</div>
+                </td>
+                <td>
+                  <div style="display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;">
+                    {% if item.advisory.reference_url %}
+                      <a href="{{ item.advisory.reference_url }}" target="_blank" rel="noopener noreferrer" class="nbx-mono" style="font-weight: 600;">{{ item.advisory.cve_id }}</a>
+                    {% else %}
+                      <span class="nbx-mono" style="font-weight: 600;">{{ item.advisory.cve_id }}</span>
+                    {% endif %}
+                    {% if item.advisory.is_kev %}<span class="vuln-kev-badge">CISA KEV</span>{% endif %}
+                  </div>
+                  {% if item.advisory.summary %}
+                    <div style="font-size: 0.76rem; color: var(--nbx-muted); max-width: 28rem;">{{ item.advisory.summary|truncatechars:140 }}</div>
+                  {% endif %}
+                  {% if item.advisory.remediation %}
+                    <div class="nbx-mono" style="font-size: 0.72rem; color: var(--nbx-accent);">Fix: {{ item.advisory.remediation|truncatechars:90 }}</div>
+                  {% endif %}
+                </td>
+                <td>
+                  <span class="nbx-pill {% if item.advisory.severity == 'critical' %}nbx-pill--err{% elif item.advisory.severity == 'high' %}nbx-pill--warn{% else %}nbx-pill--muted{% endif %}">
+                    {{ item.advisory.get_severity_display }}{% if item.advisory.cvss_score %} {{ item.advisory.cvss_score }}{% endif %}
+                  </span>
+                </td>
+                <td><span class="nbx-pill nbx-pill--muted">{{ item.get_match_confidence_display }}</span></td>
+                <td>
+                  <span class="nbx-pill {% if item.status == 'open' %}nbx-pill--err{% elif item.status == 'mitigated' %}nbx-pill--ok{% elif item.status == 'acknowledged' %}nbx-pill--info{% else %}nbx-pill--muted{% endif %}">
+                    {{ item.get_status_display }}
+                  </span>
+                  {% if item.triage_note %}
+                    <div style="font-size: 0.72rem; color: var(--nbx-muted); max-width: 14rem;">{{ item.triage_note|truncatechars:80 }}</div>
+                  {% endif %}
+                </td>
+                {% if can_triage %}
+                  <td>
+                    <form method="post" action="{% url 'plugins:netbox_sync_plugin:vulnerability_triage' finding_uuid=item.uuid %}" class="vuln-triage-form" data-inline-confirm-wrap>
+                      {% csrf_token %}
+                      <input type="hidden" name="confirm" value="yes">
+                      <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                      <select name="status" aria-label="Triage status for {{ item.advisory.cve_id }}">
+                        {% for key, label in triage_statuses %}
+                          <option value="{{ key }}" {% if item.status == key %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                      </select>
+                      <input type="text" name="triage_note" value="{{ item.triage_note }}" placeholder="Note (optional)" size="12" aria-label="Triage note">
+                      <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-open>Save</button>
+                      <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+                        <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm</button>
+                        <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+                      </span>
+                    </form>
+                  </td>
+                {% endif %}
+              </tr>
+            {% empty %}
+              <tr>
+                <td colspan="{% if can_triage %}7{% else %}6{% endif %}" style="text-align: center; padding: 1.5rem; color: var(--nbx-muted);">
+                  No vulnerability findings match the selected filters.
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
   </section>
 
-  {% if can_run_scan or is_superuser %}
-    <section class="sync-command-grid" aria-label="Vulnerability Scan Controls">
-      {% if can_run_scan %}
-        <div class="nbx-card">
-          <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 0.75rem;">
-            <div>
-              <h2 class="nbx-card-title">Passive CVE Correlation Scan</h2>
-              <p class="nbx-card-sub">
-                Fetches enabled passive advisories (CISA KEV, NVD API, PSIRT) in the background worker and matches synced NetBox Devices &amp; VMs.
-                {% if state.last_scan_at %}<br>Last completed: <span class="nbx-mono">{{ state.last_scan_at|date:"Y-m-d H:i" }}</span>{% endif %}
-              </p>
-            </div>
-            <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-              {% if feeds_url %}
-                <a class="nbx-btn" href="{{ feeds_url }}">Manage Feeds ({{ enabled_feeds_count }})</a>
-              {% endif %}
-              <form method="post" action="{{ scan_action }}" data-inline-confirm-wrap>
-                {% csrf_token %}
-                <input type="hidden" name="confirm" value="yes">
-                <button type="button" class="nbx-btn nbx-btn--primary" data-inline-confirm-open {% if active_scan %}disabled{% endif %}>
-                  Run Vulnerability Scan
-                </button>
-                <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
-                  <span>Queue scan now?</span>
-                  <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm</button>
-                  <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
-                </span>
-              </form>
-            </div>
-          </div>
-        </div>
-      {% endif %}
-
-      {% if is_superuser %}
+  <!-- SUB-VIEW 2: ADVISORY FEEDS & INDEPENDENT SCHEDULE -->
+  {% if is_superuser %}
+    <section id="vpane-feeds" data-vpane="feeds" class="{% if active_vtab != 'feeds' %}is-hidden{% endif %}">
+      <div class="vuln-feeds-grid">
         <div class="nbx-card">
           <h2 class="nbx-card-title">Independent Scan Schedule</h2>
           <p class="nbx-card-sub">
-            Runs on its own timer separate from device sync.
-            {% if next_scan_at %}Next run: <span class="nbx-mono">{{ next_scan_at|date:"Y-m-d H:i" }}</span>{% endif %}
+            Runs independently from device discovery so CVE intelligence updates on its own timer.
+            {% if next_scan_at %}<br>Next scan: <span class="nbx-mono">{{ next_scan_at|date:"Y-m-d H:i" }}</span>{% endif %}
+            {% if state.last_enqueue_error %}<br><span style="color: var(--nbx-err);">{{ state.last_enqueue_error }}</span>{% endif %}
           </p>
-          <form method="post" action="{{ schedule_action }}" class="vuln-filter-bar" style="margin-top: 0.65rem;">
+          <form method="post" action="{{ schedule_action }}" style="display: grid; gap: 0.75rem; margin-top: 0.85rem;">
             {% csrf_token %}
             <input type="hidden" name="confirm" value="yes">
-            <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.82rem;">
-              {{ schedule_form.schedule_enabled }} Automatic
+            <input type="hidden" name="next" value="{{ vulnerabilities_url }}?vtab=feeds">
+            <label style="display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.84rem; font-weight: 500;">
+              {{ schedule_form.schedule_enabled }} Enable automatic CVE scans
             </label>
-            <label style="font-size: 0.78rem;">Every (min) {{ schedule_form.interval_minutes }}</label>
-            <label style="font-size: 0.78rem;">Confidence {{ schedule_form.min_confidence }}</label>
-            <label style="font-size: 0.78rem;">Keep {{ schedule_form.retention_runs }}</label>
-            <button type="submit" class="nbx-btn nbx-btn--sm">Save Schedule</button>
+            <div class="nbx-field">
+              <label for="{{ schedule_form.interval_minutes.id_for_label }}">{{ schedule_form.interval_minutes.label }}</label>
+              {{ schedule_form.interval_minutes }}
+            </div>
+            <div class="nbx-field">
+              <label for="{{ schedule_form.min_confidence.id_for_label }}">{{ schedule_form.min_confidence.label }}</label>
+              {{ schedule_form.min_confidence }}
+            </div>
+            <div class="nbx-field">
+              <label for="{{ schedule_form.retention_runs.id_for_label }}">{{ schedule_form.retention_runs.label }}</label>
+              {{ schedule_form.retention_runs }}
+            </div>
+            <button type="submit" class="nbx-btn nbx-btn--primary">Save Schedule &amp; Policy</button>
           </form>
         </div>
-      {% endif %}
+
+        <div class="nbx-card nbx-card--flush">
+          <div class="nbx-card-header">
+            <div>
+              <h2>Passive Advisory Feeds ({{ enabled_feeds_count }}/{{ total_feeds_count }} enabled)</h2>
+              <p class="nbx-card-sub">All feed fetches execute inside the background worker. API keys and OAuth secrets stay write-only.</p>
+            </div>
+            <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+              <a class="nbx-btn nbx-btn--primary" href="{{ add_feed_url }}">+ Add Advisory Feed</a>
+            </div>
+          </div>
+
+          <div class="control-center-preview">
+            <table class="nbx-table">
+              <thead>
+                <tr>
+                  <th>Feed Name</th>
+                  <th>Provider</th>
+                  <th>Auth Credential</th>
+                  <th>Last Sync / Probe</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for src in sources %}
+                  <tr>
+                    <td>
+                      <a href="{% url 'plugins:netbox_sync_plugin:vulnerability_feed_edit' object_uuid=src.uuid %}" style="font-weight: 600;">{{ src.name }}</a>
+                      <div class="nbx-mono" style="font-size: 0.72rem; color: var(--nbx-muted); max-width: 18rem; word-break: break-all;">{{ src.url }}</div>
+                    </td>
+                    <td>
+                      <span class="nbx-pill nbx-pill--muted">{{ src.get_provider_display }}</span>
+                      <div>
+                        <span class="nbx-pill {% if src.enabled %}nbx-pill--ok{% else %}nbx-pill--muted{% endif %}" style="margin-top: 0.2rem;">
+                          {% if src.enabled %}Enabled{% else %}Disabled{% endif %}
+                        </span>
+                      </div>
+                    </td>
+                    <td>
+                      {% if src.credential %}
+                        <span class="nbx-pill nbx-pill--info">{{ src.credential.name }}</span>
+                      {% else %}
+                        <span class="nbx-pill nbx-pill--muted">Public</span>
+                      {% endif %}
+                    </td>
+                    <td style="font-size: 0.75rem;">
+                      {% if src.last_status == 'ok' %}
+                        <span class="nbx-pill nbx-pill--ok">OK</span>
+                      {% elif src.last_status == 'error' %}
+                        <span class="nbx-pill nbx-pill--err">Error</span>
+                      {% else %}
+                        <span class="nbx-pill nbx-pill--muted">Never</span>
+                      {% endif %}
+                      {% if src.last_message %}
+                        <div style="color: var(--nbx-muted); max-width: 15rem;">{{ src.last_message|truncatechars:85 }}</div>
+                      {% endif %}
+                    </td>
+                    <td>
+                      <div style="display: flex; gap: 0.35rem; flex-wrap: wrap;">
+                        <a class="nbx-btn nbx-btn--sm" href="{% url 'plugins:netbox_sync_plugin:vulnerability_feed_edit' object_uuid=src.uuid %}">Edit</a>
+                        <form method="post" action="{% url 'plugins:netbox_sync_plugin:vulnerability_feed_probe' object_uuid=src.uuid %}">
+                          {% csrf_token %}
+                          <input type="hidden" name="confirm" value="yes">
+                          <input type="hidden" name="next" value="{{ vulnerabilities_url }}?vtab=feeds">
+                          <button type="submit" class="nbx-btn nbx-btn--sm">Test Feed</button>
+                        </form>
+                        <form method="post" action="{% url 'plugins:netbox_sync_plugin:vulnerability_feed_toggle' object_uuid=src.uuid %}">
+                          {% csrf_token %}
+                          <input type="hidden" name="confirm" value="yes">
+                          <input type="hidden" name="next" value="{{ vulnerabilities_url }}?vtab=feeds">
+                          <button type="submit" class="nbx-btn nbx-btn--sm">{% if src.enabled %}Disable{% else %}Enable{% endif %}</button>
+                        </form>
+                      </div>
+                    </td>
+                  </tr>
+                {% empty %}
+                  <tr><td colspan="5" style="text-align: center; padding: 1.5rem; color: var(--nbx-muted);">No advisory feeds configured yet.</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </section>
   {% endif %}
 
-  <section class="nbx-card nbx-card--flush">
-    <div class="nbx-card-header" style="flex-wrap: wrap; gap: 0.75rem;">
-      <div>
-        <h2>Correlated Vulnerabilities ({{ findings|length }})</h2>
-        <p class="nbx-card-sub">Active and triaged CVE matches across synced NetBox inventory.</p>
+  <!-- SUB-VIEW 3: SCAN HISTORY -->
+  <section id="vpane-history" data-vpane="history" class="{% if active_vtab != 'history' %}is-hidden{% endif %}">
+    <section class="nbx-card nbx-card--flush">
+      <div class="nbx-card-header">
+        <div>
+          <h2>Recent Vulnerability Scan Runs</h2>
+          <p class="nbx-card-sub">Background worker feed ingestion and correlation history.</p>
+        </div>
       </div>
-      <form method="get" class="vuln-filter-bar" aria-label="Filter findings">
-        <input type="search" name="q" value="{{ filter_q }}" placeholder="Filter device, CVE, vendor, firmware...">
-        <select name="severity" aria-label="Severity">
-          <option value="">All Severities</option>
-          <option value="critical" {% if filter_severity == 'critical' %}selected{% endif %}>Critical</option>
-          <option value="high" {% if filter_severity == 'high' %}selected{% endif %}>High</option>
-          <option value="medium" {% if filter_severity == 'medium' %}selected{% endif %}>Medium</option>
-          <option value="low" {% if filter_severity == 'low' %}selected{% endif %}>Low</option>
-        </select>
-        <select name="status" aria-label="Finding Status">
-          <option value="open" {% if filter_status == 'open' %}selected{% endif %}>Open</option>
-          <option value="acknowledged" {% if filter_status == 'acknowledged' %}selected{% endif %}>Acknowledged</option>
-          <option value="mitigated" {% if filter_status == 'mitigated' %}selected{% endif %}>Mitigated</option>
-          <option value="false_positive" {% if filter_status == 'false_positive' %}selected{% endif %}>False positive</option>
-          <option value="all" {% if filter_status == 'all' %}selected{% endif %}>All statuses</option>
-        </select>
-        <label style="display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem;">
-          <input type="checkbox" name="kev" value="1" {% if filter_kev %}checked{% endif %}> CISA KEV only
-        </label>
-        <button type="submit" class="nbx-btn nbx-btn--sm">Filter</button>
-      </form>
-    </div>
-
-    <div class="control-center-preview">
-      <table class="nbx-table">
-        <thead>
-          <tr>
-            <th>Asset</th>
-            <th>Platform / Version</th>
-            <th>CVE Advisory</th>
-            <th>Severity</th>
-            <th>Confidence</th>
-            <th>Status</th>
-            {% if can_triage %}<th>Triage</th>{% endif %}
-          </tr>
-        </thead>
-        <tbody>
-          {% for item in findings %}
+      <div class="control-center-preview">
+        <table class="nbx-table">
+          <thead>
             <tr>
-              <td>
-                <a href="{{ item.netbox_url }}" style="font-weight: 600;">{{ item.device_name }}</a>
-                <div class="nbx-mono" style="font-size: 0.74rem; color: var(--nbx-muted);">
-                  {{ item.get_object_kind_display }}{% if item.site_name %} &bull; {{ item.site_name }}{% endif %}{% if item.role_name %} &bull; {{ item.role_name }}{% endif %}
-                </div>
-              </td>
-              <td>
-                <div>{{ item.vendor|title }} {{ item.model_name }}</div>
-                <div class="nbx-mono" style="font-size: 0.76rem; color: var(--nbx-muted);">{{ item.detected_version|default:"-" }}</div>
-              </td>
-              <td>
-                <div style="display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;">
-                  {% if item.advisory.reference_url %}
-                    <a href="{{ item.advisory.reference_url }}" target="_blank" rel="noopener noreferrer" class="nbx-mono" style="font-weight: 600;">{{ item.advisory.cve_id }}</a>
-                  {% else %}
-                    <span class="nbx-mono" style="font-weight: 600;">{{ item.advisory.cve_id }}</span>
-                  {% endif %}
-                  {% if item.advisory.is_kev %}<span class="vuln-kev-badge">CISA KEV</span>{% endif %}
-                </div>
-                {% if item.advisory.summary %}
-                  <div style="font-size: 0.76rem; color: var(--nbx-muted); max-width: 28rem;">{{ item.advisory.summary|truncatechars:140 }}</div>
-                {% endif %}
-                {% if item.advisory.remediation %}
-                  <div class="nbx-mono" style="font-size: 0.72rem; color: var(--nbx-accent);">Fix: {{ item.advisory.remediation|truncatechars:90 }}</div>
-                {% endif %}
-              </td>
-              <td>
-                <span class="nbx-pill {% if item.advisory.severity == 'critical' %}nbx-pill--err{% elif item.advisory.severity == 'high' %}nbx-pill--warn{% else %}nbx-pill--muted{% endif %}">
-                  {{ item.advisory.get_severity_display }}{% if item.advisory.cvss_score %} {{ item.advisory.cvss_score }}{% endif %}
-                </span>
-              </td>
-              <td><span class="nbx-pill nbx-pill--muted">{{ item.get_match_confidence_display }}</span></td>
-              <td>
-                <span class="nbx-pill {% if item.status == 'open' %}nbx-pill--err{% elif item.status == 'mitigated' %}nbx-pill--ok{% elif item.status == 'acknowledged' %}nbx-pill--info{% else %}nbx-pill--muted{% endif %}">
-                  {{ item.get_status_display }}
-                </span>
-                {% if item.triage_note %}
-                  <div style="font-size: 0.72rem; color: var(--nbx-muted); max-width: 14rem;">{{ item.triage_note|truncatechars:80 }}</div>
-                {% endif %}
-              </td>
-              {% if can_triage %}
+              <th>Scan</th>
+              <th>Trigger</th>
+              <th>Status</th>
+              <th>Assets</th>
+              <th>Feeds</th>
+              <th>Open / New / Mitigated</th>
+              <th>Duration</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for scan in recent_scans %}
+              <tr>
+                <td class="nbx-mono">#{{ scan.pk }}</td>
+                <td>{{ scan.get_trigger_display }}</td>
                 <td>
-                  <form method="post" action="{% url 'plugins:netbox_sync_plugin:vulnerability_triage' finding_uuid=item.uuid %}" class="vuln-triage-form" data-inline-confirm-wrap>
-                    {% csrf_token %}
-                    <input type="hidden" name="confirm" value="yes">
-                    <input type="hidden" name="next" value="{{ request.get_full_path }}">
-                    <select name="status" aria-label="Triage status for {{ item.advisory.cve_id }}">
-                      {% for key, label in triage_statuses %}
-                        <option value="{{ key }}" {% if item.status == key %}selected{% endif %}>{{ label }}</option>
-                      {% endfor %}
-                    </select>
-                    <input type="text" name="triage_note" value="{{ item.triage_note }}" placeholder="Note (optional)" size="14" aria-label="Triage note">
-                    <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-open>Save</button>
-                    <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
-                      <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm</button>
-                      <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
-                    </span>
-                  </form>
+                  <span class="nbx-pill {% if scan.status == 'succeeded' %}nbx-pill--ok{% elif scan.status in 'failed,cancelled' %}nbx-pill--err{% elif scan.status == 'partial' %}nbx-pill--warn{% else %}nbx-pill--info{% endif %}">
+                    {{ scan.get_status_display }}
+                  </span>
                 </td>
-              {% endif %}
-            </tr>
-          {% empty %}
-            <tr>
-              <td colspan="{% if can_triage %}7{% else %}6{% endif %}" style="text-align: center; padding: 1.5rem; color: var(--nbx-muted);">
-                No vulnerability findings match the selected filters.
-              </td>
-            </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="nbx-card nbx-card--flush">
-    <div class="nbx-card-header">
-      <div>
-        <h2>Recent Vulnerability Scan Runs</h2>
-        <p class="nbx-card-sub">Background worker feed ingestion and correlation history.</p>
+                <td class="nbx-mono">{{ scan.devices_scanned }}</td>
+                <td class="nbx-mono">{{ scan.feeds_synced }} ok / {{ scan.feeds_failed }} err</td>
+                <td class="nbx-mono">{{ scan.findings_open }} / +{{ scan.findings_new }} / -{{ scan.findings_mitigated }}</td>
+                <td class="nbx-mono">{% if scan.duration_seconds is not None %}{{ scan.duration_seconds }}s{% else %}-{% endif %}</td>
+                <td style="font-size: 0.78rem;">{{ scan.summary|default:"-" }}</td>
+              </tr>
+            {% empty %}
+              <tr><td colspan="8" style="text-align: center; padding: 1rem; color: var(--nbx-muted);">No vulnerability scans executed yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
       </div>
-    </div>
-    <div class="control-center-preview">
-      <table class="nbx-table">
-        <thead>
-          <tr>
-            <th>Scan</th>
-            <th>Trigger</th>
-            <th>Status</th>
-            <th>Assets</th>
-            <th>Feeds</th>
-            <th>Open / New / Mitigated</th>
-            <th>Summary</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for scan in recent_scans %}
-            <tr>
-              <td class="nbx-mono">#{{ scan.pk }}</td>
-              <td>{{ scan.get_trigger_display }}</td>
-              <td>
-                <span class="nbx-pill {% if scan.status == 'succeeded' %}nbx-pill--ok{% elif scan.status in 'failed,cancelled' %}nbx-pill--err{% elif scan.status == 'partial' %}nbx-pill--warn{% else %}nbx-pill--info{% endif %}">
-                  {{ scan.get_status_display }}
-                </span>
-              </td>
-              <td class="nbx-mono">{{ scan.devices_scanned }}</td>
-              <td class="nbx-mono">{{ scan.feeds_synced }} ok / {{ scan.feeds_failed }} err</td>
-              <td class="nbx-mono">{{ scan.findings_open }} / +{{ scan.findings_new }} / -{{ scan.findings_mitigated }}</td>
-              <td style="font-size: 0.78rem;">{{ scan.summary|default:"-" }}</td>
-            </tr>
-          {% empty %}
-            <tr><td colspan="7" style="text-align: center; padding: 1rem; color: var(--nbx-muted);">No vulnerability scans executed yet.</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
+    </section>
   </section>
 
-  <script src="{% static 'netbox_sync_plugin/control-center.js' %}"></script>
-  <script src="{% static 'netbox_sync_plugin/vulnerabilities-poll.js' %}"></script>
+  <!-- Finding Detail & Triage Drawer -->
+  <div id="vuln-drawer-backdrop" class="vuln-drawer-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-cve-title">
+    <aside class="vuln-drawer">
+      <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; border-bottom: 1px solid var(--nbx-border); padding-bottom: 0.75rem;">
+        <div>
+          <h3 id="drawer-cve-title" class="nbx-mono" style="margin: 0; font-size: 1rem;">CVE</h3>
+          <div id="drawer-device-meta" class="nbx-mono" style="font-size: 0.76rem; color: var(--nbx-muted);">Asset</div>
+        </div>
+        <button type="button" id="drawer-close-btn" class="nbx-btn nbx-btn--sm">Close</button>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; gap: 0.4rem;">
+        <span id="drawer-sev-pill" class="nbx-pill nbx-pill--warn">Severity</span>
+        <span id="drawer-kev-pill" class="vuln-kev-badge is-hidden">CISA KEV</span>
+        <span id="drawer-conf-pill" class="nbx-pill nbx-pill--muted">Confidence</span>
+        <span id="drawer-status-pill" class="nbx-pill nbx-pill--info">Status</span>
+      </div>
+
+      <p id="drawer-summary" style="margin: 0; font-size: 0.82rem; line-height: 1.5; color: var(--nbx-muted);"></p>
+
+      <div class="vuln-drawer-box nbx-mono">
+        <div><strong>Asset:</strong> <a id="drawer-device-link" href="#">Device</a></div>
+        <div><strong>Platform:</strong> <span id="drawer-platform"></span></div>
+        <div><strong>Detected Version:</strong> <span id="drawer-version"></span></div>
+        <div id="drawer-remediation-row" class="is-hidden" style="color: var(--nbx-accent);"><strong>Remediation:</strong> <span id="drawer-remediation"></span></div>
+        <div id="drawer-ref-row" class="is-hidden"><a id="drawer-ref-link" href="#" target="_blank" rel="noopener noreferrer">Open NVD / Vendor Advisory &rarr;</a></div>
+      </div>
+
+      {% if can_triage %}
+        <form id="drawer-triage-form" method="post" action="#" style="display: grid; gap: 0.6rem; border-top: 1px solid var(--nbx-border); padding-top: 0.75rem;">
+          {% csrf_token %}
+          <input type="hidden" name="confirm" value="yes">
+          <input type="hidden" name="next" value="{{ request.get_full_path }}">
+          <div class="nbx-field">
+            <label for="drawer-status-select">Triage Decision</label>
+            <select id="drawer-status-select" name="status" class="form-select">
+              {% for key, label in triage_statuses %}
+                <option value="{{ key }}">{{ label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="nbx-field">
+            <label for="drawer-note-input">Triage Note</label>
+            <input id="drawer-note-input" type="text" name="triage_note" class="form-control" maxlength="500" placeholder="Optional mitigation or risk note">
+          </div>
+          <button type="submit" class="nbx-btn nbx-btn--primary">Confirm &amp; Save Triage</button>
+        </form>
+      {% endif %}
+    </aside>
+  </div>
 </main>
+{% endblock %}
+
+{% block javascript %}
+  <script src="{% static 'netbox_sync_plugin/control-center.js' %}" defer></script>
+  <script src="{% static 'netbox_sync_plugin/vulnerabilities-poll.js' %}" defer></script>
 {% endblock %}
