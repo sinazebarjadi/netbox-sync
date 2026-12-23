@@ -765,6 +765,11 @@ def test_mikrotik_content_encoded_and_nvd_cna_vendor_feeds(monkeypatch):
     assert hk_recs[0].cve_id == "CVE-2026-7777"
     assert hk_recs[0].affected_ranges == [{"vendor": "hikvision", "product": "ip_camera_firmware"}]
 
+    from netbox_sync.vuln.feeds import fetch_ubiquiti_sec
+    ui_recs, _ = fetch_ubiquiti_sec("")
+    assert ui_recs[0].cve_id == "CVE-2026-7777"
+    assert ui_recs[0].affected_ranges == [{"vendor": "ui", "product": "unifi_network_application"}]
+
     hpe_recs, _ = fetch_hpe_bulletin("")
     assert hpe_recs[0].cve_id == "CVE-2026-7777"
     assert hpe_recs[0].provider == "hpe_bulletin"

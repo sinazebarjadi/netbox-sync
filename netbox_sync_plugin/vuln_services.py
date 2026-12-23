@@ -299,7 +299,7 @@ class VulnerabilityService:
         if key:
             return key
         url = (source.url or DEFAULT_FEED_URLS.get(source.provider, "")).lower()
-        if source.provider not in ("fortinet_psirt", "broadcom_vmsa", "hpe_bulletin", "hikvision_psirt"):
+        if source.provider not in ("fortinet_psirt", "broadcom_vmsa", "hpe_bulletin", "hikvision_psirt", "ubiquiti_sec"):
             return ""
         if "services.nvd.nist.gov" not in url and source.provider != "hpe_bulletin":
             return ""
@@ -342,6 +342,7 @@ class VulnerabilityService:
             "broadcom_vmsa": fetch_broadcom_vmsa,
             "hpe_bulletin": fetch_hpe_bulletin,
             "hikvision_psirt": fetch_hikvision_psirt,
+            "ubiquiti_sec": fetch_ubiquiti_sec,
         }
         if provider in nvd_cna_fetchers:
             return nvd_cna_fetchers[provider](
@@ -352,7 +353,6 @@ class VulnerabilityService:
         simple_fetchers = {
             "paloalto_api": fetch_paloalto_api,
             "mikrotik_rss": fetch_mikrotik_rss,
-            "ubiquiti_sec": fetch_ubiquiti_sec,
             "microsoft_msrc": fetch_microsoft_msrc,
             "redhat_sec": fetch_redhat_sec,
             "ubuntu_usn": fetch_ubuntu_usn,

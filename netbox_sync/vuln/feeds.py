@@ -19,7 +19,7 @@ DEFAULT_FEED_URLS = {
     "hpe_bulletin": "https://support.hpe.com/hpesc/public/api/document/sec_bull_rss_feed",
     "hikvision_psirt": "https://services.nvd.nist.gov/rest/json/cves/2.0?sourceIdentifier=hsrc@hikvision.com",
     "mikrotik_rss": "https://mikrotik.com/download.rss",
-    "ubiquiti_sec": "https://community.ui.com/rss/releases/Security/f3f45fa2-1784-4594-b48d-28baf317b208",
+    "ubiquiti_sec": "https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=Ubiquiti",
     "microsoft_msrc": "https://api.msrc.microsoft.com/cvrf/v3.0/updates",
     "redhat_sec": "https://access.redhat.com/hydra/rest/securitydata/cve.json",
     "ubuntu_usn": "https://ubuntu.com/security/notices.json",
@@ -610,16 +610,18 @@ def fetch_mikrotik_rss(url, *, verify_tls=True, proxy_url="", timeout=25):
     )
 
 
-def fetch_ubiquiti_sec(url, *, verify_tls=True, proxy_url="", timeout=25):
-    """Fetch Ubiquiti UniFi security advisories."""
-    s = _session(verify_tls, proxy_url)
-    resp = s.get(url or DEFAULT_FEED_URLS["ubiquiti_sec"], timeout=timeout)
-    resp.raise_for_status()
-    return _parse_rss_advisories(
-        resp.text,
+def fetch_ubiquiti_sec(url, *, api_key="", verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Ubiquiti UniFi security advisories (NVD keyword stream or RSS mirror)."""
+    return _fetch_nvd_cna_or_rss(
+        url,
+        default_url=DEFAULT_FEED_URLS["ubiquiti_sec"],
         provider="ubiquiti_sec",
         default_vendor="ui",
         product_resolver=lambda t: "unifi_ap_firmware" if "access point" in t or "uap" in t else "unifi_network_application",
+        api_key=api_key,
+        verify_tls=verify_tls,
+        proxy_url=proxy_url,
+        timeout=timeout,
     )
 
 
