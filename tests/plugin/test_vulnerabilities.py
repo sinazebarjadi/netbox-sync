@@ -695,3 +695,107 @@ def test_extended_vendor_and_os_feed_parsers(monkeypatch):
     assert fetch_ubuntu_usn("")[0][0].cve_id == "CVE-2026-4001"
     assert fetch_debian_tracker("")[0][0].cve_id == "CVE-2026-5001"
     assert fetch_osv_api("")[0][0].cve_id == "CVE-2026-6001"
+
+
+def test_mikrotik_content_encoded_and_nvd_cna_vendor_feeds(monkeypatch):
+    import requests
+    from netbox_sync.vuln.feeds import (
+        DEFAULT_FEED_URLS, fetch_broadcom_vmsa, fetch_hikvision_psirt,
+        fetch_hpe_bulletin, fetch_mikrotik_rss, probe_feed,
+    )
+
+    class Resp:
+        def __init__(self, *, json_data=None, text_data="", content_type="application/json", status_code=200):
+            self._json = json_data
+            self.text = text_data
+            self.content = text_data.encode("utf-8")
+            self.headers = {"Content-Type": content_type}
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json
+
+    seen_calls = []
+
+    class Sess:
+        headers = {}
+
+        def get(self, url, params=None, headers=None, timeout=25, stream=False):
+            seen_calls.append((url, params, dict(self.headers)))
+            if "mikrotik.com" in url:
+                rss = (
+                    '<rss xmlns:content="http://purl.org/rss/1.0/modules/content/">'
+                    "<channel><item><title>RouterOS 7.24.8</title>"
+                    "<description>Summary only</description>"
+                    "<content:encoded>&lt;p&gt;Fixed CVE-2026-99362 and CVE-2026-99744&lt;/p&gt;</content:encoded>"
+                    "</item></channel></rss>"
+                )
+                return Resp(text_data=rss, content_type="application/rss+xml")
+            if "support.hpe.com" in url:
+                raise requests.ReadTimeout("timeout")
+            if "services.nvd.nist.gov" in url:
+                if params and params.get("startIndex") == 20:
+                    payload = {
+                        "totalResults": 120,
+                        "vulnerabilities": [{"cve": {"id": "CVE-2026-8888", "descriptions": [{"lang": "en", "value": "Newest tail"}]}}],
+                    }
+                    return Resp(json_data=payload, text_data='{"totalResults": 120}')
+                payload = {
+                    "totalResults": 120 if "security@vmware.com" in url else 1,
+                    "vulnerabilities": [{"cve": {"id": "CVE-2026-7777", "descriptions": [{"lang": "en", "value": "CNA CVE"}]}}],
+                }
+                return Resp(json_data=payload, text_data='{"totalResults": 1}')
+            return Resp(text_data="<rss></rss>", content_type="application/rss+xml")
+
+    monkeypatch.setattr("netbox_sync.vuln.feeds._session", lambda *a, **kw: Sess())
+    monkeypatch.setattr("netbox_sync.vuln.feeds.time.sleep", lambda *_: None)
+
+    mt_recs, _ = fetch_mikrotik_rss(DEFAULT_FEED_URLS["mikrotik_rss"])
+    assert [r.cve_id for r in mt_recs] == ["CVE-2026-99362", "CVE-2026-99744"]
+
+    vm_recs, _ = fetch_broadcom_vmsa("", api_key="nvd-secret")
+    assert vm_recs[0].cve_id == "CVE-2026-8888"
+    assert vm_recs[0].provider == "broadcom_vmsa"
+    assert vm_recs[0].affected_ranges == [{"vendor": "vmware", "product": "esxi"}]
+
+    hk_recs, _ = fetch_hikvision_psirt("")
+    assert hk_recs[0].cve_id == "CVE-2026-7777"
+    assert hk_recs[0].affected_ranges == [{"vendor": "hikvision", "product": "ip_camera_firmware"}]
+
+    hpe_recs, _ = fetch_hpe_bulletin("")
+    assert hpe_recs[0].cve_id == "CVE-2026-7777"
+    assert hpe_recs[0].provider == "hpe_bulletin"
+    assert hpe_recs[0].affected_ranges == [{"vendor": "hpe", "product": "proliant_system_rom"}]
+
+    status_val, msg = probe_feed("hikvision_psirt", DEFAULT_FEED_URLS["hikvision_psirt"], api_key="k1")
+    assert status_val == "succeeded" and "HTTP 200" in msg
+    assert seen_calls[-1][1] == {"resultsPerPage": 1}
+
+
+def test_migration_0009_updates_only_unmodified_legacy_urls():
+    import importlib
+    from netbox_sync_plugin.models import VulnerabilitySource
+
+    mig = importlib.import_module("netbox_sync_plugin.migrations.0009_update_vendor_feed_urls")
+    VulnerabilitySource.objects.update_or_create(
+        provider="ubiquiti_sec",
+        defaults={"name": "Ubiquiti Security Advisories", "url": "https://community.ui.com/rss/security-advisories"},
+    )
+    VulnerabilitySource.objects.update_or_create(
+        provider="hikvision_psirt",
+        defaults={"name": "Hikvision Security Advisories", "url": "https://mirror.internal/hikvision-custom.json"},
+    )
+    from django.apps import apps
+    from django.db import connection
+    mig.update_vendor_feed_urls(apps, connection.schema_editor())
+
+    assert VulnerabilitySource.objects.get(provider="ubiquiti_sec").url == (
+        "https://community.ui.com/rss/releases/Security/f3f45fa2-1784-4594-b48d-28baf317b208"
+    )
+    assert VulnerabilitySource.objects.get(provider="hikvision_psirt").url == (
+        "https://mirror.internal/hikvision-custom.json"
+    )
+

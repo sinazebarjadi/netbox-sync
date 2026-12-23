@@ -13,13 +13,13 @@ DEFAULT_FEED_URLS = {
     "cisa_kev": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
     "nvd_api": "https://services.nvd.nist.gov/rest/json/cves/2.0",
     "cisco_psirt": "https://apix.cisco.com/security/advisories/v2/OSType/iosxe",
-    "fortinet_psirt": "https://filestore.fortinet.com/product-downloads/psirt/fortinet-psirt.rss",
+    "fortinet_psirt": "https://services.nvd.nist.gov/rest/json/cves/2.0?sourceIdentifier=psirt@fortinet.com",
     "paloalto_api": "https://security.paloaltonetworks.com/json",
-    "broadcom_vmsa": "https://support.broadcom.com/web/ecx/security-advisory?segment=VC",
-    "hpe_bulletin": "https://support.hpe.com/hpesc/public/api/document/rss?category=security-bulletins",
-    "hikvision_psirt": "https://www.hikvision.com/en/support/cybersecurity/security-advisory/",
+    "broadcom_vmsa": "https://services.nvd.nist.gov/rest/json/cves/2.0?sourceIdentifier=security@vmware.com",
+    "hpe_bulletin": "https://support.hpe.com/hpesc/public/api/document/sec_bull_rss_feed",
+    "hikvision_psirt": "https://services.nvd.nist.gov/rest/json/cves/2.0?sourceIdentifier=hsrc@hikvision.com",
     "mikrotik_rss": "https://mikrotik.com/download.rss",
-    "ubiquiti_sec": "https://community.ui.com/rss/security-advisories",
+    "ubiquiti_sec": "https://community.ui.com/rss/releases/Security/f3f45fa2-1784-4594-b48d-28baf317b208",
     "microsoft_msrc": "https://api.msrc.microsoft.com/cvrf/v3.0/updates",
     "redhat_sec": "https://access.redhat.com/hydra/rest/securitydata/cve.json",
     "ubuntu_usn": "https://ubuntu.com/security/notices.json",
@@ -375,10 +375,13 @@ def _parse_rss_advisories(xml_or_html, *, provider, default_vendor, product_reso
         items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
         for item in items:
             title = item.findtext("title") or item.findtext("{http://www.w3.org/2005/Atom}title") or ""
-            desc = (
-                item.findtext("description")
-                or item.findtext("{http://www.w3.org/2005/Atom}summary")
-                or ""
+            desc = " ".join(
+                part for part in (
+                    item.findtext("description"),
+                    item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded"),
+                    item.findtext("{http://www.w3.org/2005/Atom}summary"),
+                    item.findtext("{http://www.w3.org/2005/Atom}content"),
+                ) if part
             )
             link = item.findtext("link") or ""
             if not link:
@@ -415,16 +418,88 @@ def _parse_rss_advisories(xml_or_html, *, provider, default_vendor, product_reso
     return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def fetch_fortinet_psirt(url, *, verify_tls=True, proxy_url="", timeout=25):
-    """Fetch Fortinet PSIRT RSS advisories and map CVE identifiers cleanly."""
+def _nvd_vendor_fallback_records(payload, *, provider, default_vendor, default_product):
+    records = _parse_nvd_payload(payload)
+    for rec in records:
+        rec.provider = provider
+        if not rec.affected_ranges:
+            rec.affected_ranges = [{"vendor": default_vendor, "product": default_product}]
+    return records
+
+
+def _fetch_nvd_cna_or_rss(
+    url,
+    *,
+    default_url,
+    provider,
+    default_vendor,
+    product_resolver,
+    api_key="",
+    verify_tls=True,
+    proxy_url="",
+    timeout=25,
+):
+    """Fetch a vendor CNA feed from NVD v2.0 JSON (tail-newest) or fallback RSS XML."""
     s = _session(verify_tls, proxy_url)
-    resp = s.get(url or DEFAULT_FEED_URLS["fortinet_psirt"], timeout=timeout)
-    resp.raise_for_status()
+    target_url = url or default_url
+    is_nvd = "services.nvd.nist.gov" in target_url
+    if is_nvd and api_key:
+        s.headers["apiKey"] = api_key
+
+    def _get(req_params=None):
+        resp = s.get(target_url, params=req_params, timeout=timeout)
+        if getattr(resp, "status_code", 200) in (403, 429) and is_nvd:
+            time.sleep(0.8 if api_key else 6.2)
+            resp = s.get(target_url, params=req_params, timeout=timeout)
+        resp.raise_for_status()
+        return resp
+
+    resp = _get({"resultsPerPage": 100} if is_nvd else None)
+    ctype = ((getattr(resp, "headers", None) or {}).get("Content-Type") or "").lower()
+    text_head = (resp.text or "").lstrip()
+    if "json" in ctype or text_head.startswith("{"):
+        data = resp.json()
+        if isinstance(data, dict) and "vulnerabilities" in data:
+            total = int(data.get("totalResults") or 0)
+            if is_nvd and total > 100:
+                time.sleep(0.7 if api_key else 6.1)
+                tail_resp = _get({"startIndex": max(0, total - 100), "resultsPerPage": 100})
+                tail_data = tail_resp.json()
+                if isinstance(tail_data, dict) and tail_data.get("vulnerabilities"):
+                    data = tail_data
+            records = _nvd_vendor_fallback_records(
+                data,
+                provider=provider,
+                default_vendor=default_vendor,
+                default_product=product_resolver(""),
+            )
+            return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return _parse_rss_advisories(
+            str(data),
+            provider=provider,
+            default_vendor=default_vendor,
+            product_resolver=product_resolver,
+        )
     return _parse_rss_advisories(
         resp.text,
+        provider=provider,
+        default_vendor=default_vendor,
+        product_resolver=product_resolver,
+    )
+
+
+def fetch_fortinet_psirt(url, *, api_key="", verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Fortinet PSIRT advisories (NVD CNA stream or Fortinet RSS XML)."""
+    return _fetch_nvd_cna_or_rss(
+        url,
+        default_url=DEFAULT_FEED_URLS["fortinet_psirt"],
         provider="fortinet_psirt",
         default_vendor="fortinet",
         product_resolver=lambda t: "fortiweb" if "fortiweb" in t else "fortios",
+        api_key=api_key,
+        verify_tls=verify_tls,
+        proxy_url=proxy_url,
+        timeout=timeout,
     )
 
 
@@ -457,53 +532,68 @@ def fetch_paloalto_api(url, *, verify_tls=True, proxy_url="", timeout=25):
     return records, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def fetch_broadcom_vmsa(url, *, verify_tls=True, proxy_url="", timeout=25):
-    """Fetch Broadcom/VMware VMSA & Brocade security advisories."""
-    s = _session(verify_tls, proxy_url)
-    resp = s.get(url or DEFAULT_FEED_URLS["broadcom_vmsa"], timeout=timeout)
-    resp.raise_for_status()
-    if "json" in (resp.headers.get("Content-Type") or "").lower():
-        data = resp.json()
-        return _parse_rss_advisories(
-            str(data),
-            provider="broadcom_vmsa",
-            default_vendor="vmware",
-            product_resolver=lambda t: "fabric_os" if "brocade" in t or "fabric" in t else "esxi",
-        )
-    return _parse_rss_advisories(
-        resp.text,
+def fetch_broadcom_vmsa(url, *, api_key="", verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Broadcom/VMware VMSA & Brocade advisories (NVD CNA stream or RSS/JSON mirror)."""
+    return _fetch_nvd_cna_or_rss(
+        url,
+        default_url=DEFAULT_FEED_URLS["broadcom_vmsa"],
         provider="broadcom_vmsa",
         default_vendor="vmware",
         product_resolver=lambda t: (
             "fabric_os" if ("brocade" in t or "fabric" in t)
             else ("vcenter_server" if "vcenter" in t else "esxi")
         ),
+        api_key=api_key,
+        verify_tls=verify_tls,
+        proxy_url=proxy_url,
+        timeout=timeout,
     )
 
 
-def fetch_hpe_bulletin(url, *, verify_tls=True, proxy_url="", timeout=25):
-    """Fetch HPE ProLiant/iLO/MSA security bulletins."""
-    s = _session(verify_tls, proxy_url)
-    resp = s.get(url or DEFAULT_FEED_URLS["hpe_bulletin"], timeout=timeout)
-    resp.raise_for_status()
-    return _parse_rss_advisories(
-        resp.text,
-        provider="hpe_bulletin",
-        default_vendor="hpe",
-        product_resolver=lambda t: "msa_storage" if "msa" in t else "proliant_system_rom",
-    )
+def fetch_hpe_bulletin(url, *, api_key="", verify_tls=True, proxy_url="", timeout=25):
+    """Fetch HPE ProLiant/iLO/MSA bulletins (RSS primary with NVD HPE CNA timeout fallback)."""
+    target_url = url or DEFAULT_FEED_URLS["hpe_bulletin"]
+    resolver = lambda t: "msa_storage" if "msa" in t else "proliant_system_rom"
+    try:
+        return _fetch_nvd_cna_or_rss(
+            target_url,
+            default_url=DEFAULT_FEED_URLS["hpe_bulletin"],
+            provider="hpe_bulletin",
+            default_vendor="hpe",
+            product_resolver=resolver,
+            api_key=api_key,
+            verify_tls=verify_tls,
+            proxy_url=proxy_url,
+            timeout=timeout,
+        )
+    except requests.RequestException:
+        if url and url != DEFAULT_FEED_URLS["hpe_bulletin"]:
+            raise
+        return _fetch_nvd_cna_or_rss(
+            "https://services.nvd.nist.gov/rest/json/cves/2.0?sourceIdentifier=security-alert@hpe.com",
+            default_url="https://services.nvd.nist.gov/rest/json/cves/2.0?sourceIdentifier=security-alert@hpe.com",
+            provider="hpe_bulletin",
+            default_vendor="hpe",
+            product_resolver=resolver,
+            api_key=api_key,
+            verify_tls=verify_tls,
+            proxy_url=proxy_url,
+            timeout=timeout,
+        )
 
 
-def fetch_hikvision_psirt(url, *, verify_tls=True, proxy_url="", timeout=25):
-    """Fetch Hikvision security advisory CVEs (cameras & NVRs)."""
-    s = _session(verify_tls, proxy_url)
-    resp = s.get(url or DEFAULT_FEED_URLS["hikvision_psirt"], timeout=timeout)
-    resp.raise_for_status()
-    return _parse_rss_advisories(
-        resp.text,
+def fetch_hikvision_psirt(url, *, api_key="", verify_tls=True, proxy_url="", timeout=25):
+    """Fetch Hikvision security advisory CVEs (NVD HSRC CNA stream or RSS/mirror)."""
+    return _fetch_nvd_cna_or_rss(
+        url,
+        default_url=DEFAULT_FEED_URLS["hikvision_psirt"],
         provider="hikvision_psirt",
         default_vendor="hikvision",
         product_resolver=lambda t: "nvr_firmware" if "nvr" in t else "ip_camera_firmware",
+        api_key=api_key,
+        verify_tls=verify_tls,
+        proxy_url=proxy_url,
+        timeout=timeout,
     )
 
 
@@ -740,12 +830,13 @@ def probe_feed(provider, url, *, api_key="", client_id="", client_secret="", ver
         )
         resp.raise_for_status()
         return "succeeded", f"OSV API responded HTTP {resp.status_code}."
+    is_nvd_url = provider == "nvd_api" or "services.nvd.nist.gov" in target_url
     params = (
-        {"resultsPerPage": 1} if provider == "nvd_api"
+        {"resultsPerPage": 1} if is_nvd_url
         else {"per_page": 1} if provider == "redhat_sec"
         else None
     )
-    if provider == "nvd_api" and api_key:
+    if is_nvd_url and api_key:
         s.headers["apiKey"] = api_key
     elif provider == "vendor_feed" and api_key:
         s.headers["Authorization"] = f"Bearer {api_key}"

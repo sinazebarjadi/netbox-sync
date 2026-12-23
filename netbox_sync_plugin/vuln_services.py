@@ -294,6 +294,20 @@ class VulnerabilityService:
         auth_netloc = f"{quote(user, safe='')}:{quote(pwd, safe='')}@{host_port}"
         return urlunsplit((parsed.scheme, auth_netloc, parsed.path, parsed.query, parsed.fragment))
 
+    def _resolve_nvd_api_key(self, source, secrets):
+        key = secrets.get("value", "")
+        if key:
+            return key
+        url = (source.url or DEFAULT_FEED_URLS.get(source.provider, "")).lower()
+        if source.provider not in ("fortinet_psirt", "broadcom_vmsa", "hpe_bulletin", "hikvision_psirt"):
+            return ""
+        if "services.nvd.nist.gov" not in url and source.provider != "hpe_bulletin":
+            return ""
+        nvd_src = VulnerabilitySource.objects.filter(provider="nvd_api", credential__isnull=False).first()
+        if nvd_src:
+            return self._decrypt_source_secret(nvd_src).get("value", "")
+        return ""
+
     def _fetch_source(self, source, fingerprints):
         secrets = self._decrypt_source_secret(source)
         provider = source.provider
@@ -323,12 +337,20 @@ class VulnerabilityService:
             return fetch_vendor_feed(url, api_token=secrets.get("value", ""), **kwargs)
         if provider == "osv_api":
             return fetch_osv_api(url, fingerprints=fingerprints, **kwargs)
-        simple_fetchers = {
+        nvd_cna_fetchers = {
             "fortinet_psirt": fetch_fortinet_psirt,
-            "paloalto_api": fetch_paloalto_api,
             "broadcom_vmsa": fetch_broadcom_vmsa,
             "hpe_bulletin": fetch_hpe_bulletin,
             "hikvision_psirt": fetch_hikvision_psirt,
+        }
+        if provider in nvd_cna_fetchers:
+            return nvd_cna_fetchers[provider](
+                url,
+                api_key=self._resolve_nvd_api_key(source, secrets),
+                **kwargs,
+            )
+        simple_fetchers = {
+            "paloalto_api": fetch_paloalto_api,
             "mikrotik_rss": fetch_mikrotik_rss,
             "ubiquiti_sec": fetch_ubiquiti_sec,
             "microsoft_msrc": fetch_microsoft_msrc,
@@ -345,11 +367,12 @@ class VulnerabilityService:
         """Perform an explicit read-only connectivity check for one saved feed."""
         secrets = self._decrypt_source_secret(source)
         resolved_proxy = self._resolve_proxy(source)
+        api_key = self._resolve_nvd_api_key(source, secrets) if not secrets.get("value") else secrets.get("value", "")
         try:
             status_val, message = probe_feed(
                 source.provider,
                 source.url,
-                api_key=secrets.get("value", ""),
+                api_key=api_key,
                 client_id=secrets.get("username", ""),
                 client_secret=secrets.get("password", ""),
                 verify_tls=source.verify_tls,
