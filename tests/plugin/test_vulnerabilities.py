@@ -939,6 +939,20 @@ def test_hpe_ilo_firmware_collection_and_generation_correlation():
     assert correlate_advisory(ilo4_range, by_prod["integrated_lights-out_5_firmware"])[0] is False
 
 
+def test_unifi_ap_and_controller_product_aliases():
+    console = _fake_device(301, "unifi-ctrl", "Ubiquiti", "UniFi OS Console", {"unifi_enabled": True, "unifi_version": "7.4.150"})
+    ap = _fake_device(302, "Ahwaz_AP1", "Ubiquiti", "U7PG2", {"wap_firmware": "5.2.5.12000"})
+
+    c_fp = extract_fingerprints(devices=[console])[0]
+    ap_fp = extract_fingerprints(devices=[ap])[0]
+
+    assert correlate_advisory([{"vendor": "ui", "product": "unifi_network_controller", "version_end_excluding": "7.4.156"}], c_fp) == (True, "version_range")
+    assert correlate_advisory([{"vendor": "ubiquiti_networks", "product": "unifi_ap_ac_lite_firmware", "version_end_including": "5.2.7"}], ap_fp) == (True, "version_range")
+    assert correlate_advisory([{"vendor": "ui", "product": "u6-lr_firmware", "version_end_excluding": "6.6.65"}], ap_fp) == (True, "version_range")
+    assert correlate_advisory([{"vendor": "ui", "product": "unifi_os", "version_end_excluding": "8.0.0"}], c_fp)[0] is False
+
+
+
 
 
 

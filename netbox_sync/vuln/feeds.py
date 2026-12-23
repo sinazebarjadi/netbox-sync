@@ -349,6 +349,7 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
         "hpe": "HPE iLO",
         "brocade": "Brocade Fabric OS",
         "commscope": "Ruckus ZoneDirector",
+        "ui": "Ubiquiti UniFi",
     }
     if delta_params:
         payload = _nvd_get(delta_params)
