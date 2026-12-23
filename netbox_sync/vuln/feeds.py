@@ -123,8 +123,88 @@ def _nvd_metrics(cve_obj):
     return None, "unknown"
 
 
+def _has_range_bounds(entry):
+    return any(
+        bool(str(entry.get(k) or "").strip())
+        for k in (
+            "version",
+            "version_start_including",
+            "version_start_excluding",
+            "version_end_including",
+            "version_end_excluding",
+        )
+    )
+
+
+def _norm_affected_token(value):
+    return str(value or "").strip().lower().replace(" ", "_")
+
+
+def _nvd_affected_ranges(cve_obj):
+    """Extract per-branch affected ranges from NVD v2.0 CNA 'affected' blocks."""
+    out = []
+    for block in cve_obj.get("affected") or ():
+        if not isinstance(block, dict):
+            continue
+        for ad in block.get("affectedData") or ():
+            if not isinstance(ad, dict):
+                continue
+            cpes = ad.get("cpes") or ()
+            vendor = ""
+            product = ""
+            parsed_cpes = []
+            for cpe in cpes:
+                parsed = _parse_cpe_parts(cpe)
+                if parsed and parsed.get("vendor") and parsed.get("product"):
+                    if not vendor:
+                        vendor = parsed["vendor"]
+                        product = parsed["product"]
+                    parsed_cpes.append(parsed)
+            if not vendor:
+                vendor = _norm_affected_token(ad.get("vendor"))
+            if not product:
+                product = _norm_affected_token(ad.get("product"))
+            if not (vendor and product):
+                continue
+
+            default_status = str(ad.get("defaultStatus") or "").strip().lower()
+            branch_entries = []
+            for v in ad.get("versions") or ():
+                if not isinstance(v, dict):
+                    continue
+                status = str(v.get("status") or default_status).strip().lower()
+                if status != "affected":
+                    continue
+                ver = str(v.get("version") or "").strip().lower()
+                lt = str(v.get("lessThan") or "").strip().lower()
+                lte = str(v.get("lessThanOrEqual") or "").strip().lower()
+                if ver in ("0", "*", "") and lt == "*":
+                    branch_entries.append({"vendor": vendor, "product": product, "version": ""})
+                elif lt and lt != "*":
+                    entry = {"vendor": vendor, "product": product, "version": "", "version_end_excluding": lt}
+                    if ver and ver not in ("*", "-"):
+                        entry["version_start_including"] = ver
+                    branch_entries.append(entry)
+                elif lte and lte != "*":
+                    entry = {"vendor": vendor, "product": product, "version": "", "version_end_including": lte}
+                    if ver and ver not in ("*", "-"):
+                        entry["version_start_including"] = ver
+                    branch_entries.append(entry)
+                elif ver and ver not in ("*", "-", "0"):
+                    branch_entries.append({"vendor": vendor, "product": product, "version": ver})
+
+            if any(_has_range_bounds(e) for e in branch_entries):
+                out.extend(branch_entries)
+            elif parsed_cpes:
+                versioned = [p for p in parsed_cpes if p.get("version")]
+                out.extend(versioned if versioned else [{"vendor": vendor, "product": product, "version": ""}])
+            else:
+                out.extend(branch_entries)
+    return out
+
+
 def _nvd_ranges(cve_obj):
-    ranges = []
+    cfg_ranges = []
     for config in cve_obj.get("configurations") or ():
         for node in config.get("nodes") or ():
             for match in node.get("cpeMatch") or ():
@@ -141,8 +221,22 @@ def _nvd_ranges(cve_obj):
                 ):
                     if match.get(key_in):
                         parsed[key_out] = str(match[key_in]).lower()
-                ranges.append(parsed)
-    return ranges
+                cfg_ranges.append(parsed)
+
+    aff_ranges = _nvd_affected_ranges(cve_obj)
+    if not aff_ranges:
+        return cfg_ranges
+
+    bounded_keys = {(r["vendor"], r["product"]) for r in aff_ranges if _has_range_bounds(r)}
+    cfg_keys = {(r["vendor"], r["product"]) for r in cfg_ranges}
+    merged = [r for r in aff_ranges if (r["vendor"], r["product"]) in bounded_keys]
+    merged.extend(r for r in cfg_ranges if (r["vendor"], r["product"]) not in bounded_keys)
+    merged.extend(
+        r for r in aff_ranges
+        if (r["vendor"], r["product"]) not in bounded_keys
+        and (r["vendor"], r["product"]) not in cfg_keys
+    )
+    return merged
 
 
 def _nvd_targets_round_robin(fingerprints):

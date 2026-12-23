@@ -422,7 +422,28 @@ class VulnerabilityService:
             existing.cvss_score = defaults["cvss_score"]
             existing.severity = defaults["severity"]
             changed = True
-        if defaults["affected_ranges"] and len(defaults["affected_ranges"]) >= len(existing.affected_ranges or ()):
+        has_new_bounds = any(
+            isinstance(r, dict) and any(
+                r.get(k) for k in (
+                    "version", "version_start_including", "version_start_excluding",
+                    "version_end_including", "version_end_excluding",
+                )
+            )
+            for r in (defaults["affected_ranges"] or ())
+        )
+        has_old_bounds = any(
+            isinstance(r, dict) and any(
+                r.get(k) for k in (
+                    "version", "version_start_including", "version_start_excluding",
+                    "version_end_including", "version_end_excluding",
+                )
+            )
+            for r in (existing.affected_ranges or ())
+        )
+        if defaults["affected_ranges"] and (
+            (has_new_bounds and defaults["source_provider"] != "cisa_kev" and defaults["affected_ranges"] != existing.affected_ranges)
+            or (not has_old_bounds and len(defaults["affected_ranges"]) >= len(existing.affected_ranges or ()))
+        ):
             existing.affected_ranges = defaults["affected_ranges"]
             changed = True
         if defaults["summary"] and len(defaults["summary"]) > len(existing.summary or ""):

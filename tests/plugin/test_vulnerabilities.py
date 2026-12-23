@@ -839,3 +839,55 @@ def test_job_linked_models_resolve_action_urls_without_no_reverse_match():
         v_state._get_action_url("jobs", True, {"pk": v_state.pk})
 
 
+def test_nvd_per_branch_affected_data_prevents_fortios_cross_branch_false_positive():
+    from netbox_sync.vuln import correlate_advisory
+    from netbox_sync.vuln.feeds import _parse_nvd_payload
+    from netbox_sync.vuln.fingerprint import DeviceFingerprint
+
+    payload = {
+        "vulnerabilities": [{
+            "cve": {
+                "id": "CVE-2025-61624",
+                "descriptions": [{"lang": "en", "value": "FortiOS 7.2.0..7.2.13 path traversal"}],
+                "affected": [{
+                    "source": "psirt@fortinet.com",
+                    "affectedData": [{
+                        "vendor": "Fortinet",
+                        "product": "FortiOS",
+                        "defaultStatus": "unaffected",
+                        "cpes": ["cpe:2.3:o:fortinet:fortios:7.2.13:*:*:*:*:*:*:*"],
+                        "versions": [
+                            {"version": "7.6.0", "lessThanOrEqual": "7.6.4", "status": "affected"},
+                            {"version": "7.4.0", "lessThanOrEqual": "7.4.9", "status": "affected"},
+                            {"version": "7.2.0", "lessThanOrEqual": "7.2.13", "status": "affected"},
+                            {"version": "7.0.0", "lessThanOrEqual": "7.0.19", "status": "affected"},
+                            {"version": "6.4.0", "lessThanOrEqual": "6.4.16", "status": "affected"},
+                        ],
+                    }],
+                }],
+                "configurations": [{
+                    "nodes": [{
+                        "cpeMatch": [
+                            {
+                                "vulnerable": True,
+                                "criteria": "cpe:2.3:o:fortinet:fortios:*:*:*:*:*:*:*:*",
+                                "versionStartIncluding": "6.4.0",
+                                "versionEndExcluding": "7.4.10",
+                            },
+                        ],
+                    }],
+                }],
+            }
+        }]
+    }
+    rec = _parse_nvd_payload(payload)[0]
+    fp_7214 = DeviceFingerprint("device", 1, "Afranet-R17-FW-01", "192.168.16.1", "DC", "fortigate", "fortinet", "fortios", "7.2.14", "cpe:2.3:o:fortinet:fortios", "v7.2.14")
+    fp_7213 = DeviceFingerprint("device", 2, "Old-FW", "192.168.16.2", "DC", "fortigate", "fortinet", "fortios", "7.2.13", "cpe:2.3:o:fortinet:fortios", "v7.2.13")
+    fp_749 = DeviceFingerprint("device", 3, "Mid-FW", "192.168.16.3", "DC", "fortigate", "fortinet", "fortios", "7.4.9", "cpe:2.3:o:fortinet:fortios", "v7.4.9")
+
+    assert correlate_advisory(rec.affected_ranges, fp_7214)[0] is False
+    assert correlate_advisory(rec.affected_ranges, fp_7213) == (True, "version_range")
+    assert correlate_advisory(rec.affected_ranges, fp_749) == (True, "version_range")
+
+
+
