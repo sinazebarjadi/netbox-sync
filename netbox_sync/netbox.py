@@ -1311,6 +1311,7 @@ CUSTOM_FIELDS = [
     ("redfish_model",             "text",    "Redfish model"),
     ("redfish_power_state",       "text",    "Power state"),
     ("redfish_bios_version",      "text",    "BIOS version"),
+    ("redfish_ilo_firmware",      "text",    "BMC / iLO firmware"),
     ("redfish_cpu_model",         "text",    "CPU model"),
     ("redfish_cpu_sockets",       "integer", "CPU sockets"),
     ("redfish_cpu_cores",         "integer", "CPU cores"),

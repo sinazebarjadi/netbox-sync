@@ -19,6 +19,7 @@ def server_summary_cf(probe, summary):
         "redfish_model":          summary.get("model"),
         "redfish_power_state":    summary.get("power_state"),
         "redfish_bios_version":   summary.get("bios_version"),
+        "redfish_ilo_firmware":   summary.get("ilo_firmware"),
         "redfish_cpu_model":      summary.get("cpu_model"),
         "redfish_cpu_sockets":    summary.get("cpu_sockets"),
         "redfish_cpu_cores":      summary.get("cpu_cores"),

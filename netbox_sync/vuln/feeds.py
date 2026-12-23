@@ -647,7 +647,13 @@ def fetch_broadcom_vmsa(url, *, api_key="", verify_tls=True, proxy_url="", timeo
 def fetch_hpe_bulletin(url, *, api_key="", verify_tls=True, proxy_url="", timeout=25):
     """Fetch HPE ProLiant/iLO/MSA bulletins (RSS primary with NVD HPE CNA timeout fallback)."""
     target_url = url or DEFAULT_FEED_URLS["hpe_bulletin"]
-    resolver = lambda t: "msa_storage" if "msa" in t else "proliant_system_rom"
+    resolver = lambda t: (
+        "msa_storage" if "msa" in t
+        else ("integrated_lights-out_6_firmware" if "ilo 6" in t
+              else ("integrated_lights-out_5_firmware" if "ilo 5" in t
+                    else ("integrated_lights-out_4_firmware" if ("ilo 4" in t or "ilo" in t)
+                          else "proliant_system_rom")))
+    )
     try:
         return _fetch_nvd_cna_or_rss(
             target_url,

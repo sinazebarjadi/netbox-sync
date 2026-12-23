@@ -905,5 +905,40 @@ def test_run_vulnerability_scan_view_post_enqueues_and_redirects(admin_client, m
     assert resp["Location"].endswith("/plugins/netbox-sync/vulnerabilities/")
 
 
+def test_hpe_ilo_firmware_collection_and_generation_correlation():
+    from netbox_sync.collectors.redfish import _read_bmc_firmware
+
+    class FakeRF:
+        def get(self, path):
+            if path == "/redfish/v1/Managers/":
+                return {"Members": [{"@odata.id": "/redfish/v1/Managers/1"}]}
+            return {
+                "Model": "iLO 5",
+                "FirmwareVersion": "2.70",
+                "Oem": {"Hpe": {"ManagerType": "iLO 5"}},
+            }
+
+    assert _read_bmc_firmware(FakeRF()) == "iLO 5 v2.70"
+
+    srv = _fake_device(
+        201,
+        "Afra-Host-04",
+        "HPE",
+        "HPE DL380 G10",
+        {"redfish_enabled": True, "redfish_bios_version": "U30 v2.90 (07/20/2023)", "redfish_ilo_firmware": "iLO 5 v2.70"},
+    )
+    fps = extract_fingerprints(devices=[srv])
+    by_prod = {fp.product: fp for fp in fps}
+    assert by_prod["proliant_system_rom"].version == "2.90"
+    assert by_prod["integrated_lights-out_5_firmware"].version == "2.70"
+
+    ilo5_range = [{"vendor": "hpe", "product": "integrated_lights-out_5_firmware", "version_end_excluding": "2.71"}]
+    ilo4_range = [{"vendor": "hp", "product": "integrated_lights-out_4_firmware", "version_end_excluding": "2.80"}]
+    assert correlate_advisory(ilo5_range, by_prod["integrated_lights-out_5_firmware"]) == (True, "version_range")
+    assert correlate_advisory(ilo5_range, by_prod["proliant_system_rom"])[0] is False
+    assert correlate_advisory(ilo4_range, by_prod["integrated_lights-out_5_firmware"])[0] is False
+
+
+
 
 

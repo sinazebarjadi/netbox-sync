@@ -429,6 +429,7 @@ def run_sync():
                     "redfish_model":          s.get("model"),
                     "redfish_power_state":    s.get("power_state"),
                     "redfish_bios_version":   s.get("bios_version"),
+                    "redfish_ilo_firmware":   s.get("ilo_firmware"),
                     "redfish_cpu_model":      s.get("cpu_model"),
                     "redfish_cpu_sockets":    s.get("cpu_sockets"),
                     "redfish_cpu_cores":      s.get("cpu_cores"),

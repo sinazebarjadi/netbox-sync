@@ -47,11 +47,25 @@ PRODUCT_ALIASES = {
     "firepower_threat_defense": {"firepower_threat_defense", "ftd"},
     "firepower_management_center": {"firepower_management_center", "fmc"},
     "proliant_system_rom": {
-        "proliant_system_rom", "integrated_lights-out_5", "integrated_lights-out_5_firmware",
-        "integrated_lights-out_4", "integrated_lights-out_4_firmware", "ilo_5", "ilo_4",
-        "ilo", "proliant",
+        "proliant_system_rom", "proliant_rom", "system_rom", "proliant",
     },
-    "poweredge_bios": {"poweredge_bios", "idrac", "idrac9", "idrac8"},
+    "integrated_lights-out_3_firmware": {
+        "integrated_lights-out_3_firmware", "integrated_lights-out_3", "ilo_3",
+    },
+    "integrated_lights-out_4_firmware": {
+        "integrated_lights-out_4_firmware", "integrated_lights-out_4", "ilo_4",
+    },
+    "integrated_lights-out_5_firmware": {
+        "integrated_lights-out_5_firmware", "integrated_lights-out_5", "ilo_5",
+    },
+    "integrated_lights-out_6_firmware": {
+        "integrated_lights-out_6_firmware", "integrated_lights-out_6", "ilo_6",
+    },
+    "integrated_lights-out_7_firmware": {
+        "integrated_lights-out_7_firmware", "integrated_lights-out_7", "ilo_7",
+    },
+    "poweredge_bios": {"poweredge_bios"},
+    "idrac": {"idrac", "integrated_dell_remote_access_controller", "idrac9", "idrac8"},
     "msa_storage": {
         "msa_storage", "msa_2040_san_firmware", "msa_2050_san_firmware",
         "msa_2060_firmware", "msa",

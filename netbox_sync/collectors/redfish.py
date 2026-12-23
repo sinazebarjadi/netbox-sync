@@ -198,6 +198,28 @@ def _manager_ilo_mac(rf):
     return ports[0]["mac"] if ports else None
 
 
+def _read_bmc_firmware(rf):
+    """Best-effort read of the BMC/iLO FirmwareVersion from /redfish/v1/Managers/."""
+    try:
+        col = rf.get("/redfish/v1/Managers/")
+        members = col.get("Members") or []
+        if not members:
+            return None
+        mgr = rf.get(members[0]["@odata.id"])
+        fw_ver = str(mgr.get("FirmwareVersion") or "").strip()
+        if not fw_ver:
+            return None
+        oem = mgr.get("Oem") or {}
+        hp = oem.get("Hp") or oem.get("Hpe") or {}
+        mgr_type = str(hp.get("ManagerType") or mgr.get("Model") or "").strip()
+        if mgr_type and mgr_type.lower() not in fw_ver.lower():
+            ver_part = fw_ver if fw_ver.lower().startswith("v") else f"v{fw_ver}"
+            return f"{mgr_type} {ver_part}"
+        return fw_ver
+    except Exception:
+        return None
+
+
 def probe_redfish(ip, retries=3, retry_delay=5):
     _, port, _, _ = resolve_collector_profile(
         "redfish", ip, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
@@ -713,12 +735,18 @@ def rf_collect_inventory(host):
                 log("INFO", f"  redfish power: {power_watts}W")
         except Exception as exc:
             log("DEBUG", f"  redfish power read failed on {host}: {exc}")
+        ilo_firmware = None
+        try:
+            ilo_firmware = _read_bmc_firmware(rf)
+        except Exception as exc:
+            log("DEBUG", f"  redfish iLO firmware read failed on {host}: {exc}")
         return {
             "summary": {
                 "model":          sys.get("Model"),
                 "serial":         sys.get("SerialNumber"),
                 "power_state":    sys.get("PowerState"),
                 "bios_version":   sys.get("BiosVersion"),
+                "ilo_firmware":   ilo_firmware,
                 "cpu_model":      cpu_model,
                 "cpu_sockets":    cpu_sockets,
                 "cpu_cores":      cpu_cores,

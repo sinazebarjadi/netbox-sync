@@ -139,14 +139,33 @@ def fingerprint_device(record):
             prod = "ios"
         add("cisco", "cisco", prod, fw, f"cpe:2.3:o:cisco:{prod}")
 
-    if cf.get("redfish_bios_version") or cf.get("redfish_enabled"):
+    if cf.get("redfish_bios_version") or cf.get("redfish_ilo_firmware") or cf.get("redfish_enabled"):
         bios_ver = cf.get("redfish_bios_version")
-        if "hpe" in mfr or mfr == "hp" or "hewlett" in mfr or "proliant" in model_l:
+        ilo_fw = str(cf.get("redfish_ilo_firmware") or "").strip()
+        is_hpe = "hpe" in mfr or mfr == "hp" or "hewlett" in mfr or "proliant" in model_l
+        is_dell = "dell" in mfr or "poweredge" in model_l
+        if is_hpe:
             add("redfish", "hpe", "proliant_system_rom", bios_ver, "cpe:2.3:o:hpe:proliant_system_rom")
-        elif "dell" in mfr or "poweredge" in model_l:
+            if ilo_fw:
+                gen_match = re.search(r"\bilo\s*([3-7])\b", ilo_fw, re.IGNORECASE)
+                if not gen_match:
+                    gen_match = re.search(r"\bgen\s*(8|9|10|11|12)\b|\bg(8|9|10|11|12)\b", model_l, re.IGNORECASE)
+                    if gen_match:
+                        server_gen = gen_match.group(1) or gen_match.group(2)
+                        gen_num = {"8": "4", "9": "4", "10": "5", "11": "6", "12": "7"}.get(server_gen, "5")
+                    else:
+                        gen_num = "5"
+                else:
+                    gen_num = gen_match.group(1)
+                clean_ilo_input = re.sub(r"\bilo\s*[3-7]\b", "", ilo_fw, flags=re.IGNORECASE).strip()
+                ilo_prod = f"integrated_lights-out_{gen_num}_firmware"
+                add("redfish", "hpe", ilo_prod, clean_ilo_input, f"cpe:2.3:o:hpe:{ilo_prod}")
+        elif is_dell:
             add("redfish", "dell", "poweredge_bios", bios_ver, "cpe:2.3:o:dell:poweredge_bios")
+            if ilo_fw:
+                add("redfish", "dell", "idrac", ilo_fw, "cpe:2.3:o:dell:integrated_dell_remote_access_controller")
         else:
-            add("redfish", mfr or "generic", "bmc_firmware", bios_ver, "cpe:2.3:o:generic:bmc")
+            add("redfish", mfr or "generic", "bmc_firmware", ilo_fw or bios_ver, "cpe:2.3:o:generic:bmc")
 
     if cf.get("storage_firmware") or cf.get("storage_enabled"):
         add("storage", "hpe", "msa_storage", cf.get("storage_firmware") or platform, "cpe:2.3:o:hpe:msa_storage")

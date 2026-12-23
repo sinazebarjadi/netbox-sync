@@ -14,6 +14,7 @@ from netbox_sync.summary_fields import (server_summary_cf, storage_summary_cf,
 def _server_summary():
     return {"model": "ProLiant DL360 Gen9", "serial": "SER0000001",
             "power_state": "On", "bios_version": "P89 v2.76",
+            "ilo_firmware": "iLO 4 v2.82",
             "cpu_model": "Intel Xeon E5-2640 v4", "cpu_sockets": 2,
             "cpu_cores": 20, "cpu_threads": 40, "ram_gib": 256,
             "disk_total_gib": 1920, "power_watts": 161}
@@ -24,7 +25,8 @@ def test_server_summary_cf_matches_nightly_keys():
     # the exact key set the nightly server block writes
     assert set(cf) == {
         "bmc_ip", "redfish_enabled", "redfish_model", "redfish_power_state",
-        "redfish_bios_version", "redfish_cpu_model", "redfish_cpu_sockets",
+        "redfish_bios_version", "redfish_ilo_firmware",
+        "redfish_cpu_model", "redfish_cpu_sockets",
         "redfish_cpu_cores", "redfish_cpu_threads", "redfish_ram_gib",
         "redfish_disk_total_gib", "redfish_power_watts"}
     assert cf["redfish_cpu_cores"] == 20
