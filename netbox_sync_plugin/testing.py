@@ -60,7 +60,7 @@ ConnectionProbe.registry = {
                     "/cgi-bin/magicBox.cgi?action=getSystemInfo"),
     "unv": _probe("unv", "UNV", "unv", "UnvSession", "get", "/LAPI/V1.0/System/DeviceInfo"),
     "fortiweb": _probe("fortiweb", "FORTIWEB", "fortiweb", "FortiWebSession", "get",
-                       "/api/v2.0/system/status"),
+                       "/api/v2.0/system/status.systemstatus"),
     "fmc": _probe("fmc", "FMC", "ftd", "FMCSession", "get", ""),
     "unifi": _probe("unifi", "UNIFI", "unifi", "UniFiSession", "get", "/api/self/sites"),
     "mikrotik": _probe("mikrotik", "MIKROTIK", "mikrotik", "MikroTikSession", "run",
