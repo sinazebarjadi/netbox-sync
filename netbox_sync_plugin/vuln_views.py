@@ -250,69 +250,11 @@ class RunVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
         if request.POST.get("confirm") != "yes":
             _notify(request, messages.ERROR, "Confirmation is required to run a vulnerability scan.")
             return HttpResponseRedirect(_vuln_url("vulnerabilities"))
-
-
-class CancelVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
-    """Cancel one queued VulnerabilityScanRun via confirmed POST."""
-
-    http_method_names = ["post", "options"]
-
-    def get_required_permission(self):
-        return "netbox_sync_plugin.run_vulnerabilityscan"
-
-    def post(self, request, scan_id):
-        fallback = _vuln_url("vulnerabilities")
-        if request.POST.get("confirm") != "yes":
-            _notify(request, messages.ERROR, "Confirmation is required to cancel a vulnerability scan.")
-            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
-        try:
-            scan = VulnerabilityService().cancel_queued_scan(
-                scan_id, requester=request.user, confirm=True
-            )
-        except ValidationError as exc:
-            _notify(request, messages.ERROR, "; ".join(exc.messages))
-            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
-        if scan is None:
-            _notify(request, messages.ERROR, "Vulnerability scan was not found.")
-        elif scan.status == "cancelled":
-            _notify(request, messages.SUCCESS, f"Queued Vulnerability Scan #{scan.pk} cancelled.")
-        else:
-            _notify(request, messages.INFO, f"Vulnerability Scan #{scan.pk} is {scan.status}.")
-        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         try:
             scan = VulnerabilityService().enqueue_manual(requester=request.user, confirm=True)
         except ValidationError as exc:
             _notify(request, messages.ERROR, "; ".join(exc.messages))
             return HttpResponseRedirect(_vuln_url("vulnerabilities"))
-
-
-class CancelVulnerabilityScanView(ContentTypePermissionRequiredMixin, View):
-    """Cancel one queued VulnerabilityScanRun via confirmed POST."""
-
-    http_method_names = ["post", "options"]
-
-    def get_required_permission(self):
-        return "netbox_sync_plugin.run_vulnerabilityscan"
-
-    def post(self, request, scan_id):
-        fallback = _vuln_url("vulnerabilities")
-        if request.POST.get("confirm") != "yes":
-            _notify(request, messages.ERROR, "Confirmation is required to cancel a vulnerability scan.")
-            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
-        try:
-            scan = VulnerabilityService().cancel_queued_scan(
-                scan_id, requester=request.user, confirm=True
-            )
-        except ValidationError as exc:
-            _notify(request, messages.ERROR, "; ".join(exc.messages))
-            return HttpResponseRedirect(_safe_redirect_target(request, fallback))
-        if scan is None:
-            _notify(request, messages.ERROR, "Vulnerability scan was not found.")
-        elif scan.status == "cancelled":
-            _notify(request, messages.SUCCESS, f"Queued Vulnerability Scan #{scan.pk} cancelled.")
-        else:
-            _notify(request, messages.INFO, f"Vulnerability Scan #{scan.pk} is {scan.status}.")
-        return HttpResponseRedirect(_safe_redirect_target(request, fallback))
         if scan.status == "failed":
             _notify(request, messages.ERROR, scan.summary or "Vulnerability scan failed to queue.")
         elif getattr(scan, "newly_enqueued", False):

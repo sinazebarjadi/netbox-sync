@@ -890,4 +890,20 @@ def test_nvd_per_branch_affected_data_prevents_fortios_cross_branch_false_positi
     assert correlate_advisory(rec.affected_ranges, fp_749) == (True, "version_range")
 
 
+def test_run_vulnerability_scan_view_post_enqueues_and_redirects(admin_client, monkeypatch):
+    from netbox_sync_plugin.models import VulnerabilityScanRun
+
+    fake_scan = VulnerabilityScanRun.objects.create(status="queued", trigger="manual")
+    fake_scan.newly_enqueued = True
+    monkeypatch.setattr(
+        "netbox_sync_plugin.vuln_views.VulnerabilityService.enqueue_manual",
+        lambda self, requester, confirm: fake_scan,
+    )
+    tok = _csrf_token(admin_client, _url("vulnerabilities"))
+    resp = admin_client.post(_url("vulnerability_scan"), {"confirm": "yes", "csrfmiddlewaretoken": tok})
+    assert resp.status_code == 302
+    assert resp["Location"].endswith("/plugins/netbox-sync/vulnerabilities/")
+
+
+
 
