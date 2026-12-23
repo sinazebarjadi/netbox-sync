@@ -804,3 +804,38 @@ def test_migration_0009_updates_only_unmodified_legacy_urls():
         "https://mirror.internal/hikvision-custom.json"
     )
 
+
+def test_job_linked_models_resolve_action_urls_without_no_reverse_match():
+    import pytest
+    from django.urls import NoReverseMatch
+    from netbox_sync_plugin.models import (
+        SyncConfigurationRevision, SyncConnectionTest, SyncState,
+        VulnerabilitySource, VulnerabilityState,
+    )
+
+    v_state, _ = VulnerabilityState.objects.get_or_create(key="default")
+    s_state, _ = SyncState.objects.get_or_create(key="default")
+    v_src, _ = VulnerabilitySource.objects.update_or_create(
+        provider="cisa_kev",
+        defaults={"name": "CISA KEV Catalog", "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"},
+    )
+    rev = SyncConfigurationRevision.objects.create(number=999, payload={}, status="active")
+    chk = SyncConnectionTest.objects.create(target="netbox", addresses=[])
+
+    assert v_state.get_absolute_url() == "/plugins/netbox-sync/vulnerabilities/"
+    assert v_state._get_action_url("jobs", False, {"pk": v_state.pk}) == "/plugins/netbox-sync/vulnerabilities/"
+    assert VulnerabilityState._get_action_url("jobs", False, {"pk": 1}) == "/plugins/netbox-sync/vulnerabilities/"
+    assert s_state._get_action_url("jobs", False, {"pk": s_state.pk}) == "/plugins/netbox-sync/operations/"
+    assert v_src._get_action_url("jobs", False, {"pk": v_src.pk}) == "/plugins/netbox-sync/vulnerabilities/feeds/"
+    assert rev._get_action_url("jobs", False, {"pk": rev.pk}) == "/plugins/netbox-sync/settings/history/"
+    assert chk._get_action_url("jobs", False, {"pk": chk.pk}) == "/plugins/netbox-sync/tests/"
+    assert str(s_state) == "NetBox synchronization"
+    assert str(v_state) == "Vulnerability intelligence"
+    assert str(chk) == "Connection test netbox"
+
+    with pytest.raises(NoReverseMatch):
+        v_state._get_action_url("delete", False, {"pk": v_state.pk})
+    with pytest.raises(NoReverseMatch):
+        v_state._get_action_url("jobs", True, {"pk": v_state.pk})
+
+

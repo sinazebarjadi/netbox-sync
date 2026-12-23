@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from netbox_sync.report import sanitize_text
 from .constants import STATUS_CHOICES, TRIGGER_CHOICES
-from .models import JobsMixin
+from .models import JobsMixin, PluginActionUrlMixin
 
 VULN_PROVIDER_CHOICES = (
     ("cisa_kev", "CISA KEV Catalog"),
@@ -91,9 +91,10 @@ def _validate_http_url(value, *, label="URL", allow_blank=False, allowed_schemes
     return text
 
 
-class VulnerabilityState(JobsMixin, models.Model):
+class VulnerabilityState(JobsMixin, PluginActionUrlMixin, models.Model):
     """Singleton schedule, proxy, and policy state for background vulnerability scans."""
 
+    _plugin_action_name = "vulnerabilities"
     key = models.CharField(max_length=32, unique=True, default="default")
     schedule_enabled = models.BooleanField(default=False)
     interval_minutes = models.PositiveIntegerField(
@@ -124,11 +125,13 @@ class VulnerabilityState(JobsMixin, models.Model):
         ]
 
     def __str__(self):
-        return f"VulnerabilityState({self.key})"
+        return "Vulnerability intelligence"
 
 
-class VulnerabilitySource(models.Model):
+class VulnerabilitySource(PluginActionUrlMixin, models.Model):
     """Passive advisory feed configuration referencing an optional SyncCredential."""
+
+    _plugin_action_name = "vulnerability_feeds"
 
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     name = models.CharField(max_length=120, unique=True)
