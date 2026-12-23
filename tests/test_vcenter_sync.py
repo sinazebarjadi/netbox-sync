@@ -6,9 +6,16 @@ import netbox_sync.vcenter_sync as vs
 
 
 class FakeRec:
-    def __init__(self, id, **kw):
+    def __init__(self, id, endpoint=None, **kw):
         self.id = id
+        self._endpoint = endpoint
         self.__dict__.update(kw)
+
+    def delete(self):
+        if self._endpoint is not None:
+            self._endpoint.items.pop(self.id, None)
+            self._endpoint.deleted.append(self.id)
+        return True
 
 
 class FakeEndpoint:
@@ -16,6 +23,7 @@ class FakeEndpoint:
         self.items = {}
         self._next = 1
         self.created = []
+        self.deleted = []
 
     def get(self, **lookup):
         for it in self.items.values():
@@ -49,7 +57,7 @@ class FakeEndpoint:
         return [it for it in self.items.values() if self._matches(it, lookup)]
 
     def create(self, payload):
-        rec = FakeRec(self._next, **payload)
+        rec = FakeRec(self._next, endpoint=self, **payload)
         self.items[self._next] = rec
         self._next += 1
         self.created.append(payload)
@@ -242,3 +250,36 @@ def test_site_id_reuses_existing_site_by_slug_on_casing_difference(monkeypatch):
     resolved = vs._site_id(nb, "AfraNet")
     assert resolved == existing.id
     assert len(nb.dcim.sites.all()) == 1
+
+
+def test_sweep_deleted_vms_removes_absent_and_legacy_alias_but_keeps_powered_off_and_manual(monkeypatch):
+    nb = _fresh(monkeypatch)
+    # Sync creates a powered-off VM that still exists in vCenter-afra
+    vs.sync_vm(_vm(name="live-off", uuid="u-live", vcenter="vCenter-afra", power="poweredOff"))
+    # Manually seed: 1) deleted VM with legacy vc_vcenter='afra' (like ESX9.1),
+    # 2) deleted VM with vc_vcenter='vCenter-hq' while vCenter-hq failed collection,
+    # 3) manual NetBox VM without vc_vcenter.
+    deleted_legacy = nb.virtualization.virtual_machines.create({
+        "name": "ESX9.1", "status": "offline",
+        "custom_fields": {"vc_vcenter": "afra", "vc_uuid": "u-gone"},
+    })
+    failed_vc_vm = nb.virtualization.virtual_machines.create({
+        "name": "hq-safe", "status": "active",
+        "custom_fields": {"vc_vcenter": "vCenter-hq", "vc_uuid": "u-hq"},
+    })
+    manual_vm = nb.virtualization.virtual_machines.create({
+        "name": "manual-vm", "status": "active", "custom_fields": {},
+    })
+
+    data = {
+        "vCenter-afra": [_vm(name="live-off", uuid="u-live", vcenter="vCenter-afra", power="poweredOff")],
+        "vCenter-hq": [],
+    }
+    deleted = vs._sweep_deleted_vms(data, failed_vcenters={"vCenter-hq"})
+    assert deleted == {"vCenter-afra": 1}
+    remaining = {vm.name: vm for vm in nb.virtualization.virtual_machines.all()}
+    assert "ESX9.1" not in remaining
+    assert remaining["live-off"].status == "offline"
+    assert failed_vc_vm.name in remaining
+    assert manual_vm.name in remaining
+

@@ -297,16 +297,89 @@ def ensure_custom_fields():
                 "description": "netbox-sync: vCenter managed field"})
 
 
+def _vcenter_aliases(vc_name, all_vc_names):
+    """Return canonical vc_name plus unprefixed legacy alias (e.g. 'vCenter-afra' -> 'afra')."""
+    aliases = {vc_name}
+    lowered_all = {n.lower() for n in all_vc_names}
+    if vc_name.lower().startswith("vcenter-"):
+        short = vc_name[len("vcenter-"):].strip()
+        if short and short.lower() not in lowered_all:
+            aliases.add(short)
+    return aliases
+
+
+def _vm_cluster_name(vm):
+    cl = getattr(vm, "cluster", None)
+    if cl is None:
+        return ""
+    return str(getattr(cl, "name", None) or cl or "").strip()
+
+
+def _sweep_deleted_vms(data, failed_vcenters=()):
+    """Delete vCenter-managed NetBox VMs absent from a clean vCenter collection.
+
+    Powered-off VMs still returned by vCenter remain with status='offline'.
+    VMs belonging to failed/empty vCenter collections or manually created VMs
+    (no vc_vcenter custom field) are never deleted.
+    """
+    all_vc_names = set(data.keys())
+    alias_to_vc = {}
+    for vc, vms in data.items():
+        if vc in failed_vcenters or not vms:
+            continue
+        for alias in _vcenter_aliases(vc, all_vc_names):
+            alias_to_vc[alias.lower()] = vc
+    if not alias_to_vc:
+        return {}
+
+    live_uuids = {
+        str(v.get("uuid") or "").strip()
+        for vms in data.values()
+        for v in vms
+        if v.get("uuid")
+    }
+    live_cluster_names = {
+        (str(v.get("cluster") or v.get("datacenter") or "").strip().lower(), str(v.get("name") or "").strip())
+        for vms in data.values()
+        for v in vms
+        if v.get("name")
+    }
+
+    deleted_by_vc = {}
+    api = get_netbox()
+    for vm in list(api.virtualization.virtual_machines.all()):
+        cf = getattr(vm, "custom_fields", None) or getattr(vm, "custom_field_data", None) or {}
+        vm_vc = str(cf.get("vc_vcenter") or "").strip()
+        if not vm_vc:
+            continue
+        owner_vc = alias_to_vc.get(vm_vc.lower())
+        if not owner_vc:
+            continue
+        vm_uuid = str(cf.get("vc_uuid") or "").strip()
+        if vm_uuid and vm_uuid in live_uuids:
+            continue
+        if not vm_uuid and (_vm_cluster_name(vm).lower(), str(getattr(vm, "name", "") or "").strip()) in live_cluster_names:
+            continue
+        try:
+            vm.delete()
+            deleted_by_vc[owner_vc] = deleted_by_vc.get(owner_vc, 0) + 1
+            log("INFO", f"  vCenter {owner_vc}: deleted removed VM {vm.name} (vc_vcenter={vm_vc})")
+        except Exception as e:
+            log("WARN", f"  vCenter {owner_vc}: delete removed VM {vm.name} failed: {e}")
+    return deleted_by_vc
+
+
 # ── orchestration ─────────────────────────────────────────────────────────────
 def sync_vcenter_all():
     """Collect from all configured vCenters and write to NetBox. Returns a summary."""
     if not VCENTER_SYNC_ENABLED:
         log("DEBUG", "vCenter sync disabled")
         return {}
-    from netbox_sync.collectors.vcenter import collect_all
+    from netbox_sync.collectors import vcenter as vc_collector
 
     ensure_custom_fields()
-    data = collect_all()
+    data = vc_collector.collect_all()
+    failed = set(getattr(vc_collector, "LAST_COLLECT_ERRORS", ()) or ())
     summary = {}
     for vc, vms in data.items():
         created = updated = 0
@@ -317,6 +390,12 @@ def sync_vcenter_all():
                 updated += 0 if out["created"] else 1
             except Exception as e:
                 log("WARN", f"  vCenter {vc}: VM {v.get('name')} sync failed: {e}")
-        summary[vc] = {"vms": len(vms), "created": created, "updated": updated}
+        summary[vc] = {"vms": len(vms), "created": created, "updated": updated, "deleted": 0}
         log("INFO", f"  vCenter {vc}: {len(vms)} VMs (created={created}, updated={updated})")
+
+    deleted_by_vc = _sweep_deleted_vms(data, failed_vcenters=failed)
+    for vc, count in deleted_by_vc.items():
+        if vc in summary:
+            summary[vc]["deleted"] = count
+            log("INFO", f"  vCenter {vc}: deleted {count} removed VM(s)")
     return summary

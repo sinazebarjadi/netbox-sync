@@ -604,12 +604,24 @@ class VulnerabilityService:
                             update_fields.extend(["status", "triage_note", "triaged_at"])
                         existing.save(update_fields=tuple(update_fields))
 
-            # Auto-mitigate findings whose device was scanned cleanly this run and no longer matches.
+            # Auto-mitigate findings whose device was scanned cleanly or removed from NetBox.
+            existing_asset_refs = {
+                ("device", int(getattr(d, "id", 0) or 0)) for d in devices if getattr(d, "id", None)
+            } | {
+                ("vm", int(getattr(vm, "id", 0) or 0)) for vm in vms if getattr(vm, "id", None)
+            }
             findings_mitigated = 0
-            if scanned_objects:
+            if scanned_objects or existing_asset_refs:
                 active = DeviceVulnerability.objects.filter(status__in=_ACTIVE_FINDING_STATUSES)
                 for finding in active:
                     obj_ref = (finding.object_kind, finding.netbox_object_id)
+                    if existing_asset_refs and obj_ref not in existing_asset_refs:
+                        finding.status = "mitigated"
+                        finding.triaged_at = scan_ts
+                        finding.triage_note = "Auto-mitigated: asset was removed from NetBox."
+                        finding.save(update_fields=("status", "triaged_at", "triage_note"))
+                        findings_mitigated += 1
+                        continue
                     if obj_ref not in scanned_objects:
                         continue
                     key = (finding.advisory_id, finding.object_kind, finding.netbox_object_id)
