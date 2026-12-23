@@ -17,7 +17,7 @@ from requests.exceptions import ChunkedEncodingError
 
 from netbox_sync.config import (UNV_USER, UNV_PASS, UNV_PORT,
                                 resolve_collector_profile, log)
-from netbox_sync.utils import is_port_open
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 from netbox_sync.report import classify_error, record_probe_failure
 from netbox_sync.collectors.hikvision import _extract_camera_serial
 
@@ -35,6 +35,7 @@ class UnvSession:
         self.s = requests.Session()
         self.s.auth = HTTPDigestAuth(*(credentials or creds))
         self.s.verify = False
+        mount_mss_adapter(self.s)
         self.s.headers.update({"Accept": "application/json"})
 
     def get(self, path):

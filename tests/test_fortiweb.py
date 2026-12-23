@@ -329,3 +329,27 @@ def test_ensure_fortiweb_standalone_single_device(monkeypatch):
     assert devices_ep.created[0]["serial"] == "FV-1KET122900XXX"
     # no HA role on a standalone box
     assert "fortiweb_ha_role" not in devices_ep.created[0]["custom_fields"]
+
+
+def test_mount_mss_adapter_clamps_when_kernel_supports_tcp_maxseg(monkeypatch):
+    import socket
+    import requests
+    import netbox_sync.utils as utils
+
+    monkeypatch.setattr(utils, "_MSS_SUPPORT_CACHE", {})
+    monkeypatch.setattr(socket, "TCP_MAXSEG", 2, raising=False)
+
+    class FakeSock:
+        def setsockopt(self, level, opt, val):
+            assert level == socket.IPPROTO_TCP and opt == 2 and val == 1360
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: FakeSock())
+    sess = requests.Session()
+    utils.mount_mss_adapter(sess, mss=1360)
+    opts = utils.tunnel_socket_options(mss=1360)
+    assert (socket.IPPROTO_TCP, 2, 1360) in opts
+    assert sess.adapters["https://"].__class__.__name__ == "_MSSAdapter"
+

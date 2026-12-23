@@ -15,7 +15,7 @@ import urllib3
 
 from netbox_sync.config import (FORTIWEB_USER, FORTIWEB_PASS, FORTIWEB_PORT,
                                 resolve_collector_profile, log)
-from netbox_sync.utils import is_port_open
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -41,6 +41,7 @@ class FortiWebSession:
         self.timeout = timeout
         self.s = requests.Session()
         self.s.verify = False
+        mount_mss_adapter(self.s)
         self.username, self.password = credentials or creds
         self.s.headers.update({
             "Authorization": _auth_header(self.username, self.password),

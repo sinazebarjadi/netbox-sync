@@ -15,7 +15,7 @@ import urllib3
 
 from netbox_sync.config import (FMC_USER, FMC_PASS, FMC_PORT,
                                 resolve_collector_profile, log)
-from netbox_sync.utils import is_port_open
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -37,6 +37,7 @@ class FMCSession:
         self.timeout = timeout
         self.s = requests.Session()
         self.s.verify = False
+        mount_mss_adapter(self.s)
         self.domain_uuid = None
         self.domain_name = None
         self.username, self.password = credentials or creds

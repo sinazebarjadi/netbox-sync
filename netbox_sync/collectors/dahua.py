@@ -15,7 +15,7 @@ from requests.auth import HTTPDigestAuth
 
 from netbox_sync.config import (DAHUA_USER, DAHUA_PASS, DAHUA_PORT,
                                 resolve_collector_profile, log)
-from netbox_sync.utils import is_port_open
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 from netbox_sync.report import classify_error, record_probe_failure
 from netbox_sync.collectors.hikvision import _extract_camera_serial
 
@@ -32,6 +32,7 @@ class DahuaSession:
         self.s = requests.Session()
         self.s.auth = HTTPDigestAuth(*(credentials or creds))
         self.s.verify = False
+        mount_mss_adapter(self.s)
 
     def get(self, path):
         r = self.s.get(f"{self.base}{path}", timeout=self.timeout)

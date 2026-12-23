@@ -11,7 +11,7 @@ from netbox_sync.config import (FORTIGATE_USER, FORTIGATE_PASS, FORTIGATE_PORT,
                                 FORTIGATE_SSH_PORT, resolve_collector_profile, log)
 from netbox_sync.models import FORTIGATE_MODEL_MAP
 from netbox_sync.utils import (normalize_model, _invalid_serial,
-                                _make_add_item, is_port_open)
+                                _make_add_item, is_port_open, mount_mss_adapter)
 from netbox_sync.report import classify_error, record_probe_failure
 
 class FortiGateAuthError(RuntimeError):
@@ -31,6 +31,7 @@ class FortiGateSession:
         self.base = f"https://{ip}:{effective_port}"
         self.s = requests.Session()
         self.s.verify = False
+        mount_mss_adapter(self.s)
         self.timeout = timeout
         self.username, self.password = credentials or creds
         try:

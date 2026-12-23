@@ -8,7 +8,7 @@ import urllib3
 
 from netbox_sync.config import (UNIFI_USER, UNIFI_PASS, UNIFI_PORT,
                                 resolve_collector_profile, log)
-from netbox_sync.utils import is_port_open
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 from netbox_sync.report import classify_error, record_probe_failure
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -30,6 +30,7 @@ class UniFiSession:
         self.base = f"https://{ip}:{self.port}"
         self.session = requests.Session()
         self.session.verify = False
+        mount_mss_adapter(self.session)
         self.username, self.password = credentials or (UNIFI_USER, UNIFI_PASS)
 
     def login(self):

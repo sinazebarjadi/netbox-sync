@@ -16,7 +16,8 @@ from netbox_sync.netbox import get_or_create_inventory_role
 from netbox_sync.utils import (normalize_model, gib_from_bytes, _make_add_item,
                                is_port_open, parse_storage_size_bytes,
                                is_ssd_storage, name_storage_disk,
-                                name_storage_psu, name_storage_controller)
+                                name_storage_psu, name_storage_controller,
+                                tunnel_socket_options)
 from netbox_sync.report import classify_error, record_probe_failure
 
 
@@ -38,6 +39,7 @@ class _LegacyTLSAdapter(HTTPAdapter):
 
     def init_poolmanager(self, connections, maxsize, block=False, **kwargs):
         kwargs["ssl_context"] = self._ssl_context
+        kwargs.setdefault("socket_options", tunnel_socket_options())
         return super().init_poolmanager(connections, maxsize, block, **kwargs)
 
 

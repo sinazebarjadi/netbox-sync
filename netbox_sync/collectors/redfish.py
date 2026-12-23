@@ -10,7 +10,8 @@ from netbox_sync.netbox import get_or_create_inventory_role
 from netbox_sync.utils import (normalize_model, gib_from_bytes, _to_int,
                                _capacity_to_bytes, _pick, _make_add_item,
                                _get_location, _get_oem, _chassis_url,
-                                is_port_open, name_cpu, name_ram, name_disk,
+                                is_port_open, mount_mss_adapter,
+                                name_cpu, name_ram, name_disk,
                                 name_psu, name_nic, name_hba, is_ssd)
 from netbox_sync.report import classify_error, record_probe_failure
 
@@ -26,6 +27,7 @@ class RedfishSession:
         self.timeout = timeout
         self.username, self.password = credentials or creds
         self.s    = requests.Session()
+        mount_mss_adapter(self.s)
         self.s.headers.update({"OData-Version": "4.0"})
         self.token = None
         self.session_location = None
@@ -67,6 +69,7 @@ class Ilo4JsonSession:
         self.host_ip = str(host).split(":")[0]
         self.s = requests.Session()
         self.s.verify = False
+        mount_mss_adapter(self.s)
 
     def login(self):
         creds, _, _, _ = resolve_collector_profile(

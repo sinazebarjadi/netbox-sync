@@ -13,6 +13,62 @@ from netbox_sync.config import (SITE_KEYWORD_MAP, SITE_UNKNOWN, SITE_IP_MAP,
                                 HIKVISION_RANGES, DAHUA_RANGES, UNV_RANGES)
 
 # ── generic helpers ──────────────────────────────────────────────────────────
+_MSS_SUPPORT_CACHE = {}
+
+
+def tunnel_socket_options(mss=1360):
+    """Return urllib3 socket_options capping TCP MSS for MTU-1420 tunnels when supported."""
+    try:
+        from urllib3.connection import HTTPConnection
+        base = list(HTTPConnection.default_socket_options)
+    except Exception:
+        base = [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+    opt = getattr(socket, "TCP_MAXSEG", None)
+    if opt is None:
+        return base
+    if mss not in _MSS_SUPPORT_CACHE:
+        supported = False
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.IPPROTO_TCP, opt, int(mss))
+            supported = True
+        except OSError:
+            supported = False
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        _MSS_SUPPORT_CACHE[mss] = supported
+    if _MSS_SUPPORT_CACHE[mss]:
+        base.append((socket.IPPROTO_TCP, opt, int(mss)))
+    return base
+
+
+def mount_mss_adapter(session, mss=1360):
+    """Mount an HTTPAdapter that clamps TCP MSS so TLS survives tunnel PMTUD blackholes."""
+    opts = tunnel_socket_options(mss=mss)
+    try:
+        from urllib3.connection import HTTPConnection
+        has_extra = len(opts) > len(list(HTTPConnection.default_socket_options))
+    except Exception:
+        has_extra = False
+    if not has_extra:
+        return session
+    from requests.adapters import HTTPAdapter
+
+    class _MSSAdapter(HTTPAdapter):
+        def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+            pool_kwargs.setdefault("socket_options", opts)
+            return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    session.mount("https://", _MSSAdapter())
+    session.mount("http://", _MSSAdapter())
+    return session
+
+
 def slugify(s):
     return re.sub(r'[^a-z0-9-]', '-', s.lower().strip())[:50].strip('-')
 

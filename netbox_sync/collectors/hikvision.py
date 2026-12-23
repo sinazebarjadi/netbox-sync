@@ -10,7 +10,7 @@ from requests.auth import HTTPDigestAuth
 
 from netbox_sync.config import (HIKVISION_USER, HIKVISION_PASS, HIKVISION_PORT,
                                 resolve_collector_profile, log)
-from netbox_sync.utils import is_port_open
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 from netbox_sync.report import classify_error, record_probe_failure
 
 _ISAPI_NS = "http://www.isapi.org/ver20/XMLSchema"
@@ -29,6 +29,7 @@ class HikvisionSession:
         self.session = requests.Session()
         self.session.auth = HTTPDigestAuth(*(credentials or creds))
         self.session.verify = False
+        mount_mss_adapter(self.session)
 
     def get(self, path):
         url = f"{self.base}{path if path.startswith('/') else '/' + path}"
