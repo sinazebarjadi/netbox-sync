@@ -1234,6 +1234,46 @@ def test_brocade_san_and_hpe_msa_storage_matching():
     ) == (False, "")
 
 
+def test_nvr_and_camera_separation_and_prefixed_bounds():
+    dh_nvr = _fake_device(901, "NVR-01", "Dahua", "DH-NVR2108HS-S2", {"nvr_firmware": "4.002.0000000.3"})
+    dh_cam = _fake_device(902, "Cam-01", "Dahua", "DH-IPC-HFW2531", {"cam_firmware": "1213.8.8.231103"})
+    hk_cam = _fake_device(903, "Cam-02", "Hikvision", "DS-2CD2046G2-IU", {"cam_firmware": "5.7.21"})
+    unv_nvr = _fake_device(904, "UNV-01", "Uniview", "NVR301-04S2-P4", {"nvr_firmware": "3610.23.9.210601"})
+
+    fps = {fp.device_name: fp for fp in extract_fingerprints([dh_nvr, dh_cam, hk_cam, unv_nvr])}
+    assert fps["NVR-01"].product == "nvr_firmware"
+    assert fps["Cam-01"].product == "ip_camera_firmware"
+    assert fps["Cam-02"].product == "ip_camera_firmware"
+    assert fps["UNV-01"].product == "nvr_firmware"
+
+    # CVE-2017-3223 uses dh_ipc-... prefix bounds and ip_camera_firmware — must not match numeric NVR/camera versions
+    cve_3223 = [
+        {"vendor": "dahuasecurity", "product": "ip_camera_firmware", "version_end_excluding": "dh_ipc-ack-themis_eng_p_v2.400.0000.14.r.20170713.bin"},
+    ]
+    assert correlate_advisory(cve_3223, fps["NVR-01"]) == (False, "")
+    assert correlate_advisory(cve_3223, fps["Cam-01"]) == (False, "")
+
+    # NVR and IP camera advisories stay strictly separated
+    assert correlate_advisory(
+        [{"vendor": "dahua", "product": "ip_camera_firmware", "version_end_excluding": "5.0.0"}],
+        fps["NVR-01"],
+    ) == (False, "")
+    assert correlate_advisory(
+        [{"vendor": "dahua", "product": "nvr", "version_end_excluding": "5.0.0"}],
+        fps["NVR-01"],
+    ) == (True, "version_range")
+
+    # Model-specific Hikvision / Uniview CPE matches when model matches and version is in range
+    assert correlate_advisory(
+        [{"vendor": "hikvision", "product": "ds-2cd2046g2-iu\\/sl_firmware", "version_end_excluding": "5.7.22"}],
+        fps["Cam-02"],
+    ) == (True, "version_range")
+    assert correlate_advisory(
+        [{"vendor": "hikvision", "product": "ds-2cd2032-i_firmware", "version_end_excluding": "5.7.22"}],
+        fps["Cam-02"],
+    ) == (False, "")
+
+
 
 
 

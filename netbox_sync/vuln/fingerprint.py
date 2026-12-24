@@ -23,6 +23,7 @@ class DeviceFingerprint:
     version: str
     cpe_prefix: str
     raw_label: str
+    model_name: str = ""
 
 
 def extract_clean_version(raw, *, allow_major_only=False):
@@ -115,6 +116,7 @@ def fingerprint_device(record):
             version=ver,
             cpe_prefix=cpe_prefix,
             raw_label=str(raw_ver or model).strip()[:120],
+            model_name=model[:120],
         ))
 
     if cf.get("fortigate_firmware") or cf.get("fortigate_enabled"):
@@ -224,18 +226,18 @@ def fingerprint_device(record):
     nvr_or_cam_fw = cf.get("nvr_firmware") or cf.get("cam_firmware")
     if nvr_or_cam_fw:
         is_cam = bool(cf.get("cam_firmware") and not cf.get("nvr_firmware"))
+        prod = "ip_camera_firmware" if is_cam else "nvr_firmware"
+        suffix = "ip_camera_firmware" if is_cam else "nvr"
         if "hikvision" in mfr or "ds-" in model_l or "hikvision" in model_l:
-            prod = "ip_camera_firmware" if is_cam else "nvr_firmware"
-            cpe = "cpe:2.3:o:hikvision:ip_camera_firmware" if is_cam else "cpe:2.3:o:hikvision:nvr"
-            add("hikvision", "hikvision", prod, nvr_or_cam_fw, cpe)
+            add("hikvision", "hikvision", prod, nvr_or_cam_fw, f"cpe:2.3:o:hikvision:{suffix}")
         elif "dahua" in mfr or "dh-" in model_l or "ipc" in model_l:
-            add("dahua", "dahua", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:dahua:nvr")
+            add("dahua", "dahua", prod, nvr_or_cam_fw, f"cpe:2.3:o:dahua:{suffix}")
         elif "uniview" in mfr or "unv" in mfr:
-            add("unv", "uniview", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:uniview:nvr")
+            add("unv", "uniview", prod, nvr_or_cam_fw, f"cpe:2.3:o:uniview:{suffix}")
         elif "exsem" in mfr:
-            add("hikvision", "exsem", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:exsem:nvr")
+            add("hikvision", "exsem", prod, nvr_or_cam_fw, f"cpe:2.3:o:exsem:{suffix}")
         elif "simaran" in mfr:
-            add("hikvision", "simaran", "nvr_firmware", nvr_or_cam_fw, "cpe:2.3:o:simaran:nvr")
+            add("hikvision", "simaran", prod, nvr_or_cam_fw, f"cpe:2.3:o:simaran:{suffix}")
 
     mt_fw = cf.get("mikrotik_firmware") or (cf.get("sw_version") or platform if "mikrotik" in mfr else "")
     if mt_fw and ("mikrotik" in mfr or cf.get("mikrotik_firmware") or cf.get("mikrotik_enabled")):

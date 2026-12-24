@@ -124,8 +124,11 @@ PRODUCT_ALIASES = {
         "u6-pro_firmware", "u6-lite_firmware", "u7-pro_firmware",
         "unifi_firmware", "unifi",
     },
-    "nvr_firmware": {"nvr_firmware", "nvr", "ip_camera", "ip_camera_firmware"},
-    "ip_camera_firmware": {"ip_camera_firmware", "ip_camera", "nvr_firmware", "nvr"},
+    "nvr_firmware": {"nvr_firmware", "nvr", "xvr", "nvr_and_dvr_firmware"},
+    "ip_camera_firmware": {
+        "ip_camera_firmware", "ip_camera", "ip_cameras", "ipc", "ipc_firmware",
+        "camera_firmware", "network_camera_firmware",
+    },
     "routeros": {"routeros"},
     "esxi": {"esxi", "vsphere_esxi"},
     "vcenter_server": {"vcenter_server", "vcenter"},
@@ -185,6 +188,11 @@ def _msa_train(version_str):
     return m.group(1).lower() if m else ""
 
 
+def _starts_numeric(version_str):
+    tokens = parse_version_tuple(version_str)
+    return bool(tokens) and tokens[0][0] == 0
+
+
 def _match_vendor_product(affected, fp):
     adv_vendor = str(affected.get("vendor") or "").strip().lower()
     adv_product = str(affected.get("product") or "").strip().lower()
@@ -196,7 +204,16 @@ def _match_vendor_product(affected, fp):
     allowed_products = PRODUCT_ALIASES.get(fp.product, {fp.product})
     if adv_product == fp.product or adv_product in allowed_products:
         return True
-    return len(fp.product) >= 6 and fp.product in adv_product
+    if len(fp.product) >= 6 and fp.product in adv_product:
+        return True
+    model_name = getattr(fp, "model_name", "") or ""
+    if model_name and fp.vendor in ("hikvision", "dahua", "uniview"):
+        model_slug = re.sub(r"[^a-z0-9]+", "", model_name.lower())
+        adv_base = adv_product.removesuffix("_firmware").replace("\\", "")
+        adv_slug = re.sub(r"[^a-z0-9]+", "", adv_base)
+        if len(model_slug) >= 6 and len(adv_slug) >= 6 and (model_slug == adv_slug or model_slug in adv_slug):
+            return True
+    return False
 
 
 def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
@@ -231,6 +248,12 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
 
         if has_bounds:
             if not fp.version:
+                continue
+            fp_num = _starts_numeric(fp.version)
+            if any(
+                b and b not in ("0", "*") and _starts_numeric(b) != fp_num
+                for b in (v_start_inc, v_start_exc, v_end_inc, v_end_exc)
+            ):
                 continue
             if is_cisco_ios and fp_train:
                 bound_trains = {
