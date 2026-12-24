@@ -347,6 +347,16 @@ def test_manufacturer_lookup_is_cached(monkeypatch):
     assert len(calls) == 1
 
 
+def test_manufacturer_alias_normalizes_ruckas_to_ruckus(monkeypatch):
+    """AssetExplorer's 'RUCKAS' typo must resolve to the canonical 'Ruckus' manufacturer."""
+    ep = FakeEndpoint([FakeRecord(10, name="Ruckus", slug="ruckus")])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(manufacturers=ep))
+
+    assert nbx.get_or_create_manufacturer("RUCKAS") == 10
+    assert nbx.get_or_create_manufacturer("Ruckus") == 10
+    assert ep.created == []
+
+
 def test_device_role_lookup_is_cached(monkeypatch):
     ep = FakeEndpoint([FakeRecord(3, name="Server", slug="server")])
     monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(device_roles=ep))

@@ -183,9 +183,14 @@ def _safe_slug(name):
     import hashlib
     return "x" + hashlib.md5(str(name).encode("utf-8")).hexdigest()[:10]
 
+_MANUFACTURER_ALIASES = {
+    "ruckas": "Ruckus",
+}
+
+
 def get_or_create_manufacturer(name):
     if not name: return None
-    name = name.strip()
+    name = _MANUFACTURER_ALIASES.get(name.strip().lower(), name.strip())
     key = name.lower()
     if key in _MANUFACTURER_CACHE:
         return _MANUFACTURER_CACHE[key]
