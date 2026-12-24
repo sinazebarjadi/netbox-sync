@@ -101,7 +101,8 @@ def test_fingerprint_extraction_and_version_correlation():
     vm = _fake_vm(202, "vm-db", "VMware Photon OS 4.0")
 
     fps = extract_fingerprints(devices=[fg, cisco, bios], vms=[vm])
-    assert len(fps) >= 4
+    assert len(fps) == 3
+    assert not any(fp.object_type == "virtual_machine" for fp in fps)
     fg_fp = next(fp for fp in fps if fp.device_name == "fw-edge")
     assert fg_fp.vendor == "fortinet"
     assert fg_fp.product == "fortios"
@@ -564,13 +565,13 @@ def test_extended_fingerprints_and_mikrotik_collector(monkeypatch):
     assert by_name["rtr-branch-01"].vendor == "mikrotik" and by_name["rtr-branch-01"].version == "7.15.3"
     assert by_name["ftd-edge-01"].product == "secure_firewall_threat_defense" and by_name["ftd-edge-01"].version == "7.4.1"
     assert by_name["waf-edge-01"].product == "fortiweb" and by_name["waf-edge-01"].version == "7.2.12"
-    assert by_name["win25-app"].product == "windows_server_2025" and by_name["win25-app"].version == "2025"
-    assert by_name["rocky-db"].vendor == "rocky"
+    assert "win25-app" not in by_name and "rocky-db" not in by_name
 
     # OS-level advisory matches only when min_confidence allows os_family
     os_ranges = [{"vendor": "microsoft", "product": "windows_server_2025", "os_level": True}]
-    assert correlate_advisory(os_ranges, by_name["win25-app"], min_confidence="version_range") == (False, "")
-    assert correlate_advisory(os_ranges, by_name["win25-app"], min_confidence="os_family") == (True, "os_family")
+    os_fp = SimpleNamespace(vendor="microsoft", product="windows_server_2025", version="2025")
+    assert correlate_advisory(os_ranges, os_fp, min_confidence="version_range") == (False, "")
+    assert correlate_advisory(os_ranges, os_fp, min_confidence="os_family") == (True, "os_family")
 
     # MikroTik collector SSH parser
     from netbox_sync.collectors import mikrotik
@@ -1010,10 +1011,18 @@ def test_nvd_product_priority_and_partial_timeout_resilience(monkeypatch):
     fmc = _fake_vm(504, "Cisco-FMC", "Other 2.6.x Linux (64-bit)")
     fmc.custom_fields = {"fmc_firmware": "7.6.6"}
     fmc.custom_field_data = {"fmc_firmware": "7.6.6"}
-    guest_vm = _fake_vm(505, "ubuntu-vm", "Ubuntu Linux (64-bit)")
+    guest_vm_obj = _fake_vm(505, "ubuntu-vm", "Ubuntu Linux (64-bit)")
+    assert extract_fingerprints([], vms=[guest_vm_obj]) == []
 
-    fps = extract_fingerprints(devices=[sw1, sw2, ftd], vms=[fmc, guest_vm])
-    ordered = _nvd_targets_round_robin(fps)
+    fps = extract_fingerprints(devices=[sw1, sw2, ftd], vms=[fmc])
+    guest_fp = SimpleNamespace(
+        object_type="virtual_machine",
+        family="vcenter",
+        vendor="canonical",
+        cpe_prefix="cpe:2.3:o:canonical:ubuntu_linux",
+        version="22.04",
+    )
+    ordered = _nvd_targets_round_robin(fps + [guest_fp])
     # Guest OS VMs come after infrastructure appliances and FTD/FMC sit ahead of duplicate ios_xe versions
     assert ordered[-1][1] == "cpe:2.3:o:canonical:ubuntu_linux"
     ftd_idx = next(i for i, t in enumerate(ordered) if "secure_firewall_threat_defense" in t[1])
@@ -1064,6 +1073,48 @@ def test_nvd_product_priority_and_partial_timeout_resilience(monkeypatch):
     )
     assert [r.cve_id for r in recs] == ["CVE-2026-20102"]
     assert cursor == "v2:2026-01-01T00:00:00Z:old"
+
+
+def test_unverified_vm_os_findings_are_auto_mitigated_and_verified_fmc_kept(monkeypatch):
+    VulnerabilitySource.objects.all().delete()
+    adv_os = VulnerabilityAdvisory.objects.create(
+        cve_id="CVE-2025-99991",
+        severity="high",
+        affected_ranges=[{"vendor": "debian", "product": "debian_linux", "version": "11"}],
+    )
+    adv_fmc = VulnerabilityAdvisory.objects.create(
+        cve_id="CVE-2025-99992",
+        severity="critical",
+        affected_ranges=[{"vendor": "cisco", "product": "secure_firewall_management_center", "version": "7.6.6"}],
+    )
+    DeviceVulnerability.objects.create(
+        advisory=adv_os,
+        object_kind="vm",
+        netbox_object_id=601,
+        device_name="debian-guest",
+        vendor="debian",
+        model_name="Debian GNU/Linux 11 (64-bit)",
+        detected_version="11",
+        match_confidence="exact_cpe",
+        status="open",
+    )
+    vm_guest = _fake_vm(601, "debian-guest", "Debian GNU/Linux 11 (64-bit)")
+    vm_fmc = _fake_vm(602, "Cisco-FMC", "Other 2.6.x Linux (64-bit)")
+    vm_fmc.custom_fields = {"fmc_firmware": "7.6.6 (build 115)"}
+    vm_fmc.custom_field_data = {"fmc_firmware": "7.6.6 (build 115)"}
+
+    svc = VulnerabilityService(inventory_fetcher=lambda: ([], [vm_guest, vm_fmc]))
+    scan = VulnerabilityScanRun.objects.create(trigger="manual", status="queued")
+    svc.execute(scan, use_lock=False)
+    scan.refresh_from_db()
+    assert scan.status == "succeeded"
+
+    f_os = DeviceVulnerability.objects.get(advisory=adv_os, object_kind="vm", netbox_object_id=601)
+    assert f_os.status == "mitigated"
+    assert "retired" in f_os.triage_note
+
+    f_fmc = DeviceVulnerability.objects.get(advisory=adv_fmc, object_kind="vm", netbox_object_id=602)
+    assert f_fmc.status == "open"
 
 
 

@@ -623,6 +623,12 @@ class VulnerabilityService:
                         findings_mitigated += 1
                         continue
                     if obj_ref not in scanned_objects:
+                        if finding.object_kind == "vm":
+                            finding.status = "mitigated"
+                            finding.triaged_at = scan_ts
+                            finding.triage_note = "Auto-mitigated: unverified VM OS configuration fingerprint retired."
+                            finding.save(update_fields=("status", "triaged_at", "triage_note"))
+                            findings_mitigated += 1
                         continue
                     key = (finding.advisory_id, finding.object_kind, finding.netbox_object_id)
                     if key not in matched_keys:

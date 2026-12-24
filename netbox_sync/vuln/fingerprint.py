@@ -251,10 +251,13 @@ def fingerprint_device(record):
 
 
 def fingerprint_vm(record):
-    """Return DeviceFingerprint objects for a NetBox virtualization.VirtualMachine."""
+    """Return DeviceFingerprint objects for a NetBox virtualization.VirtualMachine.
+
+    Only emit fingerprints backed by verified application/appliance firmware
+    custom fields (e.g. fmc_firmware, ftd_firmware). Never guess CVEs from the
+    VM guest OS configuration string (platform / vc_guest_os).
+    """
     cf = _cf_dict(record)
-    platform = _platform_name(record) or str(cf.get("vc_guest_os") or "")
-    plat_l = platform.lower()
     obj_id = int(getattr(record, "id", 0) or 0)
     name = str(getattr(record, "name", "") or f"vm-{obj_id}")
     ip = _primary_ip_text(record)
@@ -295,49 +298,7 @@ def fingerprint_vm(record):
                 cpe_prefix="cpe:2.3:a:cisco:secure_firewall_threat_defense",
                 raw_label=ftd_fw[:120],
             ))
-    if out:
-        return out
-    if not plat_l:
-        return []
-
-    rules = (
-        ("windows server 2025", "microsoft", "windows_server_2025", "cpe:2.3:o:microsoft:windows_server_2025"),
-        ("windows server 2022", "microsoft", "windows_server_2022", "cpe:2.3:o:microsoft:windows_server_2022"),
-        ("windows server 2019", "microsoft", "windows_server_2019", "cpe:2.3:o:microsoft:windows_server_2019"),
-        ("windows server 2016", "microsoft", "windows_server_2016", "cpe:2.3:o:microsoft:windows_server_2016"),
-        ("windows server 2012", "microsoft", "windows_server_2012", "cpe:2.3:o:microsoft:windows_server_2012"),
-        ("windows server 2008", "microsoft", "windows_server_2008", "cpe:2.3:o:microsoft:windows_server_2008"),
-        ("windows 11", "microsoft", "windows_11", "cpe:2.3:o:microsoft:windows_11"),
-        ("windows 10", "microsoft", "windows_10", "cpe:2.3:o:microsoft:windows_10"),
-        ("ubuntu", "canonical", "ubuntu_linux", "cpe:2.3:o:canonical:ubuntu_linux"),
-        ("red hat", "redhat", "enterprise_linux", "cpe:2.3:o:redhat:enterprise_linux"),
-        ("rhel", "redhat", "enterprise_linux", "cpe:2.3:o:redhat:enterprise_linux"),
-        ("rocky linux", "rocky", "rocky_linux", "cpe:2.3:o:rocky:rocky_linux"),
-        ("almalinux", "almalinux", "almalinux", "cpe:2.3:o:almalinux:almalinux"),
-        ("oracle linux", "oracle", "linux", "cpe:2.3:o:oracle:linux"),
-        ("centos", "centos", "centos", "cpe:2.3:o:centos:centos"),
-        ("debian", "debian", "debian_linux", "cpe:2.3:o:debian:debian_linux"),
-        ("photon os", "vmware", "photon_os", "cpe:2.3:o:vmware:photon_os"),
-        ("vcenter", "vmware", "vcenter_server", "cpe:2.3:a:vmware:vcenter_server"),
-        ("vmware", "vmware", "esxi", "cpe:2.3:o:vmware:esxi"),
-        ("freebsd", "freebsd", "freebsd", "cpe:2.3:o:freebsd:freebsd"),
-    )
-    for keyword, vendor, product, cpe_prefix in rules:
-        if keyword in plat_l:
-            return [DeviceFingerprint(
-                object_type="virtual_machine",
-                object_id=obj_id,
-                device_name=name,
-                device_ip=ip,
-                site_name=site,
-                family="vcenter",
-                vendor=vendor,
-                product=product,
-                version=extract_clean_version(platform, allow_major_only=True),
-                cpe_prefix=cpe_prefix,
-                raw_label=platform[:120],
-            )]
-    return []
+    return out
 
 
 def extract_fingerprints(devices, vms=()):
