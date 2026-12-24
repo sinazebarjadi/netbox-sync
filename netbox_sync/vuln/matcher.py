@@ -7,7 +7,7 @@ _PART_SPLIT_RE = re.compile(r"(\d+|[a-zA-Z]+)")
 VENDOR_ALIASES = {
     "fortinet": {"fortinet"},
     "cisco": {"cisco"},
-    "hpe": {"hpe", "hp", "hewlett_packard_enterprise", "hewlett-packard"},
+    "hpe": {"hpe", "hp", "hewlett_packard_enterprise", "hewlett-packard", "hewlett_packer_enterprise_(hpe)"},
     "hp": {"hp", "hpe", "hewlett_packard_enterprise", "hewlett-packard"},
     "dell": {"dell", "dell_emc"},
     "vmware": {"vmware", "broadcom"},
@@ -94,12 +94,18 @@ PRODUCT_ALIASES = {
         "msa_2050_san_storage_firmware", "msa_2050_san_firmware", "msa_2052_san_storage_firmware",
         "msa_storage",
     },
+    "msa_2060_storage_firmware": {
+        "msa_2060_storage_firmware", "msa_2062_storage_firmware",
+        "msa_2060_firmware", "msa_2062_firmware", "hpe_msa_controller", "msa_storage",
+    },
     "msa_2060_firmware": {
-        "msa_2060_firmware", "msa_2062_firmware", "msa_storage",
+        "msa_2060_storage_firmware", "msa_2062_storage_firmware",
+        "msa_2060_firmware", "msa_2062_firmware", "hpe_msa_controller", "msa_storage",
     },
     "msa_storage": {
         "msa_storage", "msa_2040_san_storage_firmware", "msa_2040_san_firmware",
         "msa_2050_san_storage_firmware", "msa_2050_san_firmware",
+        "msa_2060_storage_firmware", "msa_2062_storage_firmware",
         "msa_2060_firmware", "msa_1040_and_2040_san_storage", "msa",
     },
     "fabric_operating_system": {"fabric_operating_system", "fabric_os", "brocade_fabric_os"},

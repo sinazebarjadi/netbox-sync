@@ -1207,8 +1207,17 @@ def test_brocade_san_and_hpe_msa_storage_matching():
     assert fps["Afra-Primary Storage(MSA 2042)"].version == "gl225p002-02"
     assert fps["Afra-tertiary-Storage(MSA 2052)"].product == "msa_2050_san_storage_firmware"
     assert fps["Afra-tertiary-Storage(MSA 2052)"].version == "vl270p008"
-    assert fps["Afra-Secondary Storage(MSA 2062)"].product == "msa_2060_firmware"
+    assert fps["Afra-Secondary Storage(MSA 2062)"].product == "msa_2060_storage_firmware"
     assert fps["Afra-Secondary Storage(MSA 2062)"].version == "in210p002"
+
+    # CVE-2023-30910 (< IN210R004) matches MSA 2062 IN210P002 cleanly without cross-matching 2042/2052
+    cve_30910 = [
+        {"vendor": "hewlett_packer_enterprise_(hpe)", "product": "hpe_msa_controller", "version_start_including": "0", "version_end_excluding": "in210r004"},
+        {"vendor": "hpe", "product": "msa_2060_storage_firmware", "version_end_excluding": "in210r004"},
+    ]
+    assert correlate_advisory(cve_30910, fps["Afra-Secondary Storage(MSA 2062)"]) == (True, "version_range")
+    assert correlate_advisory(cve_30910, fps["Afra-Primary Storage(MSA 2042)"]) == (False, "")
+    assert correlate_advisory(cve_30910, fps["Afra-tertiary-Storage(MSA 2052)"]) == (False, "")
 
     # CVE-2017-8959 (<= GL220P008) should not match patched GL225P002-02 or MSA 2050 VL270P008
     msa_range_2017 = [{"vendor": "hp", "product": "msa_2040_san_storage_firmware", "version_end_including": "gl220p008"}]

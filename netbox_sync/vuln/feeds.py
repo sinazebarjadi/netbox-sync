@@ -241,24 +241,24 @@ def _nvd_ranges(cve_obj):
 
 
 def _interleave_vendor_products(entries):
-    """Interleave targets across vendors and across distinct CPE prefixes per vendor."""
-    by_vendor = defaultdict(lambda: defaultdict(list))
-    for vendor, prefix, ver in entries:
-        by_vendor[vendor][prefix].append((vendor, prefix, ver))
-    vendor_queues = []
-    for vendor in sorted(by_vendor):
-        prod_buckets = [list(by_vendor[vendor][p]) for p in sorted(by_vendor[vendor])]
-        v_list = []
+    """Interleave targets across (vendor, family) buckets and across CPE prefixes."""
+    by_bucket = defaultdict(lambda: defaultdict(list))
+    for vendor, family, prefix, ver in entries:
+        by_bucket[(vendor, family)][prefix].append((vendor, prefix, ver))
+    bucket_queues = []
+    for bucket_key in sorted(by_bucket):
+        prod_buckets = [list(by_bucket[bucket_key][p]) for p in sorted(by_bucket[bucket_key])]
+        b_list = []
         while any(prod_buckets):
             for pb in prod_buckets:
                 if pb:
-                    v_list.append(pb.pop(0))
-        vendor_queues.append(v_list)
+                    b_list.append(pb.pop(0))
+        bucket_queues.append(b_list)
     ordered = []
-    while any(vendor_queues):
-        for vq in vendor_queues:
-            if vq:
-                ordered.append(vq.pop(0))
+    while any(bucket_queues):
+        for bq in bucket_queues:
+            if bq:
+                ordered.append(bq.pop(0))
     return ordered
 
 
@@ -273,15 +273,16 @@ def _nvd_targets_round_robin(fingerprints):
             continue
         ver = getattr(fp, "version", "") or ""
         vendor = getattr(fp, "vendor", "") or prefix.split(":")[3]
+        family = getattr(fp, "family", "") or ""
         key = (prefix, ver)
         if key in seen:
             continue
         seen.add(key)
         is_guest_vm = (
             getattr(fp, "object_type", "device") == "virtual_machine"
-            and getattr(fp, "family", "") != "fmc"
+            and family != "fmc"
         )
-        target = (vendor, prefix, ver)
+        target = (vendor, family, prefix, ver)
         if is_guest_vm:
             vm_entries.append(target)
         else:
@@ -339,7 +340,7 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
         s.headers["apiKey"] = api_key
     base = url or DEFAULT_FEED_URLS["nvd_api"]
     targets = _nvd_targets_round_robin(fingerprints)
-    query_budget = max_queries if max_queries is not None else (60 if api_key else 22)
+    query_budget = max_queries if max_queries is not None else (60 if api_key else 30)
     target_digest = hashlib.sha256(
         "|".join(f"{p}:{v}" for _, p, v in targets).encode("utf-8")
     ).hexdigest()[:12]

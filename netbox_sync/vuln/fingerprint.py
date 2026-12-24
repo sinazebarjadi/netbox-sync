@@ -194,7 +194,7 @@ def fingerprint_device(record):
         elif "2050" in model_l or "2052" in model_l or "2050" in name_l or "2052" in name_l:
             msa_prod, msa_cpe = "msa_2050_san_storage_firmware", "cpe:2.3:o:hpe:msa_2050_san_storage_firmware"
         elif "2060" in model_l or "2062" in model_l or "2060" in name_l or "2062" in name_l:
-            msa_prod, msa_cpe = "msa_2060_firmware", "cpe:2.3:o:hpe:msa_2060_firmware"
+            msa_prod, msa_cpe = "msa_2060_storage_firmware", "cpe:2.3:o:hpe:msa_2060_storage_firmware"
         else:
             msa_prod, msa_cpe = "msa_storage", "cpe:2.3:o:hpe:msa_storage"
         if msa_ver:
