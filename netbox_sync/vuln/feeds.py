@@ -239,9 +239,32 @@ def _nvd_ranges(cve_obj):
     return merged
 
 
+def _interleave_vendor_products(entries):
+    """Interleave targets across vendors and across distinct CPE prefixes per vendor."""
+    by_vendor = defaultdict(lambda: defaultdict(list))
+    for vendor, prefix, ver in entries:
+        by_vendor[vendor][prefix].append((vendor, prefix, ver))
+    vendor_queues = []
+    for vendor in sorted(by_vendor):
+        prod_buckets = [list(by_vendor[vendor][p]) for p in sorted(by_vendor[vendor])]
+        v_list = []
+        while any(prod_buckets):
+            for pb in prod_buckets:
+                if pb:
+                    v_list.append(pb.pop(0))
+        vendor_queues.append(v_list)
+    ordered = []
+    while any(vendor_queues):
+        for vq in vendor_queues:
+            if vq:
+                ordered.append(vq.pop(0))
+    return ordered
+
+
 def _nvd_targets_round_robin(fingerprints):
-    """Deduplicate (cpe_prefix, version) and interleave vendors so one vendor never crowds out others."""
-    by_vendor = defaultdict(list)
+    """Deduplicate (cpe_prefix, version), put appliances/infra before guest OS VMs, and interleave products."""
+    infra_entries = []
+    vm_entries = []
     seen = set()
     for fp in fingerprints or ():
         prefix = getattr(fp, "cpe_prefix", "") or ""
@@ -253,14 +276,16 @@ def _nvd_targets_round_robin(fingerprints):
         if key in seen:
             continue
         seen.add(key)
-        by_vendor[vendor].append((vendor, prefix, ver))
-    ordered = []
-    buckets = [list(by_vendor[v]) for v in sorted(by_vendor)]
-    while any(buckets):
-        for b in buckets:
-            if b:
-                ordered.append(b.pop(0))
-    return ordered
+        is_guest_vm = (
+            getattr(fp, "object_type", "device") == "virtual_machine"
+            and getattr(fp, "family", "") != "fmc"
+        )
+        target = (vendor, prefix, ver)
+        if is_guest_vm:
+            vm_entries.append(target)
+        else:
+            infra_entries.append(target)
+    return _interleave_vendor_products(infra_entries) + _interleave_vendor_products(vm_entries)
 
 
 def _parse_nvd_payload(payload):
@@ -328,18 +353,34 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
 
     records = []
     spacing = 0.7 if api_key else 6.1
+    req_timeout = max(int(timeout or 25), 45)
     call_count = 0
+    ok_calls = 0
+    had_error = False
+    last_exc = None
 
     def _nvd_get(params):
-        nonlocal call_count
-        if call_count > 0:
-            time.sleep(spacing)
-        call_count += 1
-        resp = s.get(base, params=params, timeout=timeout)
-        if getattr(resp, "status_code", 200) in (400, 404):
-            return None
-        resp.raise_for_status()
-        return resp.json()
+        nonlocal call_count, ok_calls
+        for attempt in range(2):
+            if call_count > 0:
+                time.sleep(spacing)
+            call_count += 1
+            try:
+                resp = s.get(base, params=params, timeout=req_timeout)
+            except requests.RequestException:
+                if attempt == 0:
+                    continue
+                raise
+            code = getattr(resp, "status_code", 200)
+            if code in (429, 503) and attempt == 0:
+                continue
+            if code in (400, 404):
+                ok_calls += 1
+                return None
+            resp.raise_for_status()
+            ok_calls += 1
+            return resp.json()
+        return None
 
     _NVD_KEYWORD_HINTS = {
         "hikvision": "Hikvision",
@@ -360,37 +401,42 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
         probed_prefixes = set()
         keyword_probed = set()
         for vendor_key, prefix, ver in targets[:query_budget]:
-            got_payload = None
-            if ver:
-                cpe_exact = f"{prefix}:{ver}:*:*:*:*:*:*:*"
-                got_payload = _nvd_get({"cpeName": cpe_exact, "resultsPerPage": 100})
-                if got_payload and got_payload.get("vulnerabilities"):
-                    records.extend(_parse_nvd_payload(got_payload))
-                    continue
-            # Fallback to newest page for the prefix once per prefix when exact cpeName is empty/unsupported.
-            matched_prefix = False
-            if prefix not in probed_prefixes:
-                probed_prefixes.add(prefix)
-                head = _nvd_get({"virtualMatchString": prefix, "resultsPerPage": 100})
-                if head:
-                    total = int(head.get("totalResults") or 0)
-                    if total > 100:
-                        tail = _nvd_get({
-                            "virtualMatchString": prefix,
-                            "startIndex": max(0, total - 100),
-                            "resultsPerPage": 100,
-                        })
-                        if tail and tail.get("vulnerabilities"):
-                            records.extend(_parse_nvd_payload(tail))
+            try:
+                got_payload = None
+                if ver:
+                    cpe_exact = f"{prefix}:{ver}:*:*:*:*:*:*:*"
+                    got_payload = _nvd_get({"cpeName": cpe_exact, "resultsPerPage": 100})
+                    if got_payload and got_payload.get("vulnerabilities"):
+                        records.extend(_parse_nvd_payload(got_payload))
+                        continue
+                # Fallback to newest page for the prefix once per prefix when exact cpeName is empty/unsupported.
+                matched_prefix = False
+                if prefix not in probed_prefixes:
+                    probed_prefixes.add(prefix)
+                    head = _nvd_get({"virtualMatchString": prefix, "resultsPerPage": 100})
+                    if head:
+                        total = int(head.get("totalResults") or 0)
+                        if total > 100:
+                            tail = _nvd_get({
+                                "virtualMatchString": prefix,
+                                "startIndex": max(0, total - 100),
+                                "resultsPerPage": 100,
+                            })
+                            if tail and tail.get("vulnerabilities"):
+                                records.extend(_parse_nvd_payload(tail))
+                                matched_prefix = True
+                        if not matched_prefix and head.get("vulnerabilities"):
+                            records.extend(_parse_nvd_payload(head))
                             matched_prefix = True
-                    if not matched_prefix and head.get("vulnerabilities"):
-                        records.extend(_parse_nvd_payload(head))
-                        matched_prefix = True
-            if not matched_prefix and vendor_key in _NVD_KEYWORD_HINTS and vendor_key not in keyword_probed:
-                keyword_probed.add(vendor_key)
-                kw_payload = _nvd_get({"keywordSearch": _NVD_KEYWORD_HINTS[vendor_key], "resultsPerPage": 100})
-                if kw_payload and kw_payload.get("vulnerabilities"):
-                    records.extend(_parse_nvd_payload(kw_payload))
+                if not matched_prefix and vendor_key in _NVD_KEYWORD_HINTS and vendor_key not in keyword_probed:
+                    keyword_probed.add(vendor_key)
+                    kw_payload = _nvd_get({"keywordSearch": _NVD_KEYWORD_HINTS[vendor_key], "resultsPerPage": 100})
+                    if kw_payload and kw_payload.get("vulnerabilities"):
+                        records.extend(_parse_nvd_payload(kw_payload))
+            except requests.RequestException as exc:
+                had_error = True
+                last_exc = exc
+                continue
     else:
         start = now - timedelta(days=7)
         payload = _nvd_get({
@@ -401,7 +447,9 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
         if payload:
             records.extend(_parse_nvd_payload(payload))
 
-    cursor = f"v2:{now.strftime('%Y-%m-%dT%H:%M:%SZ')}:{target_digest}"
+    if ok_calls == 0 and last_exc is not None:
+        raise last_exc
+    cursor = str(last_cursor or "") if had_error else f"v2:{now.strftime('%Y-%m-%dT%H:%M:%SZ')}:{target_digest}"
     return records, cursor
 
 

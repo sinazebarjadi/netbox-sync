@@ -1000,6 +1000,72 @@ def test_cisco_ftd_and_fmc_version_and_aliases():
     )[0] is False
 
 
+def test_nvd_product_priority_and_partial_timeout_resilience(monkeypatch):
+    import requests
+    from netbox_sync.vuln.feeds import _nvd_targets_round_robin
+
+    sw1 = _fake_device(501, "sw1", "Cisco", "C9300", {"cisco_firmware": "17.9.4"})
+    sw2 = _fake_device(502, "sw2", "Cisco", "C9300", {"cisco_firmware": "16.12.9"})
+    ftd = _fake_device(503, "ftd1", "Cisco", "Cisco Secure Firewall 3110 Threat Defense", {"ftd_firmware": "7.6.6"})
+    fmc = _fake_vm(504, "Cisco-FMC", "Other 2.6.x Linux (64-bit)")
+    fmc.custom_fields = {"fmc_firmware": "7.6.6"}
+    fmc.custom_field_data = {"fmc_firmware": "7.6.6"}
+    guest_vm = _fake_vm(505, "ubuntu-vm", "Ubuntu Linux (64-bit)")
+
+    fps = extract_fingerprints(devices=[sw1, sw2, ftd], vms=[fmc, guest_vm])
+    ordered = _nvd_targets_round_robin(fps)
+    # Guest OS VMs come after infrastructure appliances and FTD/FMC sit ahead of duplicate ios_xe versions
+    assert ordered[-1][1] == "cpe:2.3:o:canonical:ubuntu_linux"
+    ftd_idx = next(i for i, t in enumerate(ordered) if "secure_firewall_threat_defense" in t[1])
+    fmc_idx = next(i for i, t in enumerate(ordered) if "secure_firewall_management_center" in t[1])
+    assert ftd_idx < len(ordered) - 1 and fmc_idx < len(ordered) - 1
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, cve_id):
+            self._cve = cve_id
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "totalResults": 1,
+                "vulnerabilities": [{
+                    "cve": {
+                        "id": self._cve,
+                        "descriptions": [{"lang": "en", "value": "test"}],
+                        "configurations": [{
+                            "nodes": [{"cpeMatch": [{"vulnerable": True, "criteria": "cpe:2.3:a:cisco:secure_firewall_threat_defense:7.6.6:*:*:*:*:*:*:*"}]}]
+                        }],
+                    }
+                }],
+            }
+
+    calls = {"n": 0}
+
+    class FakeSess:
+        headers = {}
+
+        def get(self, url, params=None, timeout=45):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise requests.ReadTimeout("simulated read timeout")
+            return FakeResp("CVE-2026-20102")
+
+    monkeypatch.setattr("netbox_sync.vuln.feeds._session", lambda *a, **kw: FakeSess())
+    monkeypatch.setattr("netbox_sync.vuln.feeds.time.sleep", lambda s: None)
+    recs, cursor = fetch_nvd_api(
+        "https://services.nvd.nist.gov/rest/json/cves/2.0",
+        fingerprints=extract_fingerprints(devices=[ftd, sw1]),
+        last_cursor="v2:2026-01-01T00:00:00Z:old",
+        max_queries=2,
+    )
+    assert [r.cve_id for r in recs] == ["CVE-2026-20102"]
+    assert cursor == "v2:2026-01-01T00:00:00Z:old"
+
+
 
 
 
