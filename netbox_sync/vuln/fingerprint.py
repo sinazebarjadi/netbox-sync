@@ -123,13 +123,29 @@ def fingerprint_device(record):
     if "fortiweb" in model_l or cf.get("fortiweb_firmware") or cf.get("fortiweb_enabled"):
         add("fortiweb", "fortinet", "fortiweb", fweb_fw, "cpe:2.3:a:fortinet:fortiweb")
 
-    ftd_fw = cf.get("ftd_firmware") or cf.get("sw_version") or (platform if ("ftd" in model_l or "firepower" in model_l) else "")
-    if "fmc" in model_l or "firepower management" in model_l:
-        add("fmc", "cisco", "firepower_management_center", ftd_fw, "cpe:2.3:a:cisco:firepower_management_center")
-    elif cf.get("ftd_firmware") or cf.get("ftd_enabled") or ("ftd" in model_l or "firepower" in model_l):
-        add("fmc", "cisco", "firepower_threat_defense", ftd_fw, "cpe:2.3:a:cisco:firepower_threat_defense")
+    ftd_fw = cf.get("ftd_firmware") or cf.get("sw_version") or (
+        platform if ("ftd" in model_l or "firepower" in model_l or "threat defense" in model_l) else ""
+    )
+    fmc_fw = cf.get("fmc_firmware") or cf.get("ftd_firmware") or cf.get("sw_version") or (
+        platform if ("fmc" in model_l or "firepower management" in model_l or "management center" in model_l) else ""
+    )
+    if cf.get("fmc_firmware") or "fmc" in model_l or "firepower management" in model_l or "management center" in model_l:
+        add("fmc", "cisco", "secure_firewall_management_center", fmc_fw, "cpe:2.3:a:cisco:secure_firewall_management_center")
+    if cf.get("ftd_firmware") or cf.get("ftd_enabled") or (
+        ("ftd" in model_l or "firepower" in model_l or "threat defense" in model_l)
+        and "fmc" not in model_l and "management center" not in model_l
+    ):
+        add("fmc", "cisco", "secure_firewall_threat_defense", ftd_fw, "cpe:2.3:a:cisco:secure_firewall_threat_defense")
 
-    if cf.get("cisco_firmware") or cf.get("cisco_enabled") or ("cisco" in mfr and "ftd" not in model_l and "fmc" not in model_l and platform):
+    if cf.get("cisco_firmware") or cf.get("cisco_enabled") or (
+        "cisco" in mfr
+        and "ftd" not in model_l
+        and "fmc" not in model_l
+        and "firepower" not in model_l
+        and "threat defense" not in model_l
+        and "management center" not in model_l
+        and platform
+    ):
         fw = str(cf.get("cisco_firmware") or platform or "")
         if "nx" in model_l or "nexus" in model_l or "nx-os" in platform_l:
             prod = "nx-os"
@@ -239,12 +255,50 @@ def fingerprint_vm(record):
     cf = _cf_dict(record)
     platform = _platform_name(record) or str(cf.get("vc_guest_os") or "")
     plat_l = platform.lower()
-    if not plat_l:
-        return []
     obj_id = int(getattr(record, "id", 0) or 0)
     name = str(getattr(record, "name", "") or f"vm-{obj_id}")
     ip = _primary_ip_text(record)
     site = _site_name(record)
+
+    out = []
+    fmc_fw = str(cf.get("fmc_firmware") or "").strip()
+    if fmc_fw:
+        ver = extract_clean_version(fmc_fw)
+        if ver:
+            out.append(DeviceFingerprint(
+                object_type="virtual_machine",
+                object_id=obj_id,
+                device_name=name,
+                device_ip=ip,
+                site_name=site,
+                family="fmc",
+                vendor="cisco",
+                product="secure_firewall_management_center",
+                version=ver,
+                cpe_prefix="cpe:2.3:a:cisco:secure_firewall_management_center",
+                raw_label=fmc_fw[:120],
+            ))
+    ftd_fw = str(cf.get("ftd_firmware") or "").strip()
+    if ftd_fw:
+        ver = extract_clean_version(ftd_fw)
+        if ver:
+            out.append(DeviceFingerprint(
+                object_type="virtual_machine",
+                object_id=obj_id,
+                device_name=name,
+                device_ip=ip,
+                site_name=site,
+                family="fmc",
+                vendor="cisco",
+                product="secure_firewall_threat_defense",
+                version=ver,
+                cpe_prefix="cpe:2.3:a:cisco:secure_firewall_threat_defense",
+                raw_label=ftd_fw[:120],
+            ))
+    if out:
+        return out
+    if not plat_l:
+        return []
 
     rules = (
         ("windows server 2025", "microsoft", "windows_server_2025", "cpe:2.3:o:microsoft:windows_server_2025"),

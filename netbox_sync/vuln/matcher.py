@@ -44,8 +44,28 @@ PRODUCT_ALIASES = {
     "ios_xe": {"ios_xe", "ios"},
     "ios": {"ios", "ios_xe"},
     "nx-os": {"nx-os", "nxos"},
-    "firepower_threat_defense": {"firepower_threat_defense", "ftd"},
-    "firepower_management_center": {"firepower_management_center", "fmc"},
+    "firepower_threat_defense": {
+        "secure_firewall_threat_defense", "secure_firewall_threat_defense_software",
+        "cisco_secure_firewall_threat_defense", "cisco_secure_firewall_threat_defense_(ftd)",
+        "secure_firewall_ftd_software", "firepower_threat_defense",
+        "firepower_threat_defense_software", "ftd",
+    },
+    "secure_firewall_threat_defense": {
+        "secure_firewall_threat_defense", "secure_firewall_threat_defense_software",
+        "cisco_secure_firewall_threat_defense", "cisco_secure_firewall_threat_defense_(ftd)",
+        "secure_firewall_ftd_software", "firepower_threat_defense",
+        "firepower_threat_defense_software", "ftd",
+    },
+    "firepower_management_center": {
+        "secure_firewall_management_center", "secure_firewall_management_center_software",
+        "cisco_secure_firewall_management_center_(fmc)", "secure_firewall_management_center_(fmc)",
+        "firepower_management_center", "firepower_management_center_software", "fmc",
+    },
+    "secure_firewall_management_center": {
+        "secure_firewall_management_center", "secure_firewall_management_center_software",
+        "cisco_secure_firewall_management_center_(fmc)", "secure_firewall_management_center_(fmc)",
+        "firepower_management_center", "firepower_management_center_software", "fmc",
+    },
     "proliant_system_rom": {
         "proliant_system_rom", "proliant_rom", "system_rom", "proliant",
     },

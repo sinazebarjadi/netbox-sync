@@ -350,6 +350,7 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
         "brocade": "Brocade Fabric OS",
         "commscope": "Ruckus ZoneDirector",
         "ui": "Ubiquiti UniFi",
+        "cisco": "Cisco Secure Firewall",
     }
     if delta_params:
         payload = _nvd_get(delta_params)
@@ -439,12 +440,18 @@ def fetch_cisco_psirt(url, *, client_id="", client_secret="", verify_tls=True, p
             score_val = None
         sev = normalize_severity(score_val, adv.get("sir"))
         versions = adv.get("iosRelease") or adv.get("platforms") or []
+        url_l = str(url or DEFAULT_FEED_URLS["cisco_psirt"]).lower()
+        psirt_product = "ios_xe"
+        if "/ftd" in url_l:
+            psirt_product = "secure_firewall_threat_defense"
+        elif "/fmc" in url_l:
+            psirt_product = "secure_firewall_management_center"
         ranges = [
-            {"vendor": "cisco", "product": "ios_xe", "version": str(ver).lower()}
+            {"vendor": "cisco", "product": psirt_product, "version": str(ver).lower()}
             for ver in versions if isinstance(ver, str) and ver.strip()
         ]
         if not ranges:
-            ranges = [{"vendor": "cisco", "product": "ios_xe"}]
+            ranges = [{"vendor": "cisco", "product": psirt_product}]
         for cve_id in cves:
             records.append(AdvisoryRecord(
                 cve_id=cve_id,

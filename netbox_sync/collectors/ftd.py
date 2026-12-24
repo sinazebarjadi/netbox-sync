@@ -145,24 +145,55 @@ def probe_ftd(ip, retries=2, retry_delay=3):
     return None
 
 
+def _parse_fmc_version(payload):
+    """Extract FMC software version and optional hostname from /info/serverversion."""
+    if not isinstance(payload, dict):
+        return None, None
+    items = payload.get("items") or []
+    rec = items[0] if items and isinstance(items[0], dict) else payload
+    version = (rec.get("serverVersion") or rec.get("version") or "").strip() or None
+    hostname = (rec.get("hostname") or "").strip() or None
+    return version, hostname
+
+
+def _collect_fmc_info(sess, ip):
+    """Best-effort fetch of FMC appliance metadata/version for vulnerability tracking."""
+    version, hostname = None, None
+    try:
+        sv = sess.get("/api/fmc_platform/v1/info/serverversion")
+        version, hostname = _parse_fmc_version(sv)
+    except Exception as e:
+        log("WARN", f"  fmc {ip}: serverversion failed: {e}")
+    return {
+        "ip": ip,
+        "version": version,
+        "hostname": hostname,
+        "domain": sess.domain_name,
+    }
+
+
 def ftd_collect(ip):
     """Enumerate all FTD device records managed by the FMC at `ip`.
-    Returns {"ftds": [...], "fmc_domain": name}."""
+    Returns {"ftds": [...], "fmc_domain": name, "fmc_ip": ip, "fmc": {...}}."""
     sess = FMCSession(ip)
-    if not sess.domain_uuid:
-        raise RuntimeError("FMC returned no domain uuid")
-    base = f"/api/fmc_config/v1/domain/{sess.domain_uuid}/devices/devicerecords"
-    ftds = []
-    for rec in sess.get_items(base):
-        did = rec.get("id")
-        if not did:
-            continue
-        try:
-            detail = sess.get(f"{base}/{did}")
-            ftd = _parse_device_detail(detail)
-            if ftd["name"] or ftd["serial"]:
-                ftds.append(ftd)
-        except Exception as e:
-            log("WARN", f"  ftd {ip}: device {did} detail failed: {e}")
-    log("INFO", f"  ftd {ip}: {len(ftds)} FTDs via FMC ({sess.domain_name})")
-    return {"ftds": ftds, "fmc_domain": sess.domain_name, "fmc_ip": ip}
+    try:
+        if not sess.domain_uuid:
+            raise RuntimeError("FMC returned no domain uuid")
+        fmc_info = _collect_fmc_info(sess, ip)
+        base = f"/api/fmc_config/v1/domain/{sess.domain_uuid}/devices/devicerecords"
+        ftds = []
+        for rec in sess.get_items(base):
+            did = rec.get("id")
+            if not did:
+                continue
+            try:
+                detail = sess.get(f"{base}/{did}")
+                ftd = _parse_device_detail(detail)
+                if ftd["name"] or ftd["serial"]:
+                    ftds.append(ftd)
+            except Exception as e:
+                log("WARN", f"  ftd {ip}: device {did} detail failed: {e}")
+        log("INFO", f"  ftd {ip}: {len(ftds)} FTDs via FMC ({sess.domain_name})")
+        return {"ftds": ftds, "fmc_domain": sess.domain_name, "fmc_ip": ip, "fmc": fmc_info}
+    finally:
+        sess.close()

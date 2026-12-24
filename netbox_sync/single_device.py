@@ -26,7 +26,7 @@ from netbox_sync.ipam import (
 from netbox_sync.netbox import (
     ensure_ap_device, ensure_cisco_device, ensure_custom_fields,
     ensure_dahua_device, ensure_fortigate_device, ensure_fortiweb_device,
-    ensure_ftd_device, ensure_hikvision_device, ensure_mikrotik_device, ensure_primary_ip,
+    ensure_ftd_device, ensure_fmc_record, ensure_hikvision_device, ensure_mikrotik_device, ensure_primary_ip,
     ensure_ruckus_device, ensure_san_switch_device, ensure_server_device,
     ensure_storage_device, ensure_unifi_console, ensure_unv_device,
     get_netbox, mark_ap_offline, sync_inventory,
@@ -217,6 +217,10 @@ def sync_single_device(ip, family=None, reporter=None):
             data = collect_fn(collect_host)
 
             if fam == "ftd":
+                try:
+                    ensure_fmc_record(ip, data.get("fmc"))
+                except Exception as e:
+                    log("WARN", f"  FMC {ip} version update failed: {e}")
                 synced = 0
                 for ftd in data["ftds"]:
                     mgmt_ip = ftd.get("mgmt_ip")

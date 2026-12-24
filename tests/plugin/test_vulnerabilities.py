@@ -562,7 +562,7 @@ def test_extended_fingerprints_and_mikrotik_collector(monkeypatch):
     assert by_name["cam-gate-01"].vendor == "hikvision" and by_name["cam-gate-01"].version == "5.7.15"
     assert by_name["ap-lobby-01"].vendor == "ui" and by_name["ap-lobby-01"].version == "6.6.73"
     assert by_name["rtr-branch-01"].vendor == "mikrotik" and by_name["rtr-branch-01"].version == "7.15.3"
-    assert by_name["ftd-edge-01"].product == "firepower_threat_defense" and by_name["ftd-edge-01"].version == "7.4.1"
+    assert by_name["ftd-edge-01"].product == "secure_firewall_threat_defense" and by_name["ftd-edge-01"].version == "7.4.1"
     assert by_name["waf-edge-01"].product == "fortiweb" and by_name["waf-edge-01"].version == "7.2.12"
     assert by_name["win25-app"].product == "windows_server_2025" and by_name["win25-app"].version == "2025"
     assert by_name["rocky-db"].vendor == "rocky"
@@ -950,6 +950,54 @@ def test_unifi_ap_and_controller_product_aliases():
     assert correlate_advisory([{"vendor": "ubiquiti_networks", "product": "unifi_ap_ac_lite_firmware", "version_end_including": "5.2.7"}], ap_fp) == (True, "version_range")
     assert correlate_advisory([{"vendor": "ui", "product": "u6-lr_firmware", "version_end_excluding": "6.6.65"}], ap_fp) == (True, "version_range")
     assert correlate_advisory([{"vendor": "ui", "product": "unifi_os", "version_end_excluding": "8.0.0"}], c_fp)[0] is False
+
+
+def test_cisco_ftd_and_fmc_version_and_aliases():
+    from netbox_sync.collectors.ftd import _parse_fmc_version
+
+    ver, host = _parse_fmc_version({"items": [{"serverVersion": "7.6.0 (build 1749)", "hostname": "Cisco-FMC"}]})
+    assert ver == "7.6.0 (build 1749)" and host == "Cisco-FMC"
+
+    ftd_dev = _fake_device(
+        401,
+        "Afra-FTD-01",
+        "Cisco",
+        "Cisco Secure Firewall 3110 Threat Defense",
+        {"ftd_ip": "192.168.19.2", "ftd_firmware": "7.6.6"},
+    )
+    fmc_vm = _fake_vm(402, "Cisco-FMC", "Other 2.6.x Linux (64-bit)")
+    fmc_vm.custom_fields = {"fmc_firmware": ver}
+    fmc_vm.custom_field_data = {"fmc_firmware": ver}
+
+    fps = extract_fingerprints(devices=[ftd_dev], vms=[fmc_vm])
+    by_name = {fp.device_name: fp for fp in fps}
+    assert by_name["Afra-FTD-01"].product == "secure_firewall_threat_defense"
+    assert by_name["Afra-FTD-01"].cpe_prefix == "cpe:2.3:a:cisco:secure_firewall_threat_defense"
+    assert by_name["Afra-FTD-01"].version == "7.6.6"
+    assert by_name["Cisco-FMC"].product == "secure_firewall_management_center"
+    assert by_name["Cisco-FMC"].cpe_prefix == "cpe:2.3:a:cisco:secure_firewall_management_center"
+    assert by_name["Cisco-FMC"].version == "7.6.0"
+
+    assert correlate_advisory(
+        [{"vendor": "cisco", "product": "cisco_secure_firewall_threat_defense_(ftd)", "version_end_excluding": "7.6.7"}],
+        by_name["Afra-FTD-01"],
+    ) == (True, "version_range")
+    assert correlate_advisory(
+        [{"vendor": "cisco", "product": "firepower_threat_defense", "version_end_excluding": "7.6.7"}],
+        by_name["Afra-FTD-01"],
+    ) == (True, "version_range")
+    assert correlate_advisory(
+        [{"vendor": "cisco", "product": "cisco_secure_firewall_management_center_(fmc)", "version": "7.6.0"}],
+        by_name["Cisco-FMC"],
+    ) == (True, "exact_cpe")
+    assert correlate_advisory(
+        [{"vendor": "cisco", "product": "firepower_management_center", "version_end_excluding": "7.6.1"}],
+        by_name["Cisco-FMC"],
+    ) == (True, "version_range")
+    assert correlate_advisory(
+        [{"vendor": "cisco", "product": "adaptive_security_appliance_software", "version_end_excluding": "9.10"}],
+        by_name["Afra-FTD-01"],
+    )[0] is False
 
 
 

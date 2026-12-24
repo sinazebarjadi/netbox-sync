@@ -951,10 +951,9 @@ def ensure_ftd_device(ftd, fmc_ip=None):
         name=name, serial=serial,
         site_ip=mgmt_ip, site_host=ftd.get("name") or "",
         adopt_any_role=True,
-        # AE may hold the same FTD under a different serial (module/supervisor
-        # vs the FMC's chassis serial) — adopt by name+site so the record is
-        # reconciled instead of duplicated.
-        name_any_role=True, name_exclude_cf="ftd_ip",
+        # AE or HA failovers may hold the same FTD under a different serial —
+        # adopt/reconcile by name+site so the record is never duplicated.
+        name_any_role=True,
         default_model="Cisco FTD",
         cf={"ftd_ip": mgmt_ip, "ftd_enabled": True,
             "ftd_model": ftd.get("model"),
@@ -963,6 +962,89 @@ def ensure_ftd_device(ftd, fmc_ip=None):
             "ftd_mode": ftd.get("mode"),
             "ftd_group": ftd.get("group"),
             "ftd_fmc": fmc_ip})
+
+
+def _ensure_fmc_custom_field(api):
+    extras = getattr(api, "extras", None)
+    cf_ep = getattr(extras, "custom_fields", None) if extras is not None else None
+    if cf_ep is None:
+        return
+    try:
+        existing = cf_ep.get(name="fmc_firmware")
+        if existing is None:
+            cf_ep.create({
+                "name": "fmc_firmware",
+                "label": "FMC software version",
+                "type": "text",
+                "object_types": ["dcim.device", "virtualization.virtualmachine"],
+                "ui_visible": "if-set",
+                "description": "netbox-sync: managed field",
+            })
+        else:
+            otypes = list(getattr(existing, "object_types", None) or [])
+            if otypes and ("dcim.device" not in otypes or "virtualization.virtualmachine" not in otypes):
+                merged = sorted(set(otypes) | {"dcim.device", "virtualization.virtualmachine"})
+                cf_ep.update([{"id": existing.id, "object_types": merged}])
+    except Exception as e:
+        log("WARN", f"  fmc_firmware custom field check failed: {e}")
+
+
+def ensure_fmc_record(fmc_ip, fmc_info):
+    """Persist collected FMC software version onto its existing VM or Device."""
+    version = str((fmc_info or {}).get("version") or "").strip()
+    if not version:
+        return None
+    bare_ip = str(fmc_ip or "").split("/")[0].strip()
+    api = get_netbox()
+    _ensure_fmc_custom_field(api)
+    ipam_ep = getattr(getattr(api, "ipam", None), "ip_addresses", None)
+    vm_ep = getattr(getattr(api, "virtualization", None), "virtual_machines", None)
+
+    vm_obj = None
+    dev_obj = None
+    if ipam_ep is not None and bare_ip:
+        candidates = list(ipam_ep.filter(address=bare_ip)) or list(ipam_ep.filter(address=f"{bare_ip}/32"))
+        for ip_rec in candidates:
+            atype = str(getattr(ip_rec, "assigned_object_type", "") or "").lower()
+            ao = getattr(ip_rec, "assigned_object", None)
+            if ("vminterface" in atype or hasattr(ao, "virtual_machine")) and ao is not None:
+                vm_ref = getattr(ao, "virtual_machine", None)
+                vm_id = getattr(vm_ref, "id", None) if vm_ref is not None else getattr(ao, "virtual_machine_id", None)
+                if vm_id and vm_ep is not None:
+                    vm_obj = vm_ep.get(id=vm_id)
+                    break
+            elif ("dcim.interface" in atype or hasattr(ao, "device")) and ao is not None:
+                dev_ref = getattr(ao, "device", None)
+                dev_id = getattr(dev_ref, "id", None) if dev_ref is not None else getattr(ao, "device_id", None)
+                if dev_id:
+                    dev_obj = api.dcim.devices.get(id=dev_id)
+
+    if vm_obj is not None and vm_ep is not None:
+        vm_ep.update([{"id": vm_obj.id, "custom_fields": {"fmc_firmware": version}}])
+        log("INFO", f"  FMC VM updated: {vm_obj.name} (id={vm_obj.id}, version={version})")
+        return ("vm", vm_obj.id)
+
+    if dev_obj is not None:
+        _device_endpoint(api).update([{"id": dev_obj.id, "custom_fields": {"fmc_firmware": version}}], current=dev_obj)
+        log("INFO", f"  FMC device updated: {dev_obj.name} (id={dev_obj.id}, version={version})")
+        return ("device", dev_obj.id)
+
+    from netbox_sync.config import FTD_ROLE
+    hostname = str((fmc_info or {}).get("hostname") or "").strip()
+    name = (hostname or f"fmc-{bare_ip.replace('.', '-')}")[:64]
+    dev_id = _ensure_device(
+        probe={"model": "Cisco Secure Firewall Management Center", "ip": bare_ip, "hostname": name},
+        manufacturer="Cisco",
+        role_name=FTD_ROLE, role_color="009688",
+        prefix="fmc", log_label="FMC",
+        name=name, serial="",
+        site_ip=bare_ip, site_host=hostname or name,
+        adopt_any_role=True, name_any_role=True,
+        default_model="Cisco Secure Firewall Management Center",
+        cf={"fmc_firmware": version, "ftd_fmc": bare_ip},
+    )
+    ensure_primary_ip(dev_id, bare_ip, name)
+    return ("device", dev_id)
 
 
 def mark_ftd_offline(dev_id, dev_name):

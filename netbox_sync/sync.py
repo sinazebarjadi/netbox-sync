@@ -65,6 +65,7 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 ensure_storage_device, ensure_san_switch_device,
                                 ensure_cisco_device, ensure_fortigate_device,
                                 ensure_fortiweb_device, ensure_ftd_device,
+                                ensure_fmc_record,
                                 ensure_mikrotik_device,
                                 ensure_ruckus_device, ensure_ap_device,
                                 ensure_hikvision_device, ensure_camera_device,
@@ -1054,6 +1055,11 @@ def run_sync():
             record_processing_failure("ftds", fmc_ip, classify_error(e))
             continue
 
+        try:
+            ensure_fmc_record(fmc_ip, data.get("fmc"))
+        except Exception as e:
+            log("WARN", f"  FMC {fmc_ip} version update failed: {e}")
+
         for ftd in data["ftds"]:
             mgmt_ip = ftd.get("mgmt_ip")
             try:
@@ -1694,7 +1700,7 @@ def _offline_sweep(api, enabled, cf_field, ip_field, live_ips, mark_fn, label,
     family = {
         "Server": "servers", "Storage": "storage", "SAN switch": "san_switches",
         "Cisco switch": "cisco_switches", "FortiGate": "fortigates",
-        "FortiWeb": "fortiwebs", "FTD": "ftds", "UniFi": "unifi",
+        "FortiWeb": "fortiwebs", "FTD": "ftds", "Cisco FTDs": "ftds", "UniFi": "unifi",
         "Hikvision NVRs": "hikvision_nvrs", "Dahua NVRs": "dahua_nvrs",
         "Uniview NVRs": "unv_nvrs",
     }.get(label)
