@@ -1274,6 +1274,36 @@ def test_nvr_and_camera_separation_and_prefixed_bounds():
     ) == (False, "")
 
 
+def test_ruckus_build_unifi_inc_and_hpe_ilo_gen_matching():
+    zd_vuln = _fake_device(911, "Ruckus-Controller_01", "Ruckus", "ZD1200", {"wlc_firmware": "10.5.1.0 build 276"})
+    zd_fixed = _fake_device(912, "Ruckus-Controller_02", "Ruckus", "ZD1200", {"wlc_firmware": "10.5.1.0 build 279"})
+    zd_ap = _fake_device(913, "Ruckus-AP-01", "Ruckus", "R550", {"wap_firmware": "10.5.1.0 build 276"})
+    unifi_ctrl = _fake_device(914, "unifi-ctrl", "Ubiquiti", "UniFi OS Console", {"unifi_version": "10.3.1"})
+    ilo5 = _fake_device(915, "Afra-Host-04", "HPE", "HPE DL380 G10", {"redfish_ilo_firmware": "iLO 5 v3.21"})
+    ilo4 = _fake_device(916, "Afra-Host-01", "HPE", "HPE DL380 G9", {"redfish_ilo_firmware": "iLO 4 v2.82"})
+
+    fps = {fp.device_name: fp for fp in extract_fingerprints([zd_vuln, zd_fixed, zd_ap, unifi_ctrl, ilo5, ilo4])}
+    assert fps["Ruckus-Controller_01"].version == "10.5.1.0.276"
+    assert fps["Ruckus-Controller_02"].version == "10.5.1.0.279"
+
+    zd_cve = [{"vendor": "ruckuswireless", "product": "ruckus_zonedirector", "version_end_excluding": "10.5.1.0.279"}]
+    assert correlate_advisory(zd_cve, fps["Ruckus-Controller_01"]) == (True, "version_range")
+    assert correlate_advisory(zd_cve, fps["Ruckus-Controller_02"]) == (False, "")
+    assert correlate_advisory(zd_cve, fps["Ruckus-AP-01"]) == (False, "")
+
+    unifi_cve = [{"vendor": "ubiquiti_inc", "product": "unifi_network_application", "version_end_excluding": "10.4.57"}]
+    assert correlate_advisory(unifi_cve, fps["unifi-ctrl"]) == (True, "version_range")
+
+    cve_155706 = [
+        {"vendor": "hewlett_packard_enterprise_(hpe)", "product": "hpe_integrated_lights-out", "version_start_including": "ilo 7 1.19.00", "version_end_including": "1.25.02"},
+        {"vendor": "hewlett_packard_enterprise_(hpe)", "product": "hpe_integrated_lights-out", "version_start_including": "ilo 6 1.10", "version_end_including": "1.79"},
+        {"vendor": "hewlett_packard_enterprise_(hpe)", "product": "hpe_integrated_lights-out", "version_start_including": "ilo 5 1.35", "version_end_including": "3.22"},
+    ]
+    assert correlate_advisory(cve_155706, fps["Afra-Host-04"]) == (True, "version_range")
+    assert correlate_advisory(cve_155706, fps["Afra-Host-01"]) == (False, "")
+
+
+
 
 
 

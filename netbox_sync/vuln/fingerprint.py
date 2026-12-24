@@ -212,7 +212,12 @@ def fingerprint_device(record):
         )
 
     if cf.get("wlc_firmware") or cf.get("wlc_enabled"):
-        add("ruckus", "commscope", "zonedirector", cf.get("wlc_firmware") or platform, "cpe:2.3:o:commscope:zonedirector")
+        raw_wlc = str(cf.get("wlc_firmware") or platform or "")
+        wlc_build = re.search(r"(\d+(?:\.\d+)+)\s+build\s+(\d+)", raw_wlc, re.IGNORECASE)
+        if wlc_build:
+            add("ruckus", "commscope", "zonedirector", f"{wlc_build.group(1)}.{wlc_build.group(2)}", "cpe:2.3:o:commscope:zonedirector", precleaned=True)
+        else:
+            add("ruckus", "commscope", "zonedirector", raw_wlc, "cpe:2.3:o:commscope:zonedirector")
 
     if cf.get("unifi_version") or cf.get("unifi_enabled"):
         add("unifi", "ui", "unifi_network_application", cf.get("unifi_version") or platform, "cpe:2.3:a:ui:unifi_network_application")
@@ -221,7 +226,12 @@ def fingerprint_device(record):
         if "ubiquiti" in mfr or "unifi" in model_l or "u7" in model_l or "uap" in model_l:
             add("unifi", "ui", "unifi_ap_firmware", cf.get("wap_firmware"), "cpe:2.3:o:ui:unifi_access_point_firmware")
         else:
-            add("ruckus", "commscope", "ruckus_ap_firmware", cf.get("wap_firmware"), "cpe:2.3:o:commscope:zonedirector")
+            raw_wap = str(cf.get("wap_firmware") or "")
+            wap_build = re.search(r"(\d+(?:\.\d+)+)\s+build\s+(\d+)", raw_wap, re.IGNORECASE)
+            if wap_build:
+                add("ruckus", "commscope", "ruckus_ap_firmware", f"{wap_build.group(1)}.{wap_build.group(2)}", "cpe:2.3:o:commscope:ruckus_ap_firmware", precleaned=True)
+            else:
+                add("ruckus", "commscope", "ruckus_ap_firmware", raw_wap, "cpe:2.3:o:commscope:ruckus_ap_firmware")
 
     nvr_or_cam_fw = cf.get("nvr_firmware") or cf.get("cam_firmware")
     if nvr_or_cam_fw:

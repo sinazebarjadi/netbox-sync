@@ -7,13 +7,13 @@ _PART_SPLIT_RE = re.compile(r"(\d+|[a-zA-Z]+)")
 VENDOR_ALIASES = {
     "fortinet": {"fortinet"},
     "cisco": {"cisco"},
-    "hpe": {"hpe", "hp", "hewlett_packard_enterprise", "hewlett-packard", "hewlett_packer_enterprise_(hpe)"},
+    "hpe": {"hpe", "hp", "hewlett_packard_enterprise", "hewlett-packard", "hewlett_packard_enterprise_(hpe)"},
     "hp": {"hp", "hpe", "hewlett_packard_enterprise", "hewlett-packard"},
     "dell": {"dell", "dell_emc"},
     "vmware": {"vmware", "broadcom"},
     "brocade": {"brocade", "broadcom", "brocade_communications_systems,_inc."},
     "broadcom": {"broadcom", "brocade", "vmware", "brocade_communications_systems,_inc."},
-    "ui": {"ui", "ubiquiti", "ubiquiti_networks"},
+    "ui": {"ui", "ubiquiti", "ubiquiti_networks", "ubiquiti_inc", "ubiquiti_inc.", "ubnt"},
     "commscope": {"commscope", "ruckus", "ruckuswireless"},
     "hikvision": {"hikvision"},
     "dahua": {"dahua", "dahuasecurity"},
@@ -71,18 +71,23 @@ PRODUCT_ALIASES = {
     },
     "integrated_lights-out_3_firmware": {
         "integrated_lights-out_3_firmware", "integrated_lights-out_3", "ilo_3",
+        "hpe_integrated_lights-out", "integrated_lights-out",
     },
     "integrated_lights-out_4_firmware": {
         "integrated_lights-out_4_firmware", "integrated_lights-out_4", "ilo_4",
+        "hpe_integrated_lights-out", "integrated_lights-out",
     },
     "integrated_lights-out_5_firmware": {
         "integrated_lights-out_5_firmware", "integrated_lights-out_5", "ilo_5",
+        "hpe_integrated_lights-out", "integrated_lights-out",
     },
     "integrated_lights-out_6_firmware": {
         "integrated_lights-out_6_firmware", "integrated_lights-out_6", "ilo_6",
+        "hpe_integrated_lights-out", "integrated_lights-out",
     },
     "integrated_lights-out_7_firmware": {
         "integrated_lights-out_7_firmware", "integrated_lights-out_7", "ilo_7",
+        "hpe_integrated_lights-out", "integrated_lights-out",
     },
     "poweredge_bios": {"poweredge_bios"},
     "idrac": {"idrac", "integrated_dell_remote_access_controller", "idrac9", "idrac8"},
@@ -110,8 +115,8 @@ PRODUCT_ALIASES = {
     },
     "fabric_operating_system": {"fabric_operating_system", "fabric_os", "brocade_fabric_os"},
     "fabric_os": {"fabric_operating_system", "fabric_os", "brocade_fabric_os"},
-    "zonedirector": {"zonedirector", "ruckus_zonedirector", "ruckus_ap_firmware", "smartzone"},
-    "ruckus_ap_firmware": {"ruckus_ap_firmware", "zonedirector", "smartzone"},
+    "zonedirector": {"zonedirector", "ruckus_zonedirector"},
+    "ruckus_ap_firmware": {"ruckus_ap_firmware"},
     "unifi_network_application": {
         "unifi_network_application", "unifi_network_controller",
         "unifi_controller", "unifi_controller_firmware", "unifi",
@@ -173,6 +178,8 @@ def compare_versions(left, right):
 
 _CISCO_IOS_TRAIN_RE = re.compile(r"^\d+\.\d+(?:\\?\(\d+[a-z]*\\?\))([a-z]+)", re.IGNORECASE)
 _MSA_TRAIN_RE = re.compile(r"^([a-z]{2})\d{3}", re.IGNORECASE)
+_ILO_PRODUCT_GEN_RE = re.compile(r"^integrated_lights-out_([3-7])_firmware$", re.IGNORECASE)
+_ILO_BOUND_GEN_RE = re.compile(r"^ilo\s*([3-7])\s+v?(.+)$", re.IGNORECASE)
 
 
 def _cisco_ios_train(version_str):
@@ -207,7 +214,7 @@ def _match_vendor_product(affected, fp):
     if len(fp.product) >= 6 and fp.product in adv_product:
         return True
     model_name = getattr(fp, "model_name", "") or ""
-    if model_name and fp.vendor in ("hikvision", "dahua", "uniview"):
+    if model_name and fp.vendor in ("hikvision", "dahua", "uniview", "commscope"):
         model_slug = re.sub(r"[^a-z0-9]+", "", model_name.lower())
         adv_base = adv_product.removesuffix("_firmware").replace("\\", "")
         adv_slug = re.sub(r"[^a-z0-9]+", "", adv_base)
@@ -228,6 +235,8 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
     fp_train = _cisco_ios_train(fp.version) if is_cisco_ios else ""
     is_msa = fp.vendor == "hpe" and "msa" in fp.product
     fp_msa_train = _msa_train(fp.version) if is_msa else ""
+    ilo_gen_m = _ILO_PRODUCT_GEN_RE.match(fp.product) if fp.vendor == "hpe" else None
+    fp_ilo_gen = ilo_gen_m.group(1) if ilo_gen_m else ""
 
     for entry in advisory_ranges or ():
         if not isinstance(entry, dict) or not _match_vendor_product(entry, fp):
@@ -237,6 +246,22 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
         v_start_exc = str(entry.get("version_start_excluding") or "").strip()
         v_end_inc = str(entry.get("version_end_including") or "").strip()
         v_end_exc = str(entry.get("version_end_excluding") or "").strip()
+        if fp_ilo_gen:
+            adv_prod = str(entry.get("product") or "").strip().lower()
+            entry_gens = set()
+            cleaned = []
+            for b in (exact_ver, v_start_inc, v_start_exc, v_end_inc, v_end_exc):
+                gm = _ILO_BOUND_GEN_RE.match(b)
+                if gm:
+                    entry_gens.add(gm.group(1))
+                    cleaned.append(gm.group(2).strip())
+                else:
+                    cleaned.append(b)
+            if entry_gens and fp_ilo_gen not in entry_gens:
+                continue
+            if adv_prod in ("hpe_integrated_lights-out", "integrated_lights-out") and fp_ilo_gen not in entry_gens:
+                continue
+            exact_ver, v_start_inc, v_start_exc, v_end_inc, v_end_exc = cleaned
         has_start = bool(v_start_inc or v_start_exc)
         has_end = bool(v_end_inc or v_end_exc)
         has_bounds = has_start or has_end
