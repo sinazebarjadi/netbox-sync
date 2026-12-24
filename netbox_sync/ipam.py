@@ -249,16 +249,19 @@ def _prefix_site_id(p):
 
 def ensure_prefix(prefix_str, site_id, vlan_id, hostname, iface_name,
                   status="active"):
-    """Get-or-create a prefix in IPAM. Marker-owned records are refreshed
-    (scope/vlan/description); manual records are reused untouched. Parents
-    use status='container', discovered prefixes 'active'."""
+    """Get-or-create a site-scoped prefix in IPAM. Marker-owned records at the
+    same site (or legacy unscoped records) are refreshed; prefixes belonging to
+    other sites are never overwritten or stolen."""
     api = netbox.get_netbox()
     payload = {"status": status,
                "description": f"{IPAM_PREFIX_MARKER}{hostname} {iface_name}",
                **_prefix_scope_kwargs(site_id)}
     if vlan_id:
         payload["vlan"] = vlan_id
-    existing = api.ipam.prefixes.get(prefix=prefix_str)
+    cands = list(api.ipam.prefixes.filter(prefix=prefix_str))
+    existing = next((p for p in cands if _prefix_site_id(p) == site_id), None)
+    if existing is None:
+        existing = next((p for p in cands if _prefix_site_id(p) is None), None)
     if existing:
         if (getattr(existing, "description", None) or "").startswith("netbox-sync:"):
             try:
@@ -275,7 +278,11 @@ def ensure_prefix(prefix_str, site_id, vlan_id, hostname, iface_name,
     try:
         return api.ipam.prefixes.create({"prefix": prefix_str, **payload}).id
     except Exception as exc:
-        if "scope" in str(exc) or "site" in str(exc):
+        msg = str(exc)
+        if "Duplicate" in msg or "already exists" in msg:
+            log("WARN", f"  prefix {prefix_str} (site {site_id}) skipped — {msg}")
+            return None
+        if "scope" in msg or "site" in msg:
             legacy = {k: v for k, v in payload.items()
                       if k not in ("scope_type", "scope_id")}
             legacy["site"] = site_id
@@ -333,10 +340,21 @@ def _containing_prefix(ip):
     return best
 
 
+def _ip_device_id(ip_rec):
+    ao = getattr(ip_rec, "assigned_object", None)
+    if ao is not None:
+        dev = getattr(ao, "device", None)
+        if dev is not None:
+            return getattr(dev, "id", dev)
+        return getattr(ao, "device_id", None)
+    return None
+
+
 def ensure_host_ip(dev_id, address, iface_name, hostname, iface_label):
     """Create/update a host address and assign it to the named interface
     (NetBox requires assignment for primary IPs; description only touches
-    marked-or-created records — manual IPs keep theirs)."""
+    marked-or-created records — manual IPs keep theirs). Never steals an IP
+    already assigned to a different device."""
     api = netbox.get_netbox()
     bare = address.split("/")[0]
     iface = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
@@ -345,20 +363,30 @@ def ensure_host_ip(dev_id, address, iface_name, hostname, iface_label):
                     f"on device id={dev_id} — skipped")
         return None
     desc = f"{IPAM_HOST_MARKER}{hostname} {iface_label}"
-    existing = list(api.ipam.ip_addresses.filter(address=bare))
-    if existing:
-        ip_id = existing[0].id
+    cands = list(api.ipam.ip_addresses.filter(address=bare))
+    target = next((c for c in cands if getattr(c, "assigned_object_id", None) == iface.id), None)
+    if target is None:
+        target = next((c for c in cands if _ip_device_id(c) == dev_id
+                       or (_ip_device_id(c) is None and getattr(c, "assigned_object_id", None) is None)), None)
+    if target is not None:
+        ip_id = target.id
         upd = {"id": ip_id,
                "assigned_object_type": "dcim.interface",
                "assigned_object_id": iface.id}
-        if (getattr(existing[0], "description", None) or "").startswith("netbox-sync:"):
+        if (getattr(target, "description", None) or "").startswith("netbox-sync:"):
             upd["description"] = desc
         api.ipam.ip_addresses.update([upd])
         return ip_id
-    return api.ipam.ip_addresses.create({
-        "address": address, "status": "active", "description": desc,
-        "assigned_object_type": "dcim.interface",
-        "assigned_object_id": iface.id}).id
+    try:
+        return api.ipam.ip_addresses.create({
+            "address": address, "status": "active", "description": desc,
+            "assigned_object_type": "dcim.interface",
+            "assigned_object_id": iface.id}).id
+    except Exception as exc:
+        if "Duplicate" in str(exc) or "already exists" in str(exc):
+            log("WARN", f"  host IP {address} (device {dev_id}) skipped — {exc}")
+            return None
+        raise
 
 
 def sweep_stale_prefixes(site_id, seen_prefixes):

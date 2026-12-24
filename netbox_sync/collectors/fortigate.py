@@ -459,9 +459,46 @@ def resolve_fortigate_vlans(site_vlan_index, vlans, get_mac, mac_lookup):
                 missing.append(v)
     return vid_map, missing
 
+
+def resolve_fortigate_port_vlans(site_vlan_index, vlans, get_mac, mac_lookup,
+                                 *, preferred_group_ids=None):
+    """Resolve each FortiGate VLAN subinterface by interface name so subinterfaces
+    reusing the same 802.1Q VID on different physical parent trunks never collapse
+    into one NetBox VLAN.
+
+    `preferred_group_ids` restricts multi-group matches to active switch groups at
+    the site when present, preventing WLC/stale fallback groups from causing false
+    ambiguity. `get_mac` accepts the subinterface name (e.g. 'FingerPrint').
+    """
+    from collections import Counter
+    vid_counts = Counter(v["vid"] for v in vlans)
+    iface_vid_map = {}
+    missing = []
+    for v in vlans:
+        vid = v["vid"]
+        iface_name = v.get("name") or f"VLAN{vid:04d}"
+        matches = list(site_vlan_index.get(vid, []))
+        if preferred_group_ids:
+            pref = [m for m in matches if m[0] in preferred_group_ids]
+            if pref:
+                matches = pref
+        if vid_counts[vid] == 1 and len(matches) == 1:
+            iface_vid_map[iface_name] = matches[0][1]
+        elif not matches:
+            missing.append(v)
+        else:
+            mac = get_mac(iface_name) if get_mac else None
+            gid = mac_lookup(vid, mac) if mac else None
+            if gid and any(g == gid for g, _ in matches):
+                iface_vid_map[iface_name] = next(vlan_id for g, vlan_id in matches if g == gid)
+            else:
+                missing.append(v)
+    return iface_vid_map, missing
+
+
 # ── interfaces ───────────────────────────────────────────────────────────────
 
-def sync_fortigate_interfaces(dev_id, ports, vid_map):
+def sync_fortigate_interfaces(dev_id, ports, vid_map, *, port_vid_map=None):
     """Two-pass bulk sync: LAG interfaces first (children must exist before
     they are referenced), then physical ports (with `lag` links) and VLAN
     subinterfaces (with `parent` links)."""
@@ -520,9 +557,10 @@ def sync_fortigate_interfaces(dev_id, ports, vid_map):
             parent_id = name_to_id.get(p.get("parent") or "")
             if parent_id:
                 payload["parent"] = parent_id
-            if p["vlanid"] in vid_map:
+            resolved_vid = (port_vid_map or {}).get(name) or vid_map.get(p["vlanid"])
+            if resolved_vid:
                 payload["mode"] = "tagged"
-                payload["untagged_vlan"] = vid_map[p["vlanid"]]
+                payload["untagged_vlan"] = resolved_vid
         else:
             payload = {"device": dev_id, "name": name,
                        "type": _fg_interface_type(p.get("speed_mbps")),

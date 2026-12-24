@@ -2104,6 +2104,131 @@ def test_sweep_stale_groups_migration(monkeypatch):
     assert set(api.ipam.vlan_groups.deleted_ids) == {2, 4}
 
 
+def test_assign_component_keys_separates_same_site_vtp_islands():
+    import netbox_sync.collectors.cisco as cisco
+    components = [
+        {"r4-core-lan-sw", "f10-sw"},
+        {"r4-core-cctv-sw"},
+        {"mollasadra-core-sw"},
+    ]
+    vtp_by_name = {
+        "r4-core-lan-sw": "snapp",
+        "f10-sw": "snapp",
+        "r4-core-cctv-sw": "snapp",
+        "mollasadra-core-sw": "snapp",
+    }
+    site_by_name = {
+        "r4-core-lan-sw": 1,
+        "f10-sw": 1,
+        "r4-core-cctv-sw": 1,
+        "mollasadra-core-sw": 8,
+    }
+    keys = cisco._assign_component_keys(components, vtp_by_name, site_by_name)
+    assert keys["r4-core-lan-sw"] == "snapp"
+    assert keys["f10-sw"] == "snapp"
+    assert keys["r4-core-cctv-sw"] == "snapp:r4-core-cctv-sw"
+    assert keys["mollasadra-core-sw"] == "snapp"
+
+
+def test_resolve_fortigate_port_vlans_prefers_active_switches_and_isolates_duplicates(monkeypatch):
+    import netbox_sync.collectors.fortigate as fg
+    # site_index has UniFi(6), active switch(26), and old FortiGate fallback(35) for vid=7,
+    # and active switch(1) for vid=60
+    site_index = {
+        7: [(6, 107), (26, 207), (35, 307)],
+        60: [(1, 20)],
+    }
+    vlans = [
+        {"vid": 7, "name": "Client", "parent": "Core SW", "status": "active"},
+        {"vid": 60, "name": "VLAN-60", "parent": "CCTV-Core SW", "status": "active"},
+        {"vid": 60, "name": "FingerPrint", "parent": "Core Switch", "status": "active"},
+    ]
+    # VLAN-60 learns MAC on switch group 1 -> reuses VLAN 20; FingerPrint learns none -> missing
+    get_mac = lambda iface: "aa:bb:cc:dd:ee:01" if iface == "VLAN-60" else "aa:bb:cc:dd:ee:02"
+    lookup = lambda vid, mac: 1 if (vid == 60 and mac == "aa:bb:cc:dd:ee:01") else None
+
+    iface_map, missing = fg.resolve_fortigate_port_vlans(
+        site_index, vlans, get_mac, lookup, preferred_group_ids={1, 26})
+    assert iface_map["Client"] == 207
+    assert iface_map["VLAN-60"] == 20
+    assert [m["name"] for m in missing] == ["FingerPrint"]
+
+    # sync_fortigate_interfaces uses port_vid_map per interface name
+    ifaces = FakeEndpoint([
+        FakeRecord(1, name="CCTV-Core SW", device_id=9),
+        FakeRecord(2, name="Core Switch", device_id=9),
+    ])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(interfaces=ifaces))
+    ports = [
+        {"name": "VLAN-60", "type": "vlan", "vlanid": 60, "parent": "CCTV-Core SW", "link": True, "ip": "172.31.60.1/24"},
+        {"name": "FingerPrint", "type": "vlan", "vlanid": 60, "parent": "Core Switch", "link": True, "ip": "172.31.253.1/26"},
+    ]
+    fg.sync_fortigate_interfaces(9, ports, {60: 20}, port_vid_map={"VLAN-60": 20, "FingerPrint": 999})
+    created = {c["name"]: c["untagged_vlan"] for c in ifaces.created}
+    assert created == {"VLAN-60": 20, "FingerPrint": 999}
+
+
+def test_ensure_prefix_and_host_ip_do_not_steal_across_sites(monkeypatch):
+    import netbox_sync.ipam as ipam
+    other_site_pfx = FakeRecord(
+        30, prefix="192.168.2.0/26", scope_type="dcim.site", scope_id=7,
+        vlan_id=278, description="netbox-sync: last seen NXP VLAN-10",
+    )
+    api = _prefix_api([other_site_pfx])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    # Site 5 must create its own prefix rather than overwriting Site 7's record
+    pid = ipam.ensure_prefix("192.168.2.0/26", 5, 377, "Pardis-Primary", "VLAN-10")
+    assert pid is not None and pid != 30
+    assert api.ipam.prefixes.updated == []
+    assert api.ipam.prefixes.created[0]["scope_id"] == 5
+
+    # Host IP assigned to another device must not be stolen either
+    iface_pardis = FakeRecord(80, name="VLAN-10", device_id=50)
+    other_dev_ip = FakeRecord(
+        90, address="192.168.2.1/26",
+        assigned_object_type="dcim.interface", assigned_object_id=70,
+        assigned_object=SimpleNamespace(device=SimpleNamespace(id=7)),
+        description="netbox-sync: if NXP VLAN-10",
+    )
+    h_api = _host_ip_api([other_dev_ip], [iface_pardis])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: h_api)
+    new_ip_id = ipam.ensure_host_ip(50, "192.168.2.1/26", "VLAN-10", "Pardis-Primary", "VLAN-10")
+    assert new_ip_id is not None and new_ip_id != 90
+    assert h_api.ipam.ip_addresses.updated == []
+    assert h_api.ipam.ip_addresses.created[0]["assigned_object_id"] == 80
+
+
+def test_sweep_stale_groups_deletes_unreferenced_fallback_keeps_referenced(monkeypatch):
+    import netbox_sync.collectors.cisco as cisco
+    g_fed = FakeRecord(1, name="BD1", description="netbox-sync: vtp=isp-sw",
+                       scope_type="dcim.site", scope_id=5)
+    g_unused = FakeRecord(2, name="BD2", description="netbox-sync: vtp=Pardis-Primary",
+                          scope_type="dcim.site", scope_id=5)
+    g_offline = FakeRecord(3, name="BD3", description="netbox-sync: vtp=snapp",
+                           scope_type="dcim.site", scope_id=5)
+    vlans = [
+        FakeRecord(10, vid=10, group_id=1, description="netbox-sync: x"),
+        FakeRecord(20, vid=10, group_id=2, description="netbox-sync: x"),
+        FakeRecord(30, vid=10, group_id=3, description="netbox-sync: x"),
+    ]
+    prefixes = FakeEndpoint([])
+    interfaces = FakeEndpoint([FakeRecord(100, untagged_vlan_id=30, tagged_vlans_id=None)])
+    api = SimpleNamespace(
+        ipam=SimpleNamespace(
+            vlans=FakeEndpoint(vlans),
+            vlan_groups=FakeEndpoint([g_fed, g_unused, g_offline]),
+            prefixes=prefixes,
+        ),
+        dcim=SimpleNamespace(interfaces=interfaces),
+    )
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    cisco._sweep_stale_groups(5, fed_group_ids={1}, key_by_name={"pardis-sw": "isp-sw"})
+    assert api.ipam.vlans.deleted_ids == [20]
+    assert api.ipam.vlan_groups.deleted_ids == [2]
+
+
 def test_interface_syncs_preserve_mgmt_interfaces(monkeypatch):
     """The synthetic mgmt interface must survive the stale-interface cleanup
     in both Cisco and SAN interface syncs."""

@@ -23,10 +23,12 @@ from netbox_sync.collectors.cisco import (cisco_collect_inventory,
                                           _norm_sw_name,
                                           _broadcast_components,
                                           _component_key,
+                                          _assign_component_keys,
                                           _sweep_stale_groups)
 from netbox_sync.collectors.fortigate import (fortigate_collect,
                                               sync_fortigate_interfaces,
                                               resolve_fortigate_vlans,
+                                              resolve_fortigate_port_vlans,
                                               _fortigate_iface_mac)
 from netbox_sync.collectors.fortiweb import fortiweb_collect
 from netbox_sync.collectors.ftd import ftd_collect
@@ -634,13 +636,12 @@ def run_sync():
             if b and b in name_to_ip \
                     and site_of_ip.get(a_ip) == site_of_ip.get(name_to_ip[b]):
                 edges.append((a, b))
-    key_by_name = {}
-    for members in _broadcast_components(set(norm_of_ip.values()), edges):
-        vtp_by_name = {norm_of_ip[p["ip"]]: (d["vtp"].get("domain") or "")
-                       for p, _, d in collected if norm_of_ip[p["ip"]] in members}
-        key = _component_key(members, vtp_by_name)
-        for m in members:
-            key_by_name[m] = key
+    components = _broadcast_components(set(norm_of_ip.values()), edges)
+    vtp_by_name = {norm_of_ip[p["ip"]]: (d["vtp"].get("domain") or "")
+                   for p, _, d in collected if norm_of_ip.get(p["ip"])}
+    site_by_name = {norm_of_ip[p["ip"]]: site_of_ip.get(p["ip"])
+                    for p, _, _ in collected if norm_of_ip.get(p["ip"])}
+    key_by_name = _assign_component_keys(components, vtp_by_name, site_by_name)
     if key_by_name:
         log("INFO", f"  Broadcast domains from CDP topology: "
                     f"{sorted(set(key_by_name.values()))}")
@@ -845,20 +846,21 @@ def run_sync():
         except Exception:
             site_id = None
 
+        iface_vid_map = {}
         vid_map = {}
         if site_id:
+            legacy_sites.add(site_id)
             try:
                 site_index = site_indexes.get(site_id)
                 if site_index is None:
                     site_index = _site_vlan_index(site_id)
                     site_indexes[site_id] = site_index
 
-                def _get_mac(vid):
-                    name = next((v["name"] for v in vlans if v["vid"] == vid),
-                                None)
-                    if not name: return None
+                def _get_mac(iface_name):
+                    if not iface_name:
+                        return None
                     try:
-                        return _fortigate_iface_mac(ip, name)
+                        return _fortigate_iface_mac(ip, iface_name)
                     except Exception:
                         return None
 
@@ -875,24 +877,50 @@ def run_sync():
                                 continue
                     return None
 
-                vid_map, missing = resolve_fortigate_vlans(
-                    site_index, vlans, _get_mac, _mac_lookup)
+                iface_vid_map, missing = resolve_fortigate_port_vlans(
+                    site_index, vlans, _get_mac, _mac_lookup,
+                    preferred_group_ids=set(switch_group_ips.keys()) or None)
                 if missing:
-                    group_id = ensure_vlan_group(site_id, probe.get("hostname") or ip)
-                    created = sync_cisco_vlans(group_id, probe.get("hostname") or "", missing)
-                    vid_map.update(created)
-                    group_vlan_seen.setdefault(group_id, set()).update(created.keys())
-                    legacy_sites.add(site_id)
-                    log("INFO", f"  [OK] FortiGate {ip} — {len(vid_map) - len(created)} VLANs reused, {len(created)} created")
+                    fg_host = probe.get("hostname") or ip
+                    parent_by_name = {
+                        p["name"]: p.get("parent") or ""
+                        for p in ports if p.get("type") == "vlan"
+                    }
+                    buckets = {}
+                    for v in missing:
+                        vid = v["vid"]
+                        if vid not in buckets.get(fg_host, {}):
+                            gkey = fg_host
+                        else:
+                            vname = v.get("name") or ""
+                            parent_tag = (v.get("parent") or parent_by_name.get(vname) or vname or "extra").strip()
+                            gkey = f"{fg_host}:{parent_tag}"
+                            if vid in buckets.get(gkey, {}):
+                                gkey = f"{fg_host}:{vname or vid}"
+                        buckets.setdefault(gkey, {})[vid] = v
+                    created_count = 0
+                    for gkey, vid_dict in buckets.items():
+                        grp_vlans = list(vid_dict.values())
+                        group_id = ensure_vlan_group(site_id, gkey)
+                        created = sync_cisco_vlans(group_id, probe.get("hostname") or "", grp_vlans)
+                        for gv in grp_vlans:
+                            if gv["vid"] in created:
+                                iface_vid_map[gv["name"]] = created[gv["vid"]]
+                        created_count += len(created)
+                        group_vlan_seen.setdefault(group_id, set()).update(created.keys())
+                    log("INFO", f"  [OK] FortiGate {ip} — {len(iface_vid_map) - created_count} VLANs reused, {created_count} created")
                 else:
-                    log("INFO", f"  [OK] FortiGate {ip} — all {len(vid_map)} VLANs reused from switches")
+                    log("INFO", f"  [OK] FortiGate {ip} — all {len(iface_vid_map)} VLANs reused from switches")
+                for v in vlans:
+                    if v.get("name") in iface_vid_map and v["vid"] not in vid_map:
+                        vid_map[v["vid"]] = iface_vid_map[v["name"]]
             except Exception as e:
                 log("WARN", f"  FortiGate VLAN resolution failed for {ip}: {e}")
         else:
             log("WARN", f"  no site on device for {ip} — skipping VLAN sync")
 
         try:
-            sync_fortigate_interfaces(dev_id, ports, vid_map)
+            sync_fortigate_interfaces(dev_id, ports, vid_map, port_vid_map=iface_vid_map)
             log("INFO", f"  [OK] FortiGate {ip} — {len(ports)} interfaces synced")
         except Exception as e:
             log("ERROR", f"  FortiGate interface sync failed for {ip}: {e}")
@@ -907,7 +935,8 @@ def run_sync():
                     pfx = _prefix_from_ip(p.get("ip"))
                     if not pfx:
                         continue
-                    ensure_prefix(pfx, site_id, vid_map.get(p.get("vlanid")),
+                    target_vlan = iface_vid_map.get(p["name"]) or vid_map.get(p.get("vlanid"))
+                    ensure_prefix(pfx, site_id, target_vlan,
                                   hostname, p["name"])
                     seen_pfx.add(pfx)
                 log("INFO", f"  [OK] FortiGate {ip} — {len(seen_pfx)} prefixes synced")

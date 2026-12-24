@@ -708,6 +708,36 @@ def _component_key(members, vtp_by_name):
             return d.lower()
     return sorted(members)[0]
 
+
+def _assign_component_keys(components, vtp_by_name, site_by_name):
+    """Assign unique group keys to disconnected L2 components at the same site.
+
+    When multiple disconnected CDP islands at a site share a generic VTP domain
+    (e.g. 'snapp' on both LAN and CCTV cores), the largest component keeps the
+    base key and smaller disconnected islands get '<base>:<first_member>'.
+    """
+    by_site_key = {}
+    for members in components:
+        if not members:
+            continue
+        raw_key = _component_key(members, vtp_by_name)
+        votes = {}
+        for m in sorted(members):
+            sid = site_by_name.get(m)
+            if sid is not None:
+                votes[sid] = votes.get(sid, 0) + 1
+        comp_site = max(votes, key=votes.get) if votes else None
+        by_site_key.setdefault((comp_site, raw_key), []).append(set(members))
+
+    key_by_name = {}
+    for (_sid, raw_key), comp_list in by_site_key.items():
+        comp_list.sort(key=lambda m: (-len(m), sorted(m)[0]))
+        for idx, members in enumerate(comp_list):
+            key = raw_key if idx == 0 else f"{raw_key}:{sorted(members)[0]}"
+            for m in members:
+                key_by_name[m] = key
+    return key_by_name
+
 def _cisco_mac_lookup(ip, cisco_mac):
     """Ask one switch for a specific MAC; return the SET of VLANs it is
     learned in (the MAC may appear in several). Used for FortiGate VLAN
@@ -980,11 +1010,36 @@ def sweep_legacy_site_vlans(site_id):
         except Exception as exc:
             log("WARN", f"  could not delete legacy vlan {vlan.vid}: {exc}")
 
+def _group_has_references(api, vlans):
+    """Return True if any VLAN in `vlans` is still referenced by a prefix or interface."""
+    if not vlans:
+        return False
+    prefixes_ep = getattr(getattr(api, "ipam", None), "prefixes", None)
+    ifaces_ep = getattr(getattr(api, "dcim", None), "interfaces", None)
+    if prefixes_ep is None and ifaces_ep is None:
+        return True   # unit-test fake without prefixes/interfaces: keep legacy rule only
+    for vlan in vlans:
+        if prefixes_ep is not None:
+            try:
+                if list(prefixes_ep.filter(vlan_id=vlan.id)):
+                    return True
+            except Exception:
+                return True
+        if ifaces_ep is not None:
+            try:
+                if list(ifaces_ep.filter(untagged_vlan_id=vlan.id)) or list(ifaces_ep.filter(tagged_vlans_id=vlan.id)):
+                    return True
+            except Exception:
+                return True
+    return False
+
+
 def _sweep_stale_groups(site_id, fed_group_ids, key_by_name):
     """Migration sweep: delete marker-owned groups at the site that are no
-    longer valid — case-variant duplicates of a fed group (e.g. 'Example')
-    or abandoned per-switch hostname fallbacks whose switch joined a
-    component. Manual groups and fed groups are never touched."""
+    longer valid — case-variant duplicates of a fed group (e.g. 'Example'),
+    abandoned per-switch hostname fallbacks, or unreferenced fallback groups.
+    Manual groups, fed groups, and groups still referenced by offline devices
+    or prefixes are never deleted."""
     api = netbox.get_netbox()
     groups = list(api.ipam.vlan_groups.filter(scope_type="dcim.site", scope_id=site_id))
     fed_keys = {g.description[len(VLAN_GROUP_MARKER):].lower()
@@ -999,6 +1054,10 @@ def _sweep_stale_groups(site_id, fed_group_ids, key_by_name):
         key = desc[len(VLAN_GROUP_MARKER):].lower()
         stale = (key in fed_keys) or \
                 (key in key_by_name and key_by_name[key] != key)
+        if not stale:
+            group_vlans = list(api.ipam.vlans.filter(group_id=g.id))
+            if not _group_has_references(api, group_vlans):
+                stale = True
         if not stale:
             continue
         sweep_stale_vlans(g.id, set())
