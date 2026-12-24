@@ -915,6 +915,26 @@ def _site_vlan_index(site_id):
             index.setdefault(vlan.vid, []).append((g.id, vlan.id))
     return index
 
+
+def _site_switch_group_ids(site_id, exclude_hosts=()):
+    """Return marker-owned VLAN group IDs at `site_id` representing L2 switch
+    domains (both active and offline switches), excluding WLC (`unifi-*`,
+    `ruckus*`) and firewall fallback (`<host>` / `<host>:*`) groups."""
+    api = netbox.get_netbox()
+    excluded = {h.strip().lower() for h in (exclude_hosts or ()) if h and h.strip()}
+    out = set()
+    for g in api.ipam.vlan_groups.filter(scope_type="dcim.site", scope_id=site_id):
+        desc = g.description or ""
+        if not desc.startswith(VLAN_GROUP_MARKER):
+            continue
+        key = desc[len(VLAN_GROUP_MARKER):].strip().lower()
+        if not key or key.startswith(("unifi-", "ruckus")):
+            continue
+        if any(key == h or key.startswith(f"{h}:") for h in excluded):
+            continue
+        out.add(g.id)
+    return out
+
 def sync_cisco_vlans(group_id, hostname, vlans):
     """Get-or-create each VLAN in IPAM for the VLAN group; refresh
     marker-owned records. Returns {vid: netbox_id} for interface linkage.
@@ -1011,14 +1031,30 @@ def sweep_legacy_site_vlans(site_id):
             log("WARN", f"  could not delete legacy vlan {vlan.vid}: {exc}")
 
 def _group_has_references(api, vlans):
-    """Return True if any VLAN in `vlans` is still referenced by a prefix or interface."""
+    """Return True if any VLAN in `vlans` is still referenced by a prefix,
+    interface (`vlan_id` covers both untagged and tagged VLANs in NetBox), or
+    wireless LAN."""
     if not vlans:
         return False
     prefixes_ep = getattr(getattr(api, "ipam", None), "prefixes", None)
     ifaces_ep = getattr(getattr(api, "dcim", None), "interfaces", None)
+    wlans_ep = getattr(getattr(api, "wireless", None), "wireless_lans", None)
     if prefixes_ep is None and ifaces_ep is None:
         return True   # unit-test fake without prefixes/interfaces: keep legacy rule only
+    wlan_vids = set()
+    if wlans_ep is not None:
+        try:
+            for w in wlans_ep.filter():
+                wid = getattr(getattr(w, "vlan", None), "id", None)
+                if wid is None:
+                    wid = getattr(w, "vlan_id", None)
+                if wid is not None:
+                    wlan_vids.add(wid)
+        except Exception:
+            return True
     for vlan in vlans:
+        if vlan.id in wlan_vids:
+            return True
         if prefixes_ep is not None:
             try:
                 if list(prefixes_ep.filter(vlan_id=vlan.id)):
@@ -1027,7 +1063,10 @@ def _group_has_references(api, vlans):
                 return True
         if ifaces_ep is not None:
             try:
-                if list(ifaces_ep.filter(untagged_vlan_id=vlan.id)) or list(ifaces_ep.filter(tagged_vlans_id=vlan.id)):
+                # NetBox's InterfaceFilterSet accepts `vlan_id` for untagged OR tagged;
+                # unknown filter names like `tagged_vlans_id` are silently ignored and
+                # return all interfaces.
+                if list(ifaces_ep.filter(vlan_id=vlan.id)):
                     return True
             except Exception:
                 return True

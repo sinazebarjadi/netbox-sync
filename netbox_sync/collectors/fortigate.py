@@ -461,14 +461,16 @@ def resolve_fortigate_vlans(site_vlan_index, vlans, get_mac, mac_lookup):
 
 
 def resolve_fortigate_port_vlans(site_vlan_index, vlans, get_mac, mac_lookup,
-                                 *, preferred_group_ids=None):
+                                 *, preferred_group_ids=None,
+                                 secondary_group_ids=None):
     """Resolve each FortiGate VLAN subinterface by interface name so subinterfaces
     reusing the same 802.1Q VID on different physical parent trunks never collapse
     into one NetBox VLAN.
 
     `preferred_group_ids` restricts multi-group matches to active switch groups at
-    the site when present, preventing WLC/stale fallback groups from causing false
-    ambiguity. `get_mac` accepts the subinterface name (e.g. 'FingerPrint').
+    the site when present; if no active switch group carries that VID,
+    `secondary_group_ids` prefers offline switch groups over WLC/stale fallback
+    groups. `get_mac` accepts the subinterface name (e.g. 'FingerPrint').
     """
     from collections import Counter
     vid_counts = Counter(v["vid"] for v in vlans)
@@ -482,6 +484,14 @@ def resolve_fortigate_port_vlans(site_vlan_index, vlans, get_mac, mac_lookup,
             pref = [m for m in matches if m[0] in preferred_group_ids]
             if pref:
                 matches = pref
+            elif secondary_group_ids:
+                sec = [m for m in matches if m[0] in secondary_group_ids]
+                if sec:
+                    matches = sec
+        elif secondary_group_ids:
+            sec = [m for m in matches if m[0] in secondary_group_ids]
+            if sec:
+                matches = sec
         if vid_counts[vid] == 1 and len(matches) == 1:
             iface_vid_map[iface_name] = matches[0][1]
         elif not matches:

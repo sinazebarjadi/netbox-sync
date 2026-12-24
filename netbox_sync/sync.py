@@ -18,6 +18,7 @@ from netbox_sync.collectors.cisco import (cisco_collect_inventory,
                                           build_host_mac_map,
                                           build_attachment_mac_map,
                                           _site_vlan_index,
+                                          _site_switch_group_ids,
                                           _mac_to_cisco,
                                           _cisco_mac_lookup,
                                           _norm_sw_name,
@@ -99,7 +100,7 @@ from netbox_sync import change_log
 
 
 def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
-                     group_vlan_seen, legacy_sites):
+                     group_vlan_seen, legacy_sites, *, fg_hosts=()):
     """Aggregate a UniFi console's WLANs console-globally (unique SSIDs,
     first site wins) and resolve VLAN bindings per site (first unique match
     wins; missing VLANs are created in the majority-AP site)."""
@@ -108,6 +109,7 @@ def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
     desc_site = {d: max(v, key=v.get)
                  for d, v in desc_site_votes.items()}
     site_id_by_name = {}
+    switch_gids_by_site = {}
     wlan_by_ssid = {}
     for sname, wlist in (data["wlans"] or {}).items():
         for w in wlist:
@@ -133,6 +135,17 @@ def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
                 site_index = _site_vlan_index(site_id)
                 site_indexes[site_id] = site_index
             matches = site_index.get(vid, [])
+            if len(matches) > 1:
+                if site_id not in switch_gids_by_site:
+                    try:
+                        switch_gids_by_site[site_id] = _site_switch_group_ids(
+                            site_id, exclude_hosts=fg_hosts)
+                    except Exception:
+                        switch_gids_by_site[site_id] = set()
+                sw_gids = switch_gids_by_site[site_id]
+                pref = [m for m in matches if m[0] in sw_gids]
+                if pref:
+                    matches = pref
             if len(matches) == 1:
                 entry["vlan_id"] = vid
                 vid_map[vid] = matches[0][1]
@@ -877,9 +890,16 @@ def run_sync():
                                 continue
                     return None
 
+                fg_host = (summary.get("hostname") or probe.get("hostname") or ip).strip()
+                fg_hosts_seen = {
+                    (p.get("hostname") or p.get("ip") or "").strip()
+                    for p in found.get("fortigates", ())
+                } | {fg_host}
+                secondary_gids = _site_switch_group_ids(site_id, exclude_hosts=fg_hosts_seen)
                 iface_vid_map, missing = resolve_fortigate_port_vlans(
                     site_index, vlans, _get_mac, _mac_lookup,
-                    preferred_group_ids=set(switch_group_ips.keys()) or None)
+                    preferred_group_ids=set(switch_group_ips.keys()) or None,
+                    secondary_group_ids=secondary_gids or None)
                 if missing:
                     fg_host = probe.get("hostname") or ip
                     parent_by_name = {
@@ -1210,11 +1230,21 @@ def run_sync():
                     site_indexes[site_id] = site_index
                 vid_map = {}
                 missing = []
+                try:
+                    fg_exclude = {(p.get("hostname") or p.get("ip") or "").strip()
+                                  for p in found.get("fortigates", ())}
+                    sw_gids = _site_switch_group_ids(site_id, exclude_hosts=fg_exclude)
+                except Exception:
+                    sw_gids = set()
                 for w in data["wlans"]:
                     vid = w.get("vlan_id")
                     if not vid:
                         continue
                     matches = site_index.get(vid, [])
+                    if len(matches) > 1 and sw_gids:
+                        pref = [m for m in matches if m[0] in sw_gids]
+                        if pref:
+                            matches = pref
                     if len(matches) == 1:
                         vid_map[vid] = matches[0][1]
                     else:
@@ -1333,8 +1363,11 @@ def run_sync():
             record_processing_failure("unifi", ip, classify_error(e))
 
         try:
+            fg_exclude = {(p.get("hostname") or p.get("ip") or "").strip()
+                          for p in found.get("fortigates", ())}
             sync_unifi_wlans(data, console_name, desc_site_votes,
-                             site_indexes, group_vlan_seen, legacy_sites)
+                             site_indexes, group_vlan_seen, legacy_sites,
+                             fg_hosts=fg_exclude)
         except Exception as e:
             log("ERROR", f"  UniFi WLAN sync failed for {ip}: {e}")
             record_processing_failure("unifi", ip, classify_error(e))

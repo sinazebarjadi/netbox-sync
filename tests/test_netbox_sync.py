@@ -2153,6 +2153,16 @@ def test_resolve_fortigate_port_vlans_prefers_active_switches_and_isolates_dupli
     assert iface_map["VLAN-60"] == 20
     assert [m["name"] for m in missing] == ["FingerPrint"]
 
+    # When active switches are offline (preferred_group_ids=None or no active hit),
+    # secondary_group_ids prefers the offline switch group over UniFi/FG fallbacks.
+    kerman_idx = {7: [(24, 251), (30, 327), (31, 334)]}
+    k_map, k_missing = fg.resolve_fortigate_port_vlans(
+        kerman_idx, [{"vid": 7, "name": "Client", "parent": "lan", "status": "active"}],
+        lambda _: None, lambda *_: None,
+        preferred_group_ids={999}, secondary_group_ids={30})
+    assert k_map == {"Client": 327}
+    assert k_missing == []
+
     # sync_fortigate_interfaces uses port_vid_map per interface name
     ifaces = FakeEndpoint([
         FakeRecord(1, name="CCTV-Core SW", device_id=9),
@@ -2207,22 +2217,29 @@ def test_sweep_stale_groups_deletes_unreferenced_fallback_keeps_referenced(monke
                           scope_type="dcim.site", scope_id=5)
     g_offline = FakeRecord(3, name="BD3", description="netbox-sync: vtp=snapp",
                            scope_type="dcim.site", scope_id=5)
+    g_wlan = FakeRecord(4, name="BD4", description="netbox-sync: vtp=unifi-172-31-5-67",
+                        scope_type="dcim.site", scope_id=5)
     vlans = [
         FakeRecord(10, vid=10, group_id=1, description="netbox-sync: x"),
         FakeRecord(20, vid=10, group_id=2, description="netbox-sync: x"),
         FakeRecord(30, vid=10, group_id=3, description="netbox-sync: x"),
+        FakeRecord(40, vid=7, group_id=4, description="netbox-sync: x"),
     ]
     prefixes = FakeEndpoint([])
-    interfaces = FakeEndpoint([FakeRecord(100, untagged_vlan_id=30, tagged_vlans_id=None)])
+    interfaces = FakeEndpoint([FakeRecord(100, vlan_id=30)])
+    wlans = FakeEndpoint([FakeRecord(200, vlan=SimpleNamespace(id=40))])
     api = SimpleNamespace(
         ipam=SimpleNamespace(
             vlans=FakeEndpoint(vlans),
-            vlan_groups=FakeEndpoint([g_fed, g_unused, g_offline]),
+            vlan_groups=FakeEndpoint([g_fed, g_unused, g_offline, g_wlan]),
             prefixes=prefixes,
         ),
         dcim=SimpleNamespace(interfaces=interfaces),
+        wireless=SimpleNamespace(wireless_lans=wlans),
     )
     monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    assert cisco._site_switch_group_ids(5, exclude_hosts={"Pardis-Primary"}) == {1, 3}
 
     cisco._sweep_stale_groups(5, fed_group_ids={1}, key_by_name={"pardis-sw": "isp-sw"})
     assert api.ipam.vlans.deleted_ids == [20]
