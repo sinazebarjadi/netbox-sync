@@ -41,9 +41,9 @@ VENDOR_ALIASES = {
 PRODUCT_ALIASES = {
     "fortios": {"fortios", "fortigate"},
     "fortiweb": {"fortiweb"},
-    "ios_xe": {"ios_xe", "ios"},
-    "ios": {"ios", "ios_xe"},
-    "nx-os": {"nx-os", "nxos"},
+    "ios_xe": {"ios_xe", "cisco_ios_xe", "cisco_ios_xe_software", "iosxe"},
+    "ios": {"ios", "cisco_ios", "ios_software"},
+    "nx-os": {"nx-os", "nxos", "cisco_nx-os"},
     "firepower_threat_defense": {
         "secure_firewall_threat_defense", "secure_firewall_threat_defense_software",
         "cisco_secure_firewall_threat_defense", "cisco_secure_firewall_threat_defense_(ftd)",
@@ -149,6 +149,16 @@ def compare_versions(left, right):
     return 0
 
 
+_CISCO_IOS_TRAIN_RE = re.compile(r"^\d+\.\d+(?:\\?\(\d+[a-z]*\\?\))([a-z]+)", re.IGNORECASE)
+
+
+def _cisco_ios_train(version_str):
+    """Return lowercase Cisco IOS release train letter(s) like 'e', 'ex', 't', 's', 'm'."""
+    text = str(version_str or "").strip().replace("\\(", "(").replace("\\)", ")")
+    m = _CISCO_IOS_TRAIN_RE.match(text)
+    return m.group(1).lower() if m else ""
+
+
 def _match_vendor_product(affected, fp):
     adv_vendor = str(affected.get("vendor") or "").strip().lower()
     adv_product = str(affected.get("product") or "").strip().lower()
@@ -158,7 +168,9 @@ def _match_vendor_product(affected, fp):
     if not vendor_ok:
         return False
     allowed_products = PRODUCT_ALIASES.get(fp.product, {fp.product})
-    return adv_product == fp.product or adv_product in allowed_products or fp.product in adv_product
+    if adv_product == fp.product or adv_product in allowed_products:
+        return True
+    return len(fp.product) >= 6 and fp.product in adv_product
 
 
 def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
@@ -169,6 +181,8 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
     """
     allow_os_family = min_confidence in ("os_family", "model_only")
     allow_model_only = min_confidence == "model_only"
+    is_cisco_ios = fp.vendor == "cisco" and fp.product == "ios"
+    fp_train = _cisco_ios_train(fp.version) if is_cisco_ios else ""
 
     for entry in advisory_ranges or ():
         if not isinstance(entry, dict) or not _match_vendor_product(entry, fp):
@@ -178,7 +192,9 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
         v_start_exc = str(entry.get("version_start_excluding") or "").strip()
         v_end_inc = str(entry.get("version_end_including") or "").strip()
         v_end_exc = str(entry.get("version_end_excluding") or "").strip()
-        has_bounds = any((v_start_inc, v_start_exc, v_end_inc, v_end_exc))
+        has_start = bool(v_start_inc or v_start_exc)
+        has_end = bool(v_end_inc or v_end_exc)
+        has_bounds = has_start or has_end
 
         if exact_ver and exact_ver not in ("*", "-"):
             if fp.version and compare_versions(fp.version, exact_ver) == 0:
@@ -188,9 +204,22 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
         if has_bounds:
             if not fp.version:
                 continue
+            if is_cisco_ios and fp_train:
+                bound_trains = {
+                    _cisco_ios_train(b)
+                    for b in (v_start_inc, v_start_exc, v_end_inc, v_end_exc)
+                    if b
+                }
+                bound_trains.discard("")
+                if bound_trains and fp_train not in bound_trains:
+                    continue
             if v_start_inc and compare_versions(fp.version, v_start_inc) < 0:
                 continue
             if v_start_exc and compare_versions(fp.version, v_start_exc) <= 0:
+                continue
+            if has_start and not has_end:
+                if allow_os_family:
+                    return True, "os_family"
                 continue
             if v_end_inc and compare_versions(fp.version, v_end_inc) > 0:
                 continue

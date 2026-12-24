@@ -4,7 +4,7 @@ import re
 
 
 _VERSION_TOKEN_RE = re.compile(
-    r"(?:v(?:er)?\.?\s*)?(\d+(?:\.\d+)+(?:[a-zA-Z]\d*|[uU]\d+)?)",
+    r"(?:v(?:er)?\.?\s*)?(\d+(?:\.\d+)+(?:\(\d+[a-zA-Z]*\)[a-zA-Z0-9]*|(?:[a-zA-Z]\d*|[uU]\d+))?)",
 )
 _MAJOR_TOKEN_RE = re.compile(r"\b(20\d{2}|10|11|\d{1,2})\b")
 

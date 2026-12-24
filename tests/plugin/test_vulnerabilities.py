@@ -1117,6 +1117,50 @@ def test_unverified_vm_os_findings_are_auto_mitigated_and_verified_fmc_kept(monk
     assert f_fmc.status == "open"
 
 
+def test_cisco_ios_train_parsing_and_iosxe_false_positive_prevention():
+    from netbox_sync.vuln.feeds import _format_nvd_cpe_version
+    from netbox_sync.vuln.fingerprint import extract_clean_version
+
+    assert extract_clean_version("15.2(2)E7") == "15.2(2)e7"
+    assert extract_clean_version("15.0(2)EX5") == "15.0(2)ex5"
+    assert extract_clean_version("U30 v2.90 (07/20/2023)") == "2.90"
+    assert extract_clean_version("7.6.0 (build 1749)") == "7.6.0"
+
+    assert _format_nvd_cpe_version("cpe:2.3:o:cisco:ios", "15.2(7)e10") == r"15.2\(7\)e10"
+    assert _format_nvd_cpe_version("cpe:2.3:o:cisco:ios_xe", "17.09.05") == "17.9.5"
+    assert _format_nvd_cpe_version("cpe:2.3:o:cisco:ios_xe", "17.18.04") == "17.18.4"
+    assert _format_nvd_cpe_version("cpe:2.3:o:cisco:ios_xe", "17.09.04a") == "17.9.4a"
+
+    sw_ios = _fake_device(701, "Ahvaz-SW", "Cisco", "WS-C2960X-48TS-L", {"cisco_firmware": "15.2(7)E10"})
+    sw_xe = _fake_device(702, "Core-C9200L", "Cisco", "C9200L-48T-4X", {"cisco_firmware": "17.18.04"})
+    fps = {fp.device_name: fp for fp in extract_fingerprints([sw_ios, sw_xe])}
+
+    ios_fp = fps["Ahvaz-SW"]
+    xe_fp = fps["Core-C9200L"]
+    assert ios_fp.product == "ios" and ios_fp.version == "15.2(7)e10"
+    assert xe_fp.product == "ios_xe" and xe_fp.version == "17.18.04"
+
+    # Generic base 15.2 exact_cpe and other IOS trains (T/S/M) must not match Catalyst E-train 15.2(7)e10
+    assert correlate_advisory([{"vendor": "cisco", "product": "ios", "version": "15.2"}], ios_fp) == (False, "")
+    assert correlate_advisory([{"vendor": "cisco", "product": "ios", "version_end_including": r"15.4\(1\)t"}], ios_fp) == (False, "")
+    assert correlate_advisory([{"vendor": "cisco", "product": "ios", "version_end_including": r"15.9\(3\)m11"}], ios_fp) == (False, "")
+    # Same E-train match and exact match work
+    assert correlate_advisory([{"vendor": "cisco", "product": "ios", "version": r"15.2\(7\)e10"}], ios_fp) == (True, "exact_cpe")
+    assert correlate_advisory(
+        [{"vendor": "cisco", "product": "ios", "version_start_including": "15.2(7)e", "version_end_excluding": "15.2(7)e11"}],
+        ios_fp,
+    ) == (True, "version_range")
+
+    # Classic IOS must never match IOS XE products
+    assert correlate_advisory([{"vendor": "cisco", "product": "ios_xe", "version_end_including": "15.4(3)s"}], ios_fp) == (False, "")
+    assert correlate_advisory([{"vendor": "cisco", "product": "cisco_ios_xe_software", "version": "15.2(7)e10"}], ios_fp) == (False, "")
+
+    # Unbounded start-only range (CVE-2019-12660) must not trigger under version_range policy
+    unbounded_12660 = [{"vendor": "cisco", "product": "ios_xe", "version_start_including": "16.1.1"}]
+    assert correlate_advisory(unbounded_12660, xe_fp, min_confidence="version_range") == (False, "")
+    assert correlate_advisory(unbounded_12660, xe_fp, min_confidence="os_family") == (True, "os_family")
+
+
 
 
 

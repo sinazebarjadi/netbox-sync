@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
+import re
 import time
 from xml.etree import ElementTree as ET
 
@@ -320,6 +321,16 @@ def _parse_nvd_payload(payload):
     return records
 
 
+def _format_nvd_cpe_version(prefix, version):
+    """Format version token for NVD CPE 2.3 exact queries (escape parens, trim IOS XE leading zeros)."""
+    ver = str(version or "").strip().lower()
+    if not ver:
+        return ""
+    if prefix.endswith(":cisco:ios_xe") and "(" not in ver:
+        ver = ".".join(re.sub(r"^0+(\d)", r"\1", part) for part in ver.split("."))
+    return ver.replace("(", r"\(").replace(")", r"\)")
+
+
 def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tls=True,
                   proxy_url="", timeout=25, max_queries=None):
     """Fetch CVEs from NIST NVD API v2.0 scoped to versioned CPEs or incremental delta window."""
@@ -404,7 +415,8 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
             try:
                 got_payload = None
                 if ver:
-                    cpe_exact = f"{prefix}:{ver}:*:*:*:*:*:*:*"
+                    cpe_ver = _format_nvd_cpe_version(prefix, ver)
+                    cpe_exact = f"{prefix}:{cpe_ver}:*:*:*:*:*:*:*"
                     got_payload = _nvd_get({"cpeName": cpe_exact, "resultsPerPage": 100})
                     if got_payload and got_payload.get("vulnerabilities"):
                         records.extend(_parse_nvd_payload(got_payload))
