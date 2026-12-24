@@ -8,11 +8,11 @@ VENDOR_ALIASES = {
     "fortinet": {"fortinet"},
     "cisco": {"cisco"},
     "hpe": {"hpe", "hp", "hewlett_packard_enterprise", "hewlett-packard"},
-    "hp": {"hp", "hpe", "hewlett_packard_enterprise"},
+    "hp": {"hp", "hpe", "hewlett_packard_enterprise", "hewlett-packard"},
     "dell": {"dell", "dell_emc"},
     "vmware": {"vmware", "broadcom"},
-    "brocade": {"brocade", "broadcom"},
-    "broadcom": {"broadcom", "brocade", "vmware"},
+    "brocade": {"brocade", "broadcom", "brocade_communications_systems,_inc."},
+    "broadcom": {"broadcom", "brocade", "vmware", "brocade_communications_systems,_inc."},
     "ui": {"ui", "ubiquiti", "ubiquiti_networks"},
     "commscope": {"commscope", "ruckus", "ruckuswireless"},
     "hikvision": {"hikvision"},
@@ -86,11 +86,24 @@ PRODUCT_ALIASES = {
     },
     "poweredge_bios": {"poweredge_bios"},
     "idrac": {"idrac", "integrated_dell_remote_access_controller", "idrac9", "idrac8"},
-    "msa_storage": {
-        "msa_storage", "msa_2040_san_firmware", "msa_2050_san_firmware",
-        "msa_2060_firmware", "msa",
+    "msa_2040_san_storage_firmware": {
+        "msa_2040_san_storage_firmware", "msa_2040_san_firmware", "msa_2042_san_storage_firmware",
+        "msa_1040_and_2040_san_storage", "msa_storage",
     },
-    "fabric_os": {"fabric_os", "brocade_fabric_os"},
+    "msa_2050_san_storage_firmware": {
+        "msa_2050_san_storage_firmware", "msa_2050_san_firmware", "msa_2052_san_storage_firmware",
+        "msa_storage",
+    },
+    "msa_2060_firmware": {
+        "msa_2060_firmware", "msa_2062_firmware", "msa_storage",
+    },
+    "msa_storage": {
+        "msa_storage", "msa_2040_san_storage_firmware", "msa_2040_san_firmware",
+        "msa_2050_san_storage_firmware", "msa_2050_san_firmware",
+        "msa_2060_firmware", "msa_1040_and_2040_san_storage", "msa",
+    },
+    "fabric_operating_system": {"fabric_operating_system", "fabric_os", "brocade_fabric_os"},
+    "fabric_os": {"fabric_operating_system", "fabric_os", "brocade_fabric_os"},
     "zonedirector": {"zonedirector", "ruckus_zonedirector", "ruckus_ap_firmware", "smartzone"},
     "ruckus_ap_firmware": {"ruckus_ap_firmware", "zonedirector", "smartzone"},
     "unifi_network_application": {
@@ -150,12 +163,19 @@ def compare_versions(left, right):
 
 
 _CISCO_IOS_TRAIN_RE = re.compile(r"^\d+\.\d+(?:\\?\(\d+[a-z]*\\?\))([a-z]+)", re.IGNORECASE)
+_MSA_TRAIN_RE = re.compile(r"^([a-z]{2})\d{3}", re.IGNORECASE)
 
 
 def _cisco_ios_train(version_str):
     """Return lowercase Cisco IOS release train letter(s) like 'e', 'ex', 't', 's', 'm'."""
     text = str(version_str or "").strip().replace("\\(", "(").replace("\\)", ")")
     m = _CISCO_IOS_TRAIN_RE.match(text)
+    return m.group(1).lower() if m else ""
+
+
+def _msa_train(version_str):
+    """Return lowercase 2-letter HPE MSA firmware train ('gl', 'vl', 'in')."""
+    m = _MSA_TRAIN_RE.match(str(version_str or "").strip())
     return m.group(1).lower() if m else ""
 
 
@@ -183,6 +203,8 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
     allow_model_only = min_confidence == "model_only"
     is_cisco_ios = fp.vendor == "cisco" and fp.product == "ios"
     fp_train = _cisco_ios_train(fp.version) if is_cisco_ios else ""
+    is_msa = fp.vendor == "hpe" and "msa" in fp.product
+    fp_msa_train = _msa_train(fp.version) if is_msa else ""
 
     for entry in advisory_ranges or ():
         if not isinstance(entry, dict) or not _match_vendor_product(entry, fp):
@@ -212,6 +234,15 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
                 }
                 bound_trains.discard("")
                 if bound_trains and fp_train not in bound_trains:
+                    continue
+            if is_msa and fp_msa_train:
+                msa_trains = {
+                    _msa_train(b)
+                    for b in (v_start_inc, v_start_exc, v_end_inc, v_end_exc)
+                    if b
+                }
+                msa_trains.discard("")
+                if msa_trains and fp_msa_train not in msa_trains:
                     continue
             if v_start_inc and compare_versions(fp.version, v_start_inc) < 0:
                 continue

@@ -7,6 +7,7 @@ _VERSION_TOKEN_RE = re.compile(
     r"(?:v(?:er)?\.?\s*)?(\d+(?:\.\d+)+(?:\(\d+[a-zA-Z]*\)[a-zA-Z0-9]*|(?:[a-zA-Z]\d*|[uU]\d+))?)",
 )
 _MAJOR_TOKEN_RE = re.compile(r"\b(20\d{2}|10|11|\d{1,2})\b")
+_MSA_FW_RE = re.compile(r"\b([A-Za-z]{2}\d{3}[A-Za-z]\d+(?:-\d+)?)\b")
 
 
 @dataclass(frozen=True)
@@ -91,8 +92,8 @@ def fingerprint_device(record):
     out = []
     seen_keys = set()
 
-    def add(family, vendor, product, raw_ver, cpe_prefix, *, allow_empty_ver=False):
-        ver = extract_clean_version(raw_ver)
+    def add(family, vendor, product, raw_ver, cpe_prefix, *, allow_empty_ver=False, precleaned=False):
+        ver = str(raw_ver or "").strip().lower() if precleaned else extract_clean_version(raw_ver)
         if not ver and not (raw_ver if allow_empty_ver else False):
             return
         key = (vendor, product, ver, cpe_prefix)
@@ -184,10 +185,29 @@ def fingerprint_device(record):
             add("redfish", mfr or "generic", "bmc_firmware", ilo_fw or bios_ver, "cpe:2.3:o:generic:bmc")
 
     if cf.get("storage_firmware") or cf.get("storage_enabled"):
-        add("storage", "hpe", "msa_storage", cf.get("storage_firmware") or platform, "cpe:2.3:o:hpe:msa_storage")
+        raw_stor = str(cf.get("storage_firmware") or platform or "").strip()
+        msa_match = _MSA_FW_RE.search(raw_stor)
+        msa_ver = msa_match.group(1).lower() if msa_match else extract_clean_version(raw_stor)
+        name_l = name.lower()
+        if "2040" in model_l or "2042" in model_l or "2040" in name_l or "2042" in name_l:
+            msa_prod, msa_cpe = "msa_2040_san_storage_firmware", "cpe:2.3:o:hp:msa_2040_san_storage_firmware"
+        elif "2050" in model_l or "2052" in model_l or "2050" in name_l or "2052" in name_l:
+            msa_prod, msa_cpe = "msa_2050_san_storage_firmware", "cpe:2.3:o:hpe:msa_2050_san_storage_firmware"
+        elif "2060" in model_l or "2062" in model_l or "2060" in name_l or "2062" in name_l:
+            msa_prod, msa_cpe = "msa_2060_firmware", "cpe:2.3:o:hpe:msa_2060_firmware"
+        else:
+            msa_prod, msa_cpe = "msa_storage", "cpe:2.3:o:hpe:msa_storage"
+        if msa_ver:
+            add("storage", "hpe", msa_prod, msa_ver, msa_cpe, precleaned=True)
 
     if cf.get("san_switch_firmware") or cf.get("san_switch_enabled") or "brocade" in mfr:
-        add("san_switch", "brocade", "fabric_os", cf.get("san_switch_firmware") or platform, "cpe:2.3:o:brocade:fabric_os")
+        add(
+            "san_switch",
+            "broadcom",
+            "fabric_operating_system",
+            cf.get("san_switch_firmware") or platform,
+            "cpe:2.3:o:broadcom:fabric_operating_system",
+        )
 
     if cf.get("wlc_firmware") or cf.get("wlc_enabled"):
         add("ruckus", "commscope", "zonedirector", cf.get("wlc_firmware") or platform, "cpe:2.3:o:commscope:zonedirector")

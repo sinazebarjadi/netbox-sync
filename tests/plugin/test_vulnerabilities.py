@@ -1161,6 +1161,70 @@ def test_cisco_ios_train_parsing_and_iosxe_false_positive_prevention():
     assert correlate_advisory(unbounded_12660, xe_fp, min_confidence="os_family") == (True, "os_family")
 
 
+def test_brocade_san_and_hpe_msa_storage_matching():
+    san = _fake_device(
+        801,
+        "Afra-SANSwitch-01",
+        "Brocade",
+        "170.5",
+        {"san_switch_enabled": True, "san_switch_firmware": "v9.1.1d1"},
+    )
+    msa2042 = _fake_device(
+        802,
+        "Afra-Primary Storage(MSA 2042)",
+        "HP",
+        "HPE MSA 2040",
+        {"storage_enabled": True, "storage_firmware": "GL225P002-02"},
+    )
+    msa2052 = _fake_device(
+        803,
+        "Afra-tertiary-Storage(MSA 2052)",
+        "HPE",
+        "HPE MSA 2050",
+        {"storage_enabled": True, "storage_firmware": "VL270P008"},
+    )
+    msa2062 = _fake_device(
+        804,
+        "Afra-Secondary Storage(MSA 2062)",
+        "HPE",
+        "MSA 2060 FC",
+        {"storage_enabled": True, "storage_firmware": "IN210P002"},
+    )
+    fps = {fp.device_name: fp for fp in extract_fingerprints([san, msa2042, msa2052, msa2062])}
+
+    san_fp = fps["Afra-SANSwitch-01"]
+    assert san_fp.vendor == "broadcom" and san_fp.product == "fabric_operating_system" and san_fp.version == "9.1.1d1"
+    assert correlate_advisory(
+        [{"vendor": "broadcom", "product": "fabric_operating_system", "version_start_including": "9.1.0", "version_end_excluding": "9.1.1d7"}],
+        san_fp,
+    ) == (True, "version_range")
+    assert correlate_advisory(
+        [{"vendor": "brocade", "product": "fabric_os", "version_end_excluding": "9.2.0"}],
+        san_fp,
+    ) == (True, "version_range")
+
+    assert fps["Afra-Primary Storage(MSA 2042)"].product == "msa_2040_san_storage_firmware"
+    assert fps["Afra-Primary Storage(MSA 2042)"].version == "gl225p002-02"
+    assert fps["Afra-tertiary-Storage(MSA 2052)"].product == "msa_2050_san_storage_firmware"
+    assert fps["Afra-tertiary-Storage(MSA 2052)"].version == "vl270p008"
+    assert fps["Afra-Secondary Storage(MSA 2062)"].product == "msa_2060_firmware"
+    assert fps["Afra-Secondary Storage(MSA 2062)"].version == "in210p002"
+
+    # CVE-2017-8959 (<= GL220P008) should not match patched GL225P002-02 or MSA 2050 VL270P008
+    msa_range_2017 = [{"vendor": "hp", "product": "msa_2040_san_storage_firmware", "version_end_including": "gl220p008"}]
+    assert correlate_advisory(msa_range_2017, fps["Afra-Primary Storage(MSA 2042)"]) == (False, "")
+    assert correlate_advisory(msa_range_2017, fps["Afra-tertiary-Storage(MSA 2052)"]) == (False, "")
+    # An unpatched GL225 build matches <= gl225p008 cleanly, while cross-train MSA advisories never leak
+    assert correlate_advisory(
+        [{"vendor": "hp", "product": "msa_2040_san_storage_firmware", "version_end_including": "gl225p008"}],
+        fps["Afra-Primary Storage(MSA 2042)"],
+    ) == (True, "version_range")
+    assert correlate_advisory(
+        [{"vendor": "hpe", "product": "msa_storage", "version_end_including": "vl270p009"}],
+        fps["Afra-Primary Storage(MSA 2042)"],
+    ) == (False, "")
+
+
 
 
 

@@ -400,9 +400,11 @@ def fetch_nvd_api(url, *, api_key="", fingerprints=(), last_cursor="", verify_tl
         "mikrotik": "MikroTik RouterOS",
         "hpe": "HPE iLO",
         "brocade": "Brocade Fabric OS",
+        "broadcom": "Brocade Fabric OS",
         "commscope": "Ruckus ZoneDirector",
         "ui": "Ubiquiti UniFi",
         "cisco": "Cisco Secure Firewall",
+        "hp": "HPE MSA",
     }
     if delta_params:
         payload = _nvd_get(delta_params)
