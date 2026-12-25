@@ -92,7 +92,9 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                  sync_inventory,
                                  sync_device_power, sync_rack_power,
                                  get_or_create_manufacturer,
-                                 get_or_create_inventory_role)
+                                 get_or_create_inventory_role,
+                                 get_or_create_platform,
+                                 resolve_device_platform)
 from netbox_sync.scanner import scan_all
 from netbox_sync.utils import resolve_site, identity_mac
 from netbox_sync.netbox import get_netbox, ensure_device_interface
@@ -436,9 +438,16 @@ def run_sync():
         inv = data["inventory"]
 
         try:
+            plat_id = get_or_create_platform(
+                resolve_device_platform(
+                    "server", firmware=s.get("ilo_firmware"),
+                    manufacturer=probe.get("manufacturer") or "HPE",
+                    model=s.get("model") or probe.get("model")),
+                manufacturer_id=get_or_create_manufacturer(probe.get("manufacturer") or "HPE"))
             payload = {
                 "id": dev_id,
                 "status": "active",
+                **({"platform": plat_id} if plat_id is not None else {}),
                 "custom_fields": {
                     "bmc_ip":                 ip,
                     "redfish_enabled":        True,
@@ -672,9 +681,18 @@ def run_sync():
         inv = data["inventory"]
 
         try:
+            fw_str = summary.get("firmware") or probe.get("firmware")
+            mod_str = summary.get("model") or probe.get("model")
+            plat_id = get_or_create_platform(
+                resolve_device_platform(
+                    "cisco", firmware=fw_str,
+                    manufacturer=probe.get("manufacturer") or "Cisco",
+                    model=mod_str),
+                manufacturer_id=get_or_create_manufacturer(probe.get("manufacturer") or "Cisco"))
             payload = {
                 "id": dev_id,
                 "status": "active",
+                **({"platform": plat_id} if plat_id is not None else {}),
                 "custom_fields": {
                     "cisco_ip":         ip,
                     "cisco_enabled":    True,

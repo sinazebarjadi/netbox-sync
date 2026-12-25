@@ -121,11 +121,13 @@ class FakeEndpoint:
 @pytest.fixture(autouse=True)
 def _clear_role_cache():
     for cache in (nbx._INVENTORY_ROLE_CACHE, nbx._MANUFACTURER_CACHE,
-                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE):
+                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE,
+                  nbx._PLATFORM_CACHE):
         cache.clear()
     yield
     for cache in (nbx._INVENTORY_ROLE_CACHE, nbx._MANUFACTURER_CACHE,
-                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE):
+                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE,
+                  nbx._PLATFORM_CACHE):
         cache.clear()
 
 
@@ -2272,6 +2274,36 @@ def test_interface_syncs_preserve_mgmt_interfaces(monkeypatch):
         assert 2 in ifaces_ep.deleted_ids       # stale removed
 
 # ── Camera interface + camera→switch cabling ────────────────────────────────
+
+def test_resolve_and_assign_device_platform(monkeypatch):
+    assert nbx.resolve_device_platform("cisco", firmware="17.9.4a") == "Cisco IOS-XE"
+    assert nbx.resolve_device_platform("cisco", firmware="15.2(7)E10") == "Cisco IOS"
+    assert nbx.resolve_device_platform("server", firmware="iLO 5 v3.21", manufacturer="HPE") == "HPE iLO 5"
+    assert nbx.resolve_device_platform("storage", manufacturer="HP", model="MSA 2040") == "HPE MSA"
+    assert nbx.resolve_device_platform("fortigate") == "FortiOS"
+    assert nbx.resolve_device_platform("ap", manufacturer="Ubiquiti") == "UniFi AP"
+
+    platforms_ep = FakeEndpoint()
+    devices_ep = FakeEndpoint()
+    api = SimpleNamespace(dcim=SimpleNamespace(
+        platforms=platforms_ep,
+        manufacturers=FakeEndpoint([FakeRecord(1, name="Cisco", slug="cisco")]),
+        device_roles=FakeEndpoint([FakeRecord(2, name="Switch", slug="switch")]),
+        sites=FakeEndpoint([FakeRecord(3, name="HQ", slug="hq")]),
+        device_types=FakeEndpoint([FakeRecord(4, model="C9300-48P", slug="c9300-48p")]),
+        devices=devices_ep,
+    ))
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    monkeypatch.setattr(nbx, "resolve_site", lambda h, i: "HQ")
+    dev_id = nbx._ensure_cisco_node({
+        "ip": "172.31.1.100", "hostname": "F10-SW-E_01",
+        "serial": "FOC123", "model": "C9300-48P", "firmware": "17.9.4a",
+    })
+    assert dev_id is not None
+    assert len(platforms_ep.created) == 1
+    assert platforms_ep.created[0]["name"] == "Cisco IOS-XE"
+    assert devices_ep.created[0]["platform"] is not None
+
 
 def test_camera_interface_created_when_missing(monkeypatch):
     ifaces = FakeEndpoint()

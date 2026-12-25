@@ -160,6 +160,7 @@ _MANUFACTURER_CACHE = {}
 _ROLE_CACHE = {}
 _SITE_CACHE = {}
 _DEVICE_TYPE_CACHE = {}
+_PLATFORM_CACHE = {}
 
 def _get_or_create(endpoint, lookup, create):
     obj = endpoint.get(**lookup)
@@ -234,6 +235,91 @@ def get_or_create_device_type(model, mfr_id, model_map=None):
                             "manufacturer": mfr_id})
     _DEVICE_TYPE_CACHE[key] = dt_id
     return dt_id
+
+
+def get_or_create_platform(name, manufacturer_id=None):
+    """Resolve or create a NetBox Platform, returning None when mocked APIs
+    do not provide a `platforms` endpoint."""
+    if not name:
+        return None
+    clean = str(name).strip()[:100]
+    if not clean:
+        return None
+    key = clean.lower()
+    if key in _PLATFORM_CACHE:
+        return _PLATFORM_CACHE[key]
+    api = get_netbox()
+    platforms_ep = getattr(getattr(api, "dcim", None), "platforms", None)
+    if platforms_ep is None:
+        return None
+    existing = platforms_ep.get(name=clean)
+    if existing is None:
+        slug = _safe_slug(clean)
+        try:
+            existing = platforms_ep.get(slug=slug)
+        except Exception:
+            existing = None
+    if existing is not None:
+        _PLATFORM_CACHE[key] = existing.id
+        return existing.id
+    payload = {"name": clean, "slug": _safe_slug(clean)}
+    if manufacturer_id is not None:
+        payload["manufacturer"] = manufacturer_id
+    pid = _get_or_create(platforms_ep, {"name": clean}, payload)
+    _PLATFORM_CACHE[key] = pid
+    return pid
+
+
+def resolve_device_platform(family, firmware=None, manufacturer=None, model=None):
+    """Map a collector family and optional firmware/model to a canonical
+    NetBox Platform name."""
+    fam = (family or "").strip().lower()
+    fw = str(firmware or "").strip()
+    mfr = _MANUFACTURER_ALIASES.get((manufacturer or "").strip().lower(),
+                                    (manufacturer or "").strip())
+    mod = str(model or "").strip()
+    if fam == "cisco":
+        if "nx-os" in fw.lower() or "nexus" in mod.lower():
+            return "Cisco NX-OS"
+        if re.search(r"(?:^|[^0-9])1[67]\.", fw) or "ios-xe" in fw.lower() or "iosxe" in fw.lower():
+            return "Cisco IOS-XE"
+        return "Cisco IOS"
+    if fam == "ftd":
+        return "Cisco FTD"
+    if fam == "fmc":
+        return "Cisco FMC"
+    if fam == "fortigate":
+        return "FortiOS"
+    if fam == "fortiweb":
+        return "FortiWeb"
+    if fam == "mikrotik":
+        return "MikroTik RouterOS"
+    if fam == "san":
+        return "Brocade Fabric OS"
+    if fam == "storage":
+        if "msa" in mod.lower() or mfr.lower() in ("hpe", "hp", "hewlett packard enterprise"):
+            return "HPE MSA"
+        return f"{mfr or 'Storage'} Storage"
+    if fam == "server":
+        m = re.search(r"\bilo\s*([456])\b", fw, re.IGNORECASE)
+        if m:
+            return f"HPE iLO {m.group(1)}"
+        if not mfr or mfr.lower() in ("hpe", "hp", "hewlett packard enterprise"):
+            return "HPE iLO"
+        return f"{mfr} BMC"
+    if fam == "ruckus":
+        return "Ruckus ZoneDirector"
+    if fam == "unifi":
+        return "UniFi OS"
+    if fam == "ap":
+        if "ubiquiti" in mfr.lower() or "unifi" in mfr.lower():
+            return "UniFi AP"
+        return f"{mfr or 'Wireless'} AP"
+    if fam == "nvr":
+        return f"{mfr or 'Generic'} NVR"
+    if fam == "camera":
+        return f"{mfr or 'Generic'} Camera"
+    return None
 
 def get_or_create_role(name, color="9e9e9e"):
     key = name.lower()
@@ -524,7 +610,7 @@ def _ensure_device(*, probe, manufacturer, role_name, role_color="9e9e9e",
                    name_exclude_cf=None, name_any_role=False,
                    extra_find=None, blank_serial_find=None,
                    create_serial_empty_string=False, log_label=None,
-                   default_model=None):
+                   default_model=None, platform_name=None):
     """Generic device ensure shared by every single-device family.
 
     Flow: serial match (role-scoped, or any-role when adopt_any_role so an
@@ -548,6 +634,7 @@ def _ensure_device(*, probe, manufacturer, role_name, role_color="9e9e9e",
     site_id = get_or_create_site(site_name)
     dtype_id = get_or_create_device_type(probe.get("model") or default_model,
                                          mfr_id, model_map)
+    platform_id = get_or_create_platform(platform_name, manufacturer_id=mfr_id) if platform_name else None
     name = name or _device_name(probe, prefix=prefix)
     api = get_netbox()
     dev = None
@@ -577,6 +664,8 @@ def _ensure_device(*, probe, manufacturer, role_name, role_color="9e9e9e",
     payload = {"name": name, "status": "active", "site": site_id,
                "device_type": dtype_id, "role": role_id,
                "custom_fields": _successful_reconciliation_fields(dev, cf)}
+    if platform_id is not None:
+        payload["platform"] = platform_id
     if not _invalid_serial(serial):
         payload["serial"] = serial
     elif create_serial_empty_string:
@@ -627,34 +716,46 @@ def ensure_server_device(probe):
             return named[0]
         return None
 
+    mfr_name = probe.get("manufacturer") or "HPE"
     return _ensure_device(
         probe=probe,
-        manufacturer=probe.get("manufacturer") or "HPE",
+        manufacturer=mfr_name,
         role_name=SERVER_ROLE,                 # default role color
         model_map=SERVER_MODEL_MAP, prefix="server", log_label="Server",
         name_exclude_cf="storage_ip",          # a same-named storage isn't a server
         blank_serial_find=_blank_serial_find,
         create_serial_empty_string=True,       # server create sends serial:""
+        platform_name=resolve_device_platform(
+            "server", firmware=probe.get("firmware") or probe.get("ilo_firmware"),
+            manufacturer=mfr_name, model=probe.get("model")),
         cf={"bmc_ip": probe["ip"], "redfish_enabled": True})
 
 def ensure_storage_device(probe):
+    mfr_name = probe.get("manufacturer") or DEFAULT_MFR
     return _ensure_device(
         probe=probe,
-        manufacturer=probe.get("manufacturer") or DEFAULT_MFR,
+        manufacturer=mfr_name,
         role_name=STORAGE_ROLE, role_color="2196f3",
         model_map=STORAGE_MODEL_MAP, prefix="storage", log_label="Storage",
         name_exclude_cf="bmc_ip",   # a same-named server isn't storage
+        platform_name=resolve_device_platform(
+            "storage", firmware=probe.get("firmware"),
+            manufacturer=mfr_name, model=probe.get("model")),
         cf={"storage_ip": probe["ip"], "storage_enabled": True,
             "storage_health": probe.get("health"),
             "storage_firmware": probe.get("firmware"),
             "storage_model": probe.get("model")})
 
 def ensure_san_switch_device(probe):
+    mfr_name = probe.get("manufacturer") or "Brocade"
     return _ensure_device(
         probe=probe,
-        manufacturer=probe.get("manufacturer") or "Brocade",
+        manufacturer=mfr_name,
         role_name=SWITCH_ROLE, role_color="f44336",
         model_map=SWITCH_MODEL_MAP, prefix="san", log_label="SAN switch",
+        platform_name=resolve_device_platform(
+            "san", firmware=probe.get("firmware"),
+            manufacturer=mfr_name, model=probe.get("model")),
         cf={"san_switch_ip": probe["ip"], "san_switch_enabled": True,
             "san_switch_wwn": probe.get("wwn"),
             "san_switch_firmware": probe.get("firmware"),
@@ -671,12 +772,17 @@ def _ensure_cisco_node(probe, stack_role=None, stack_members=None,
     if stack_role:    cf["cisco_stack_role"] = stack_role
     if stack_members: cf["cisco_stack_members"] = stack_members
     if stack_peer:    cf["cisco_stack_peer"] = stack_peer
+    mfr_name = probe.get("manufacturer") or "Cisco"
     return _ensure_device(
         probe=probe,
-        manufacturer=probe.get("manufacturer") or "Cisco",
+        manufacturer=mfr_name,
         role_name=CISCO_ROLE, role_color="009688",
         model_map=CISCO_MODEL_MAP, prefix="cisco", log_label="Cisco switch",
-        adopt_any_role=True, cf=cf)
+        adopt_any_role=True,
+        platform_name=resolve_device_platform(
+            "cisco", firmware=probe.get("firmware"),
+            manufacturer=mfr_name, model=probe.get("model")),
+        cf=cf)
 
 
 def ensure_cisco_device(probe, stack=None):
@@ -730,7 +836,9 @@ def _ensure_fortigate_node(probe, ha_role=None, ha_group=None, ha_mode=None,
         manufacturer=probe.get("manufacturer") or "Fortinet",
         role_name=FORTIGATE_ROLE, role_color="c62828",
         model_map=FORTIGATE_MODEL_MAP, prefix="fortigate", log_label="FortiGate",
-        adopt_any_role=True, cf=cf)
+        adopt_any_role=True,
+        platform_name=resolve_device_platform("fortigate", manufacturer="Fortinet"),
+        cf=cf)
 
 
 def ensure_fortigate_device(probe, ha=None):
@@ -857,7 +965,9 @@ def _ensure_fortiweb_node(probe, extra, ha_role=None, ha_group=None,
         role_name=FORTIWEB_ROLE, role_color="c62828",
         model_map=None, prefix="fortiweb", log_label="FortiWeb",
         default_model="FortiWeb",
-        adopt_any_role=True, cf=cf)
+        adopt_any_role=True,
+        platform_name=resolve_device_platform("fortiweb", manufacturer="Fortinet"),
+        cf=cf)
 
 
 def ensure_fortiweb_device(probe, extra=None):
@@ -924,6 +1034,7 @@ def ensure_mikrotik_device(probe, extra=None):
         model_map=None, prefix="mikrotik", log_label="MikroTik",
         default_model="MikroTik RouterOS",
         adopt_any_role=True,
+        platform_name=resolve_device_platform("mikrotik", manufacturer="MikroTik"),
         cf={
             "mikrotik_ip": probe["ip"],
             "mikrotik_enabled": True,
@@ -960,6 +1071,7 @@ def ensure_ftd_device(ftd, fmc_ip=None):
         # adopt/reconcile by name+site so the record is never duplicated.
         name_any_role=True,
         default_model="Cisco FTD",
+        platform_name=resolve_device_platform("ftd", manufacturer="Cisco"),
         cf={"ftd_ip": mgmt_ip, "ftd_enabled": True,
             "ftd_model": ftd.get("model"),
             "ftd_firmware": ftd.get("sw_version"),
@@ -1030,7 +1142,14 @@ def ensure_fmc_record(fmc_ip, fmc_info):
         return ("vm", vm_obj.id)
 
     if dev_obj is not None:
-        _device_endpoint(api).update([{"id": dev_obj.id, "custom_fields": {"fmc_firmware": version}}], current=dev_obj)
+        mfr_id = get_or_create_manufacturer("Cisco")
+        plat_id = get_or_create_platform(
+            resolve_device_platform("fmc", manufacturer="Cisco"),
+            manufacturer_id=mfr_id)
+        upd = {"id": dev_obj.id, "custom_fields": {"fmc_firmware": version}}
+        if plat_id is not None:
+            upd["platform"] = plat_id
+        _device_endpoint(api).update([upd], current=dev_obj)
         log("INFO", f"  FMC device updated: {dev_obj.name} (id={dev_obj.id}, version={version})")
         return ("device", dev_obj.id)
 
@@ -1046,6 +1165,7 @@ def ensure_fmc_record(fmc_ip, fmc_info):
         site_ip=bare_ip, site_host=hostname or name,
         adopt_any_role=True, name_any_role=True,
         default_model="Cisco Secure Firewall Management Center",
+        platform_name=resolve_device_platform("fmc", manufacturer="Cisco"),
         cf={"fmc_firmware": version, "ftd_fmc": bare_ip},
     )
     ensure_primary_ip(dev_id, bare_ip, name)
@@ -1094,6 +1214,9 @@ def ensure_ap_device(ap, wlc_name, role_name=None, manufacturer="Ruckus",
                 for d in api.dcim.devices.filter(name=name, site_id=site_id))
     if clash:
         name = f"{name} ({mac.replace(':', '')[-4:]})"
+    platform_id = get_or_create_platform(
+        resolve_device_platform("ap", manufacturer=manufacturer),
+        manufacturer_id=mfr_id)
     payload = {
         "name": name, "status": "active", "site": site_id,
         "device_type": dtype_id, "role": role_id,
@@ -1105,6 +1228,8 @@ def ensure_ap_device(ap, wlc_name, role_name=None, manufacturer="Ruckus",
             "wap_firmware": ap.get("firmware"),
         }),
     }
+    if platform_id is not None:
+        payload["platform"] = platform_id
     if ap.get("serial") and not _invalid_serial(ap["serial"]):
         payload["serial"] = ap["serial"].strip()
     elif (manufacturer or "").lower() == "ubiquiti":
@@ -1137,6 +1262,7 @@ def ensure_unifi_console(probe, ap_count=0, site_count=0):
         role_name=UNIFI_ROLE, role_color="8e44ad",
         model_map=None, prefix="unifi", log_label="UniFi console",
         default_model="UniFi OS Console",
+        platform_name=resolve_device_platform("unifi", manufacturer="Ubiquiti"),
         # console re-IP: fall back to the management-IP custom field
         extra_find=lambda api, role_id: next(
             iter(api.dcim.devices.filter(cf_unifi_ip=probe["ip"])), None),
@@ -1161,6 +1287,7 @@ def _ensure_nvr_device(probe, manufacturer, role_name):
         model_map=None, prefix="nvr", log_label="NVR",
         site_ip=probe.get("reported_ip") or probe["ip"],
         default_model="NVR",
+        platform_name=resolve_device_platform("nvr", manufacturer=manufacturer),
         cf={"nvr_ip": probe["ip"], "nvr_enabled": True,
             "nvr_model": probe.get("model"),
             "nvr_firmware": probe.get("firmware")})
@@ -1300,10 +1427,15 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
         cf["cam_mac"] = cam["mac"]
     if cam.get("firmware"):
         cf["cam_firmware"] = cam["firmware"]
+    platform_id = get_or_create_platform(
+        resolve_device_platform("camera", manufacturer=manufacturer or "Hikvision"),
+        manufacturer_id=mfr_id)
     payload = {"name": name, "status": "active", "site": site_id,
                "device_type": dtype_id, "role": role_id,
                "custom_fields": _successful_reconciliation_fields(dev, cf),
                **({"serial": serial} if not _invalid_serial(serial) else {})}
+    if platform_id is not None:
+        payload["platform"] = platform_id
     if dev:
         _device_endpoint(api).update([{"id": dev.id, **payload}], current=dev)
         return dev.id
@@ -1657,16 +1789,23 @@ def ensure_ruckus_device(probe, role, vip):
           "wlc_ha_role": role}
     if vip:
         cf["wlc_vip"] = vip
+    platform_id = get_or_create_platform(
+        resolve_device_platform("ruckus", manufacturer="Ruckus"),
+        manufacturer_id=mfr_id)
     payload = {"name": name, "status": "active", "site": site_id,
                "device_type": dtype_id, "role": role_id,
                "custom_fields": _successful_reconciliation_fields(dev, cf),
                **({"serial": serial} if not _invalid_serial(serial) else {})}
+    if platform_id is not None:
+        payload["platform"] = platform_id
     if dev:
         if role == "secondary":
             # never overwrite cluster identity from a secondary-unit probe
-            _device_endpoint(api).update([{"id": dev.id, "status": "active",
-                                           "custom_fields": _successful_reconciliation_fields(dev, cf)}],
-                                          current=dev)
+            upd = {"id": dev.id, "status": "active",
+                   "custom_fields": _successful_reconciliation_fields(dev, cf)}
+            if platform_id is not None:
+                upd["platform"] = platform_id
+            _device_endpoint(api).update([upd], current=dev)
         else:
             _device_endpoint(api).update([{"id": dev.id, **payload}], current=dev)
         log("INFO", f"  ZD updated: {name} (id={dev.id})")
