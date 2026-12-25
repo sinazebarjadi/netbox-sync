@@ -440,7 +440,8 @@ def test_ensure_cisco_device_creates_with_custom_fields(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     dev_id = nbx.ensure_cisco_device({
         "ip": "192.0.2.65", "serial": "FOC2345X0AB", "model": "C9300-48U",
@@ -1052,7 +1053,8 @@ def test_ensure_ruckus_device_cluster_and_secondary_preserves(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     vip_probe = {"ip": "172.31.2.202", "serial": "352138000XXX",
                  "model": "ZD1200", "hostname": "WLC-Controller_02",
@@ -1085,7 +1087,8 @@ def test_ensure_fortigate_device_creates(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     nbx.ensure_fortigate_device({
         "ip": "192.0.2.70", "serial": "FGT60FTK2100XXXX",
@@ -1114,7 +1117,8 @@ def test_ensure_fortigate_device_cluster_creates_two_devices_shared_ip(monkeypat
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
     # stub the IP assignment (hits ipam); we only assert it's invoked per node
     primaries, shared = [], []
     monkeypatch.setattr(nbx, "ensure_primary_ip",
@@ -1157,7 +1161,8 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
     primaries, shared = [], []
     monkeypatch.setattr(nbx, "ensure_primary_ip",
                         lambda d, ip, h=None: primaries.append((d, ip)) or 1)
@@ -1195,6 +1200,68 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
                              if getattr(p, "serial", None) == "FOC0000TEST").id
 
 
+def test_ensure_cisco_device_creates_virtual_chassis(monkeypatch):
+    """2-member stack creates a VirtualChassis, assigns vc_position 1/2
+    before setting master, and handles role/position swaps safely."""
+    devices_ep = FakeEndpoint()
+    vc_ep = FakeEndpoint()
+    monkeypatch.setattr(nbx, "get_netbox",
+                        lambda: _fake_api(devices=devices_ep, virtual_chassis=vc_ep))
+    monkeypatch.setattr(nbx, "get_or_create_manufacturer", lambda n: 11)
+    monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
+    monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
+    monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
+    monkeypatch.setattr(nbx, "resolve_site", lambda h, i: "HQ")
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
+    monkeypatch.setattr(nbx, "ensure_primary_ip", lambda *a, **k: 1)
+    monkeypatch.setattr(nbx, "ensure_shared_primary_ip", lambda *a, **k: 2)
+
+    stack = [
+        {"member": 1, "role": "Active", "mac": "247e.1269.0200",
+         "state": "Ready", "serial": "FOC0000TEST"},
+        {"member": 2, "role": "Standby", "mac": "247e.12e4.a300",
+         "state": "Ready", "serial": "FCW2148F0RA"},
+    ]
+    active_id = nbx.ensure_cisco_device({
+        "ip": "172.31.1.254", "serial": "FOC0000TEST",
+        "model": "C9300-48P", "hostname": "R4-Core-LAN-SW",
+        "manufacturer": "Cisco", "firmware": "17.9.4"}, stack=stack)
+
+    assert len(vc_ep.created) == 1
+    assert vc_ep.created[0]["name"] == "R4-Core-LAN-SW"
+    assert vc_ep.created[0]["domain"] == "HQ"
+    assert "master" not in vc_ep.created[0]
+    vc_id = vc_ep.items[0].id
+    assert vc_ep.updated[-1]["id"] == vc_id
+    assert vc_ep.updated[-1]["master"] == active_id
+
+    by_serial = {d.serial: d for d in devices_ep.items}
+    assert by_serial["FOC0000TEST"].virtual_chassis == vc_id
+    assert by_serial["FOC0000TEST"].vc_position == 1
+    assert by_serial["FCW2148F0RA"].virtual_chassis == vc_id
+    assert by_serial["FCW2148F0RA"].vc_position == 2
+
+    # Position swap clears existing vc_position before reassigning
+    swapped = [
+        {"member": 2, "role": "Standby", "mac": "247e.1269.0200",
+         "state": "Ready", "serial": "FOC0000TEST"},
+        {"member": 1, "role": "Active", "mac": "247e.12e4.a300",
+         "state": "Ready", "serial": "FCW2148F0RA"},
+    ]
+    for d in devices_ep.items:
+        d.virtual_chassis_id = d.virtual_chassis
+    vc_ep.items[0].master = active_id
+    new_active = nbx.ensure_cisco_device({
+        "ip": "172.31.1.254", "serial": "FCW2148F0RA",
+        "model": "C9300-48P", "hostname": "R4-Core-LAN-SW",
+        "manufacturer": "Cisco", "firmware": "17.9.4"}, stack=swapped)
+    assert new_active == by_serial["FCW2148F0RA"].id
+    assert by_serial["FCW2148F0RA"].vc_position == 1
+    assert by_serial["FOC0000TEST"].vc_position == 2
+    assert vc_ep.items[0].master == new_active
+
+
 def test_ensure_cisco_device_single_member_one_device(monkeypatch):
     devices_ep = FakeEndpoint()
     monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(devices=devices_ep))
@@ -1202,7 +1269,8 @@ def test_ensure_cisco_device_single_member_one_device(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     nbx.ensure_cisco_device({
         "ip": "10.31.1.103", "serial": "JAE0000TEST",

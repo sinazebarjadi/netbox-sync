@@ -785,11 +785,86 @@ def _ensure_cisco_node(probe, stack_role=None, stack_members=None,
         cf=cf)
 
 
+def ensure_cisco_virtual_chassis(vc_name, member_rows, master_dev_id, site_name=None):
+    """Group Cisco stack member devices into a native NetBox VirtualChassis,
+    assigning `vc_position` per switch number and setting `master` to the
+    active switch. No-op when `dcim.virtual_chassis` is absent (unit fakes)."""
+    if not vc_name or not member_rows or not master_dev_id:
+        return None
+    api = get_netbox()
+    vc_ep = getattr(getattr(api, "dcim", None), "virtual_chassis", None)
+    if vc_ep is None:
+        return None
+    vc_name = str(vc_name).strip()[:64]
+    domain = (site_name or "").strip()[:30]
+    desc = f"netbox-sync: Cisco stack ({vc_name})"[:200]
+
+    vc = vc_ep.get(name=vc_name)
+    if vc is None:
+        target_ids = [dev_id for dev_id, _ in member_rows]
+        for dev_id in target_ids:
+            dev_rec = api.dcim.devices.get(id=dev_id)
+            cur_vc = getattr(dev_rec, "virtual_chassis", None) if dev_rec else None
+            if cur_vc is not None:
+                vc_id = getattr(cur_vc, "id", cur_vc)
+                vc = vc_ep.get(id=vc_id)
+                if vc is not None:
+                    break
+    if vc is None:
+        payload = {"name": vc_name, "description": desc}
+        if domain:
+            payload["domain"] = domain
+        vc = vc_ep.create(payload)
+    vc_id = vc.id
+
+    target_by_id = {dev_id: pos for dev_id, pos in member_rows}
+    cur_members = list(api.dcim.devices.filter(virtual_chassis_id=vc_id))
+    cur_master = getattr(vc, "master", None)
+    cur_master_id = getattr(cur_master, "id", cur_master) if cur_master is not None else None
+    if cur_master_id is not None and cur_master_id not in target_by_id:
+        vc_ep.update([{"id": vc_id, "master": None}])
+        cur_master_id = None
+
+    devices_ep = _device_endpoint(api)
+    clear_updates = []
+    for cm in cur_members:
+        want_pos = target_by_id.get(cm.id)
+        cur_pos = getattr(cm, "vc_position", None)
+        if want_pos is None:
+            clear_updates.append({"id": cm.id, "virtual_chassis": None, "vc_position": None})
+        elif cur_pos is not None and cur_pos != want_pos:
+            # Clear conflicting vc_position first so member renumbering never
+            # trips dcim_device_unique_virtual_chassis_vc_position.
+            clear_updates.append({"id": cm.id, "vc_position": None})
+    if clear_updates:
+        devices_ep.update(clear_updates, report=False)
+
+    assign_updates = []
+    for dev_id, pos in member_rows:
+        assign_updates.append({"id": dev_id, "virtual_chassis": vc_id, "vc_position": pos})
+    if assign_updates:
+        devices_ep.update(assign_updates, report=False)
+
+    vc_patch = {}
+    if getattr(vc, "name", None) != vc_name:
+        vc_patch["name"] = vc_name
+    if domain and (getattr(vc, "domain", None) or "") != domain:
+        vc_patch["domain"] = domain
+    if (getattr(vc, "description", None) or "") != desc:
+        vc_patch["description"] = desc
+    if cur_master_id != master_dev_id:
+        vc_patch["master"] = master_dev_id
+    if vc_patch:
+        vc_ep.update([{"id": vc_id, **vc_patch}])
+    return vc_id
+
+
 def ensure_cisco_device(probe, stack=None):
     """Ensure NetBox devices for a Cisco switch. Single unit -> one device.
     A stack -> ONE device PER MEMBER, each with its own chassis serial, all
-    sharing the same mgmt IP (standby via the 'HA' VRF, role vrrp). Returns
-    the ACTIVE member's device id (interfaces/VLANs/cables attach there)."""
+    sharing the same mgmt IP (standby via the 'HA' VRF, role vrrp), grouped into
+    a native NetBox VirtualChassis. Returns the ACTIVE member's device id
+    (interfaces/VLANs/cables attach there)."""
     members = [m for m in (stack or []) if m.get("serial")]
     if len(members) < 2:
         return _ensure_cisco_node(probe)
@@ -797,6 +872,7 @@ def ensure_cisco_device(probe, stack=None):
     active = next((m for m in members if m["role"] == "Active"), members[0])
     n = len(members)
     active_id = None
+    member_rows = []
     for m in members:
         is_active = (m["serial"] == active["serial"])
         peer = active if not is_active else \
@@ -812,11 +888,19 @@ def ensure_cisco_device(probe, stack=None):
             stack_members=n,
             stack_peer=(f"{peer.get('hostname') or 'M' + str(peer['member'])} "
                         f"({peer['serial']})" if peer else None))
+        member_rows.append((dev_id, int(m["member"])))
         if is_active:
             ensure_primary_ip(dev_id, probe["ip"], node_probe.get("hostname"))
             active_id = dev_id
         else:
             ensure_shared_primary_ip(dev_id, probe["ip"], node_probe.get("hostname"))
+    if active_id and member_rows:
+        try:
+            site_name = resolve_site(probe.get("hostname") or "", probe["ip"])
+            vc_name = probe.get("hostname") or f"cisco-{probe['ip'].replace('.', '-')}"
+            ensure_cisco_virtual_chassis(vc_name, member_rows, active_id, site_name=site_name)
+        except Exception as e:
+            log("WARN", f"  VirtualChassis sync failed for {probe.get('hostname') or probe['ip']}: {e}")
     return active_id
 
 def _ensure_fortigate_node(probe, ha_role=None, ha_group=None, ha_mode=None,
