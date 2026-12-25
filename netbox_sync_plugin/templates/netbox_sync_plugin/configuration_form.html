@@ -56,9 +56,9 @@
                 <h2 class="nbx-card-title">{{ heading }}</h2>
                 {% if heading == "Virtualization and host cabling" %}
                   <p class="nbx-card-sub">
-                    Multi-vCenter endpoints are best managed as separate sources in
+                    vCenter endpoints and credentials are managed as separate sources in
                     <a href="{% url 'plugins:netbox_sync_plugin:collectors' %}?family=vcenter" style="color: var(--nbx-accent);">Sources &rarr; vCenter</a>.
-                    Defaults below govern global host cabling and fallback options.
+                    Defaults below govern global vCenter sync and host cabling behavior.
                   </p>
                 {% endif %}
               </div>

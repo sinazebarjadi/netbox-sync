@@ -187,7 +187,6 @@ FRIENDLY_LABELS = {
     "POWER_SYNC_ENABLED": "Enable rack power utilization sync",
     "POWER_FEED_MAX_UTIL": "Power feed warning threshold (%)",
     "POWER_DEFAULT_WATTS": "Fallback device power draw (Watts)",
-    "VCENTERS": "Legacy vCenters (manage multi-vCenter in Sources)",
     "VCENTER_DC_SITE_MAP": "Global Datacenter to Site overrides",
     "VCENTER_SYNC_ENABLED": "Enable vCenter synchronization",
     "HOST_CABLING_ENABLED": "Sync ESXi host physical cabling",
@@ -203,7 +202,7 @@ class GeneralSettingsForm(ConfigurationForm):
         "issue_message_max_length", "include_assetexplorer", "STORAGE_AUTH_HASH",
         "SCAN_WORKERS", "OFFLINE_THRESHOLD", "LOG_LEVEL", "SWITCH_STRICT_HOST_KEY",
         "POWER_SYNC_ENABLED", "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS",
-        "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED",
+        "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED",
         "HOST_CABLING_ENABLED", "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED",
     )
     _secret_names = ()
@@ -216,7 +215,7 @@ class GeneralSettingsForm(ConfigurationForm):
         ("Inventory and power", ("STORAGE_AUTH_HASH", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED",
                                  "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS")),
         ("Virtualization and host cabling", (
-            "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED", "HOST_CABLING_ENABLED",
+            "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED", "HOST_CABLING_ENABLED",
             "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED")),
     )
 

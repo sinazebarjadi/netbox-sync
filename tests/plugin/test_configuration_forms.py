@@ -32,6 +32,7 @@ def test_forms_initial_values_and_blank_secrets():
     assert [name for name, _ in general.fieldsets] == [
         "Connections", "Execution", "Scheduling and history",
         "Inventory and power", "Virtualization and host cabling"]
+    assert "VCENTERS" not in general.fields
     collectors = CollectorsForm(revision=selected)
     assert collectors.initial["BMC_RANGES"] == ""
     assert collectors.initial["BMC_RANGES_action"] == "disabled"
