@@ -91,8 +91,117 @@ def iter_dc_vms(si):
         view.Destroy()
 
 
-def _nic_list(vm):
-    """Per-NIC info: config hardware MAC/port-group + guest IPs keyed by MAC."""
+def _parse_dvs_vlan(vlan_cfg):
+    """Extract (vlan_id, trunk_vids, trunk_all) from a pyVmomi DVS VlanSpec."""
+    if vlan_cfg is None:
+        return None, [], False
+    raw = getattr(vlan_cfg, "vlanId", None)
+    if isinstance(raw, bool):
+        return None, [], False
+    if isinstance(raw, int):
+        return (raw if 1 <= raw <= 4094 else None), [], False
+    if isinstance(raw, (list, tuple)):
+        vids = set()
+        trunk_all = False
+        for r in raw:
+            start = getattr(r, "start", None)
+            end = getattr(r, "end", None)
+            if not isinstance(start, int) or not isinstance(end, int) or end < start:
+                continue
+            if end - start >= 4000 or (start == 0 and end >= 4094):
+                trunk_all = True
+                continue
+            lo, hi = max(1, start), min(4094, end)
+            if hi - lo <= 128:
+                vids.update(range(lo, hi + 1))
+        return None, sorted(vids), trunk_all
+    return None, [], False
+
+
+def _collect_portgroups(si):
+    """Collect DVS portgroups and ESXi standard vSwitch portgroup VLAN maps."""
+    dvpg_by_key = {}
+    std_by_host = {}
+    std_name_vids = {}
+    content = getattr(si, "content", None)
+    vmgr = getattr(content, "viewManager", None)
+    root = getattr(content, "rootFolder", None)
+    if not vmgr or not root:
+        return {"dvpg_by_key": dvpg_by_key, "std_by_host": std_by_host, "std_by_name": {}}
+
+    dv_type = getattr(getattr(vim, "dvs", None), "DistributedVirtualPortgroup", None)
+    if dv_type is not None:
+        view = None
+        try:
+            view = vmgr.CreateContainerView(root, [dv_type], True)
+            for pg in view.view:
+                key = getattr(pg, "key", None)
+                if not key:
+                    continue
+                cfg = getattr(pg, "config", None)
+                dpc = getattr(cfg, "defaultPortConfig", None)
+                vid, trunk_vids, trunk_all = _parse_dvs_vlan(getattr(dpc, "vlan", None))
+                dvpg_by_key[str(key)] = {
+                    "name": getattr(pg, "name", None) or str(key),
+                    "vlan_id": vid,
+                    "trunk_vids": trunk_vids,
+                    "trunk_all": trunk_all,
+                }
+        except Exception as exc:
+            log("DEBUG", f"  vCenter DVS portgroup view skipped: {exc}")
+        finally:
+            if view is not None:
+                try:
+                    view.Destroy()
+                except Exception:
+                    pass
+
+    host_type = getattr(vim, "HostSystem", None)
+    if host_type is not None:
+        view = None
+        try:
+            view = vmgr.CreateContainerView(root, [host_type], True)
+            for host in view.view:
+                hname = (getattr(host, "name", None) or "").strip()
+                net_cfg = getattr(getattr(host, "config", None), "network", None)
+                for pg in (getattr(net_cfg, "portgroup", None) or []):
+                    spec = getattr(pg, "spec", None)
+                    pg_name = (getattr(spec, "name", None) or "").strip()
+                    vid = getattr(spec, "vlanId", None)
+                    if not pg_name or not isinstance(vid, int) or isinstance(vid, bool):
+                        continue
+                    if 1 <= vid <= 4094:
+                        if hname:
+                            std_by_host[(hname, pg_name)] = vid
+                        std_name_vids.setdefault(pg_name, set()).add(vid)
+        except Exception as exc:
+            log("DEBUG", f"  vCenter host portgroup view skipped: {exc}")
+        finally:
+            if view is not None:
+                try:
+                    view.Destroy()
+                except Exception:
+                    pass
+
+    std_by_name = {k: next(iter(v)) for k, v in std_name_vids.items() if len(v) == 1}
+    return {
+        "dvpg_by_key": dvpg_by_key,
+        "std_by_host": std_by_host,
+        "std_by_name": std_by_name,
+    }
+
+
+def _nic_list(vm, portgroups=None):
+    """Per-NIC info: config hardware MAC/port-group/VLAN + guest IPs keyed by MAC."""
+    pg_map = portgroups or {}
+    dvpg_by_key = pg_map.get("dvpg_by_key") or {}
+    std_by_host = pg_map.get("std_by_host") or {}
+    std_by_name = pg_map.get("std_by_name") or {}
+    host_name = ""
+    rt = getattr(vm, "runtime", None)
+    if rt and getattr(rt, "host", None):
+        host_name = (getattr(rt.host, "name", None) or "").strip()
+
     guest_ips = {}
     if vm.guest and vm.guest.net:
         for n in vm.guest.net:
@@ -106,15 +215,46 @@ def _nic_list(vm):
         if not isinstance(dev, vim.vm.device.VirtualEthernetCard):
             continue
         network = ""
-        if hasattr(dev.backing, "network") and dev.backing.network:
-            network = dev.backing.network.name
-        elif hasattr(dev.backing, "port") and dev.backing.port:
-            network = getattr(dev.backing.port, "portgroupKey", "") or ""
+        vlan_id = None
+        trunk_vids = []
+        trunk_all = False
+        backing = getattr(dev, "backing", None)
+        if hasattr(backing, "port") and backing.port:
+            pg_key = str(getattr(backing.port, "portgroupKey", "") or "")
+            dv = dvpg_by_key.get(pg_key)
+            if dv:
+                network = dv.get("name") or pg_key
+                vlan_id = dv.get("vlan_id")
+                trunk_vids = list(dv.get("trunk_vids") or [])
+                trunk_all = bool(dv.get("trunk_all"))
+            else:
+                network = pg_key
+        elif hasattr(backing, "network") and backing.network:
+            net_obj = backing.network
+            net_key = getattr(net_obj, "key", None)
+            dv = dvpg_by_key.get(str(net_key)) if net_key else None
+            if dv:
+                network = dv.get("name") or getattr(net_obj, "name", "") or str(net_key)
+                vlan_id = dv.get("vlan_id")
+                trunk_vids = list(dv.get("trunk_vids") or [])
+                trunk_all = bool(dv.get("trunk_all"))
+            else:
+                network = getattr(net_obj, "name", "") or ""
+                if network:
+                    vlan_id = std_by_host.get((host_name, network)) or std_by_name.get(network)
+        elif getattr(backing, "opaqueNetworkName", None):
+            network = str(getattr(backing, "opaqueNetworkName") or "")
+
         g = guest_ips.get((dev.macAddress or "").lower(), {})
+        guest_net = (g.get("network") or "").strip()
+        resolved_net = guest_net if (guest_net and not guest_net.startswith("dvportgroup-")) else (network or guest_net)
         nics.append({
             "label": dev.deviceInfo.label,
             "mac": dev.macAddress,
-            "network": g.get("network") or network,
+            "network": resolved_net,
+            "vlan_id": vlan_id,
+            "trunk_vids": trunk_vids,
+            "trunk_all": trunk_all,
             "connected": bool(dev.connectable.connected) if dev.connectable else False,
             "ips": g.get("ips", []),
         })
@@ -159,7 +299,7 @@ def _attrs(vm):
     return out
 
 
-def extract_vm(vm, datacenter, vcenter):
+def extract_vm(vm, datacenter, vcenter, portgroups=None):
     """Normalize one vim.VirtualMachine into a plain dict for the writer."""
     cfg, g, r = vm.config, vm.guest, vm.runtime
     host, cluster = "", ""
@@ -188,7 +328,7 @@ def extract_vm(vm, datacenter, vcenter):
         "datacenter": datacenter,
         "vcenter": vcenter,
         "datastores": datastores,
-        "nics": _nic_list(vm),
+        "nics": _nic_list(vm, portgroups=portgroups),
         "disks": _disk_list(vm),
         "attrs": _attrs(vm),
     }
@@ -211,7 +351,8 @@ def collect_all():
             result[name] = []
             continue
         try:
-            vms = [extract_vm(vm, dc, name) for dc, vm in iter_dc_vms(si)]
+            pgs = _collect_portgroups(si)
+            vms = [extract_vm(vm, dc, name, portgroups=pgs) for dc, vm in iter_dc_vms(si)]
             result[name] = vms
             log("INFO", f"vCenter {name}: collected {len(vms)} VMs")
         except Exception as e:

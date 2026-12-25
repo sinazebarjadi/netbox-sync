@@ -157,6 +157,8 @@ def _fresh(monkeypatch):
     vs._CLUSTER_CACHE.clear()
     vs._SITE_CACHE.clear()
     vs._PLATFORM_CACHE.clear()
+    vs._SITE_VLAN_CACHE.clear()
+    vs._PREFIX_VLAN_CACHE.clear()
     return nb
 
 
@@ -286,4 +288,54 @@ def test_sweep_deleted_vms_removes_absent_and_legacy_alias_but_keeps_powered_off
     assert remaining["live-off"].status == "offline"
     assert failed_vc_vm.name in remaining
     assert manual_vm.name in remaining
+
+
+def test_sync_vm_links_interfaces_to_vlans(monkeypatch):
+    nb = _fresh(monkeypatch)
+    nb.ipam.vlan_groups = FakeEndpoint()
+    nb.ipam.vlans = FakeEndpoint()
+    nb.ipam.prefixes = FakeEndpoint()
+
+    site = nb.dcim.sites.create({"name": "HQ", "slug": "hq", "status": "active"})
+    g_manual = nb.ipam.vlan_groups.create({"name": "Manual", "slug": "manual", "description": "", "scope_type": "dcim.site", "scope_id": site.id})
+    g_sw1 = nb.ipam.vlan_groups.create({"name": "BD1", "slug": "bd1", "description": "netbox-sync: sw1", "scope_type": "dcim.site", "scope_id": site.id})
+    g_sw2 = nb.ipam.vlan_groups.create({"name": "BD2", "slug": "bd2", "description": "netbox-sync: sw2", "scope_type": "dcim.site", "scope_id": site.id})
+
+    v54_sw1 = nb.ipam.vlans.create({"vid": 54, "name": "Servers-54-sw1", "group": g_sw1.id, "group_id": g_sw1.id})
+    v54_sw2 = nb.ipam.vlans.create({"vid": 54, "name": "Servers-54-sw2", "group": g_sw2.id, "group_id": g_sw2.id})
+    v60_manual = nb.ipam.vlans.create({"vid": 60, "name": "Kube-60-manual", "group": g_manual.id, "group_id": g_manual.id})
+    v60_sw1 = nb.ipam.vlans.create({"vid": 60, "name": "Kube-60-sw1", "group": g_sw1.id, "group_id": g_sw1.id})
+    v107_sw1 = nb.ipam.vlans.create({"vid": 107, "name": "DMZ-107", "group": g_sw1.id, "group_id": g_sw1.id})
+
+    # Prefix explicitly links 192.0.2.0/24 to v54_sw2 (not v54_sw1)
+    nb.ipam.prefixes.create({
+        "prefix": "192.0.2.0/24",
+        "site": site.id, "site_id": site.id,
+        "vlan": v54_sw2.id, "vlan_id": v54_sw2.id,
+    })
+
+    v = _vm(
+        name="vm-vlan-test",
+        uuid="u-vlan",
+        nics=[
+            # 1) IP matches Prefix -> selects v54_sw2 over v54_sw1
+            {"label": "Network adapter 1", "mac": "00:50:56:00:00:01", "network": "CabVMS", "vlan_id": 54, "connected": True, "ips": ["192.0.2.50"]},
+            # 2) No IP, explicit DVS vlan_id -> prefers switch group v60_sw1 over manual v60_manual
+            {"label": "Network adapter 2", "mac": "00:50:56:00:00:02", "network": "DV-Kube", "vlan_id": 60, "connected": True, "ips": []},
+            # 3) No IP, no vlan_id -> parses VID from portgroup name 'VLAN-107(2.0)' -> v107_sw1
+            {"label": "Network adapter 3", "mac": "00:50:56:00:00:03", "network": "VLAN-107(2.0-23)", "connected": True, "ips": []},
+            # 4) DVS Trunk portgroup -> tagged_vlans
+            {"label": "Network adapter 4", "mac": "00:50:56:00:00:04", "network": "DV-Trunk", "trunk_vids": [60, 107], "connected": True, "ips": []},
+        ],
+    )
+    vs.sync_vm(v)
+    ifaces = {i.name: i for i in nb.virtualization.interfaces.all()}
+    assert ifaces["Network adapter 1"].mode == "access"
+    assert ifaces["Network adapter 1"].untagged_vlan == v54_sw2.id
+    assert ifaces["Network adapter 2"].mode == "access"
+    assert ifaces["Network adapter 2"].untagged_vlan == v60_sw1.id
+    assert ifaces["Network adapter 3"].mode == "access"
+    assert ifaces["Network adapter 3"].untagged_vlan == v107_sw1.id
+    assert ifaces["Network adapter 4"].mode == "tagged"
+    assert ifaces["Network adapter 4"].tagged_vlans == [v60_sw1.id, v107_sw1.id]
 

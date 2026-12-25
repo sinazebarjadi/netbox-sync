@@ -8,6 +8,9 @@ and VirtualDisks, plus vc_* custom fields for full vCenter fidelity.
 Idempotent: re-running updates in place, creates nothing twice. Only writes
 when VCENTER_SYNC_ENABLED and VMs were collected.
 """
+import ipaddress
+import re
+
 from netbox_sync.config import VCENTER_SYNC_ENABLED, log
 from netbox_sync.netbox import _get_or_create, _safe_slug, get_netbox
 from netbox_sync.utils import resolve_site
@@ -44,6 +47,8 @@ _CLUSTER_TYPE_CACHE = {}
 _CLUSTER_CACHE = {}
 _SITE_CACHE = {}
 _PLATFORM_CACHE = {}
+_SITE_VLAN_CACHE = {}
+_PREFIX_VLAN_CACHE = {}
 
 # Datacenter-name -> NetBox site-name. NetBox site names differ from the
 # vCenter Datacenter label in a few cases; everything else falls back to the
@@ -192,12 +197,187 @@ def sync_vm(v):
         vm_id = api.virtualization.virtual_machines.create(payload).id
         created = True
 
-    _sync_interfaces(api, vm_id, v)
+    _sync_interfaces(api, vm_id, v, site_id=site_id)
     _sync_disks(api, vm_id, v["disks"])
     return {"id": vm_id, "created": created}
 
 
-def _sync_interfaces(api, vm_id, v):
+def _obj_id(val):
+    if val is None or isinstance(val, int):
+        return val
+    return getattr(val, "id", None)
+
+
+def _extract_vid_from_network_name(name):
+    """Best-effort 802.1Q VID parse from portgroup names like 'DV-Servers-161' or 'VLAN-107'."""
+    s = (name or "").strip()
+    if not s:
+        return None
+    m = re.search(r"(?i)\bvlan[-_\s]*(\d{1,4})\b", s)
+    if not m:
+        m = re.search(r"(?:^|[-_\s])(\d{1,4})$", s)
+    if not m:
+        return None
+    vid = int(m.group(1))
+    return vid if 1 <= vid <= 4094 else None
+
+
+def _prefix_vlan_entries(api):
+    """Return cached [(IPv4Network, site_id_or_None, vlan_id, vlan_vid)] for prefixes with VLANs."""
+    key = id(api)
+    if key in _PREFIX_VLAN_CACHE:
+        return _PREFIX_VLAN_CACHE[key]
+    ipam = getattr(api, "ipam", None)
+    prefixes_ep = getattr(ipam, "prefixes", None) if ipam else None
+    if prefixes_ep is None:
+        return []
+    entries = []
+    try:
+        for p in list(prefixes_ep.filter()):
+            vlan = getattr(p, "vlan", None)
+            vlan_id = _obj_id(vlan) or getattr(p, "vlan_id", None)
+            if not vlan_id:
+                continue
+            vlan_vid = getattr(vlan, "vid", None) if vlan is not None and not isinstance(vlan, int) else None
+            try:
+                net = ipaddress.ip_network(str(getattr(p, "prefix", "")), strict=False)
+            except ValueError:
+                continue
+            if net.version != 4:
+                continue
+            pfx_site_id = _obj_id(getattr(p, "site", None)) or getattr(p, "site_id", None)
+            if not pfx_site_id:
+                scope_type = str(getattr(p, "scope_type", "") or "").lower()
+                if "site" in scope_type:
+                    pfx_site_id = _obj_id(getattr(p, "scope", None)) or getattr(p, "scope_id", None)
+            entries.append((net, pfx_site_id, int(vlan_id), vlan_vid))
+    except Exception as exc:
+        log("DEBUG", f"  VM VLAN prefix lookup skipped: {exc}")
+        return []
+    _PREFIX_VLAN_CACHE[key] = entries
+    return entries
+
+
+def _site_vlan_catalog(api, site_id):
+    """Map {vid: best_netbox_vlan_id} for a NetBox site.
+
+    Prefers VLANs linked to a NetBox Prefix at the site, then L2 switch
+    VLAN groups, other marker-owned groups, manual groups, and finally direct
+    site-scoped VLANs.
+    """
+    if not site_id:
+        return {}
+    key = (id(api), int(site_id))
+    if key in _SITE_VLAN_CACHE:
+        return _SITE_VLAN_CACHE[key]
+    ipam = getattr(api, "ipam", None)
+    vlans_ep = getattr(ipam, "vlans", None) if ipam else None
+    if vlans_ep is None:
+        return {}
+
+    pfx_vlan_ids = {vid for _, psite, vid, _ in _prefix_vlan_entries(api) if psite == site_id or psite is None}
+    best = {}  # vid -> (sort_tuple, vlan_id)
+
+    def _consider(vid, rank, gid, vlan_id):
+        if not vid or not vlan_id:
+            return
+        score = (0 if vlan_id in pfx_vlan_ids else 1, rank, gid or 0, vlan_id)
+        cur = best.get(vid)
+        if cur is None or score < cur[0]:
+            best[vid] = (score, vlan_id)
+
+    groups_ep = getattr(ipam, "vlan_groups", None)
+    if groups_ep is not None:
+        try:
+            for g in list(groups_ep.filter(scope_type="dcim.site", scope_id=site_id)):
+                desc = str(getattr(g, "description", "") or "")
+                if desc.startswith("netbox-sync:"):
+                    gkey = desc[len("netbox-sync:"):].strip().lower()
+                    rank = 2 if (not gkey or gkey.startswith(("unifi-", "ruckus"))) else 1
+                else:
+                    rank = 3
+                for v in list(vlans_ep.filter(group_id=g.id)):
+                    _consider(getattr(v, "vid", None), rank, g.id, v.id)
+        except Exception as exc:
+            log("DEBUG", f"  VM VLAN group lookup skipped for site {site_id}: {exc}")
+
+    try:
+        for v in list(vlans_ep.filter(site_id=site_id)):
+            _consider(getattr(v, "vid", None), 4, 0, v.id)
+    except Exception:
+        pass
+
+    catalog = {vid: pair[1] for vid, pair in best.items()}
+    _SITE_VLAN_CACHE[key] = catalog
+    return catalog
+
+
+def _prefix_vlan_for_ips(api, site_id, ips, target_vid=None):
+    """Find best matching NetBox VLAN ID from IPv4 addresses via containing Prefix."""
+    entries = _prefix_vlan_entries(api)
+    if not entries or not ips:
+        return None
+    best_score = None
+    best_vlan = None
+    for raw_ip in ips:
+        if not _is_ipv4(raw_ip):
+            continue
+        try:
+            addr = ipaddress.ip_address(str(raw_ip).split("/", 1)[0].strip())
+        except ValueError:
+            continue
+        for net, pfx_site_id, vlan_id, vlan_vid in entries:
+            if addr not in net:
+                continue
+            same_site = 1 if (site_id and pfx_site_id == site_id) else 0
+            vid_match = 1 if (target_vid and vlan_vid == target_vid) else 0
+            score = (same_site, net.prefixlen, vid_match)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_vlan = vlan_id
+    return best_vlan
+
+
+def _resolve_vm_interface_vlans(api, site_id, nic):
+    """Return NetBox VMInterface VLAN fields ({mode, untagged_vlan/tagged_vlans}) or {}."""
+    if not getattr(api, "ipam", None) or not getattr(api.ipam, "vlans", None):
+        return {}
+    if nic.get("trunk_all"):
+        return {"mode": "tagged-all"}
+    trunk_vids = [v for v in (nic.get("trunk_vids") or []) if isinstance(v, int) and 1 <= v <= 4094]
+    if trunk_vids and site_id:
+        catalog = _site_vlan_catalog(api, site_id)
+        seen = set()
+        tagged_ids = []
+        for tvid in trunk_vids:
+            nb_vid = catalog.get(tvid)
+            if nb_vid and nb_vid not in seen:
+                seen.add(nb_vid)
+                tagged_ids.append(nb_vid)
+        if tagged_ids:
+            out = {"mode": "tagged", "tagged_vlans": tagged_ids}
+            native = nic.get("vlan_id")
+            if isinstance(native, int) and 1 <= native <= 4094 and native in catalog:
+                out["untagged_vlan"] = catalog[native]
+            return out
+
+    hint_vid = nic.get("vlan_id")
+    if not (isinstance(hint_vid, int) and not isinstance(hint_vid, bool) and 1 <= hint_vid <= 4094):
+        hint_vid = None
+
+    pfx_vlan = _prefix_vlan_for_ips(api, site_id, nic.get("ips") or [], target_vid=hint_vid)
+    if pfx_vlan:
+        return {"mode": "access", "untagged_vlan": pfx_vlan}
+
+    vid = hint_vid or _extract_vid_from_network_name(nic.get("network"))
+    if vid and site_id:
+        vlan_id = _site_vlan_catalog(api, site_id).get(vid)
+        if vlan_id:
+            return {"mode": "access", "untagged_vlan": vlan_id}
+    return {}
+
+
+def _sync_interfaces(api, vm_id, v, site_id=None):
     from netbox_sync.netbox import ensure_interface_mac
     first_ipv4 = None
     for nic in v["nics"]:
@@ -208,6 +388,7 @@ def _sync_interfaces(api, vm_id, v):
         }
         if nic["mac"]:
             payload["mac_address"] = nic["mac"]
+        payload.update(_resolve_vm_interface_vlans(api, site_id, nic))
         if iface:
             payload["id"] = iface.id
             api.virtualization.interfaces.update([payload])
@@ -387,6 +568,8 @@ def sync_vcenter_all():
         return {}
     from netbox_sync.collectors import vcenter as vc_collector
 
+    _SITE_VLAN_CACHE.clear()
+    _PREFIX_VLAN_CACHE.clear()
     ensure_custom_fields()
     data = vc_collector.collect_all()
     failed = set(getattr(vc_collector, "LAST_COLLECT_ERRORS", ()) or ())
