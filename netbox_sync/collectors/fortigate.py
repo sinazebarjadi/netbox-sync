@@ -341,11 +341,82 @@ def _fg_ha(stats_data, checksums_data, ha_cfg_data):
     return {
         "clustered": len(units) > 1,
         "group_name": cfg.get("group-name") or "",
+        "group_id": cfg.get("group-id"),
         "mode": cfg.get("mode") or "",
         "primary_serial": primary_serial,
         "primary_hostname": primary_hostname or (units[0]["hostname"] if units else None),
         "units": units,
     }
+
+
+def _fg_fhrp_groups(ha, cmdb_iface_data, ports, mgmt_ip, *, hostname=None):
+    """Build FHRPGroup payloads for FortiGate FGCP HA clusters and interface VRRP."""
+    groups = []
+    if ha and ha.get("clustered") and len(ha.get("units") or []) >= 2:
+        carrier = None
+        for p in (ports or ()):
+            if (p.get("ip") or "").split(" ", 1)[0] == mgmt_ip:
+                carrier = p.get("name")
+                break
+        cluster_label = (ha.get("group_name") or ha.get("primary_hostname") or hostname or mgmt_ip or "").strip()
+        try:
+            gid = max(0, min(65535, int(ha.get("group_id") or 0)))
+        except (TypeError, ValueError):
+            gid = 0
+        assignments = []
+        for idx, u in enumerate(ha["units"]):
+            is_pri = bool(u.get("is_primary"))
+            assignments.append({
+                "device_name": u.get("hostname"),
+                "serial": u.get("serial"),
+                "interface": carrier if is_pri else "mgmt",
+                "priority": 200 if is_pri else max(10, 100 - idx * 10),
+            })
+        groups.append({
+            "name": f"HA: {cluster_label}",
+            "protocol": "other",
+            "group_id": gid,
+            "description": f"FortiGate FGCP HA ({ha.get('mode') or 'a-p'}) VIP {mgmt_ip}",
+            "vips": [mgmt_ip] if mgmt_ip else [],
+            "assignments": assignments,
+            "prune_missing": True,
+        })
+
+    for c in ((cmdb_iface_data or {}).get("results") or []):
+        if not isinstance(c, dict):
+            continue
+        iface_name = (c.get("name") or "").strip()
+        if not iface_name:
+            continue
+        for vr in (c.get("vrrp") or []):
+            if not isinstance(vr, dict):
+                continue
+            if str(vr.get("status") or "enable").strip().lower() == "disable":
+                continue
+            vrip = str(vr.get("vrip") or "").split("/", 1)[0].strip()
+            if not vrip or vrip == "0.0.0.0":
+                continue
+            try:
+                vrid = int(vr.get("vrid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not (1 <= vrid <= 255):
+                continue
+            ver = "vrrp3" if str(vr.get("version") or "2").strip() == "3" else "vrrp2"
+            prio = vr.get("priority")
+            groups.append({
+                "name": f"VRRP grp-{vrid} ({vrip})",
+                "protocol": ver,
+                "group_id": vrid,
+                "description": f"FortiGate VRRP {vrip} on {iface_name}",
+                "vips": [vrip],
+                "assignments": [{
+                    "device_name": hostname or (ha or {}).get("primary_hostname"),
+                    "interface": iface_name,
+                    "priority": prio if prio is not None else 100,
+                }],
+            })
+    return groups
 
 # ── SSH extras (LLDP + transceivers) ─────────────────────────────────────────
 
@@ -558,9 +629,11 @@ def fortigate_collect(ip):
         "hostname": (status.get("hostname") or "").strip(),
         "port_count": len(ports),
     }
+    fhrp_groups = _fg_fhrp_groups(
+        ha, cmdb, ports, ip, hostname=summary["hostname"] or (ha or {}).get("primary_hostname"))
     return {"summary": summary, "ports": ports, "vlans": vlans,
             "neighbors": neighbors, "inventory": inventory, "ha": ha,
-            "firewall": firewall, "tunnels": tunnels}
+            "firewall": firewall, "tunnels": tunnels, "fhrp_groups": fhrp_groups}
 
 def _fortigate_iface_mac(ip, iface_name):
     """Fetch ONE interface's MAC via fnsysctl ifconfig "<name>".

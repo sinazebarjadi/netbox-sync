@@ -65,6 +65,7 @@ from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
                               sync_nat_services, sweep_nat_services,
                               sync_parent_prefixes, sweep_stale_parents)
 from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
+from netbox_sync.fhrp_sync import reset_fhrp_caches, sync_fhrp_groups
 from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 ensure_storage_device, ensure_san_switch_device,
                                 ensure_cisco_device, ensure_fortigate_device,
@@ -376,6 +377,7 @@ def _live_device_ids(api, live_ips, cf_ip_field, cf_enabled_field):
 def run_sync():
     change_log.start_run()
     reset_vpn_caches()
+    reset_fhrp_caches()
     log("INFO", "=" * 60)
     log("INFO", "Unified sync started (servers + storage + SAN + Cisco switches)")
     log("INFO", "=" * 60)
@@ -786,6 +788,18 @@ def run_sync():
             log("ERROR", f"  host IP sweep failed for {ip}: {e}")
             record_processing_failure("cisco_switches", ip, classify_error(e))
 
+        if data.get("fhrp_groups"):
+            try:
+                fhrp_res = sync_fhrp_groups([
+                    dict(g, assignments=[dict(a, device_id=dev_id) for a in g.get("assignments", [])])
+                    for g in data["fhrp_groups"]
+                ])
+                log("INFO", f"  [OK] Cisco {ip} — {fhrp_res['groups']} FHRP groups synced")
+            except Exception as e:
+                log("WARN", f"  Cisco FHRP sync failed for {ip}: {e}")
+            log("ERROR", f"  host IP sweep failed for {ip}: {e}")
+            record_processing_failure("cisco_switches", ip, classify_error(e))
+
         try:
             sync_inventory(dev_id, inv)
             log("INFO", f"  [OK] Cisco {ip} — {len(inv)} inventory items synced")
@@ -1054,6 +1068,14 @@ def run_sync():
             except Exception as e:
                 log("WARN", f"  FortiGate VPN tunnel sync failed for {ip}: {e}")
 
+        if _is_primary_probe and data.get("fhrp_groups"):
+            try:
+                fhrp_res = sync_fhrp_groups(data["fhrp_groups"])
+                log("INFO", f"  [OK] FortiGate {ip} — {fhrp_res['groups']} FHRP groups synced "
+                            f"({fhrp_res['assignments']} assignments)")
+            except Exception as e:
+                log("WARN", f"  FortiGate FHRP sync failed for {ip}: {e}")
+
         try:
             sync_cdp_cables(dev_id, neighbors, protocol="lldp")
             log("INFO", f"  [OK] FortiGate {ip} — {len(neighbors)} neighbors processed")
@@ -1114,6 +1136,26 @@ def run_sync():
                 ensure_primary_ip(dev_id, ip, eff_probe.get("hostname"))
             except Exception as e:
                 log("WARN", f"  FortiWeb primary IPv4 sync failed for {ip}: {e}")
+        elif len(ha_members) >= 2:
+            try:
+                sync_fhrp_groups([{
+                    "name": f"HA: FortiWeb {data.get('ha_group') or eff_probe.get('hostname') or ip}",
+                    "protocol": "other",
+                    "group_id": 0,
+                    "description": f"FortiWeb HA ({summary.get('ha_status') or 'clustered'}) VIP {ip}",
+                    "vips": [ip],
+                    "assignments": [
+                        {
+                            "serial": m.get("serial"),
+                            "device_name": m.get("hostname"),
+                            "priority": 200 if m.get("role") == "primary" else 100,
+                        }
+                        for m in ha_members
+                    ],
+                    "prune_missing": True,
+                }])
+            except Exception as e:
+                log("WARN", f"  FortiWeb FHRP HA sync failed for {ip}: {e}")
         n = len(ha_members) if len(ha_members) >= 2 else 1
         log("INFO", f"  [OK] FortiWeb {ip} — {summary.get('model')} "
                     f"({summary.get('op_mode')}, HA {summary.get('ha_status')}"
@@ -1234,6 +1276,22 @@ def run_sync():
                               wlc_name)
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
+
+        if vip and role in ("primary", "secondary"):
+            try:
+                sync_fhrp_groups([{
+                    "name": f"HA: Ruckus {vip}",
+                    "protocol": "other",
+                    "group_id": 0,
+                    "description": f"Ruckus SmartRedundancy VIP {vip}",
+                    "vips": [vip],
+                    "assignments": [{
+                        "device_id": dev_id,
+                        "priority": 200 if role == "primary" else 100,
+                    }],
+                }])
+            except Exception as e:
+                log("WARN", f"  Ruckus FHRP HA sync failed for {ip}: {e}")
 
         seen_macs = set()
         wlc_fw = data["summary"].get("version") or probe.get("firmware")

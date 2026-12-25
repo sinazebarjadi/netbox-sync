@@ -28,6 +28,7 @@ from netbox_sync.ipam import (
     _containing_prefix, _prefix_masklen, ensure_host_ip, sweep_stale_host_ips,
 )
 from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
+from netbox_sync.fhrp_sync import reset_fhrp_caches, sync_fhrp_groups
 from netbox_sync.netbox import (
     ensure_ap_device, ensure_cisco_device, ensure_custom_fields,
     ensure_dahua_device, ensure_fortigate_device, ensure_fortiweb_device,
@@ -189,6 +190,14 @@ def _sync_cisco_detail(api, dev_id, ip, probe, data):
         sweep_stale_host_ips(dev_id, seen_host_ips | ({ip} if carrier else set()))
     except Exception as e:
         log("ERROR", f"  host IP sweep failed for {ip}: {e}")
+    if data.get("fhrp_groups"):
+        try:
+            sync_fhrp_groups([
+                dict(g, assignments=[dict(a, device_id=dev_id) for a in g.get("assignments", [])])
+                for g in data["fhrp_groups"]
+            ])
+        except Exception as e:
+            log("WARN", f"  Cisco FHRP sync failed for {ip}: {e}")
 
 
 def _sync_fortigate_detail(api, dev_id, ip, probe, data):
@@ -231,6 +240,7 @@ def sync_single_device(ip, family=None, reporter=None):
 
     change_log.start_run()
     reset_vpn_caches()
+    reset_fhrp_caches()
     reporter = reporter or get_reporter()
     api = get_netbox()
     ensure_custom_fields()
@@ -298,6 +308,11 @@ def sync_single_device(ip, family=None, reporter=None):
                         sync_vpn_tunnels(data["tunnels"], default_device_id=dev_id)
                     except Exception as e:
                         log("WARN", f"  {fam} {ip} VPN tunnel sync failed: {e}")
+                if fam == "fortigate" and data.get("fhrp_groups"):
+                    try:
+                        sync_fhrp_groups(data["fhrp_groups"])
+                    except Exception as e:
+                        log("WARN", f"  FortiGate {ip} FHRP sync failed: {e}")
 
             if fam in ("hikvision", "dahua", "unv"):
                 process_nvrs([probe], collect_fn, ensure_fn, fam, {}, {}, api)

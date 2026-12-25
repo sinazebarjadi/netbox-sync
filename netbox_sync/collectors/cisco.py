@@ -582,6 +582,17 @@ def cisco_collect_inventory(ip):
             stack = []
             log("WARN", f"  show switch failed: {exc}")
 
+        fhrp_groups = []
+        try:
+            hsrp_rows = _parse_standby_brief(sess.run("show standby brief"))
+            vrrp_rows = _parse_vrrp_brief(sess.run("show vrrp brief"))
+            fhrp_groups = _cisco_fhrp_groups(
+                hsrp_rows, vrrp_rows, hostname=(ver.get("hostname") or "").strip())
+            if fhrp_groups:
+                log("INFO", f"  fhrp: {len(fhrp_groups)} HSRP/VRRP group(s)")
+        except Exception as exc:
+            log("DEBUG", f"  cisco HSRP/VRRP check skipped: {exc}")
+
         inventory = {}
         add_item = _make_add_item(inventory)
         for row in inv_rows:
@@ -599,9 +610,85 @@ def cisco_collect_inventory(ip):
                 "neighbors": neighbors, "inventory": inventory,
                 "vlans": vlans, "trunks": trunks, "vtp": vtp,
                 "ip_brief": ip_brief, "mac_table": mac_table,
-                "stack": stack}
+                "stack": stack, "fhrp_groups": fhrp_groups}
     finally:
         sess.logout()
+
+
+def _parse_standby_brief(text):
+    """Parse Cisco IOS/NX-OS `show standby brief` rows."""
+    rows = []
+    pat = re.compile(
+        r"^\s*([A-Za-z0-9/._-]+)\s+(\d+)\s+(\d+)\s+(?:P\s+)?([A-Za-z]+)\s+\S+\s+\S+\s+(\d{1,3}(?:\.\d{1,3}){3})\b"
+    )
+    for line in (text or "").splitlines():
+        if line.strip().startswith("%"):
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        rows.append({
+            "interface": m.group(1),
+            "group_id": int(m.group(2)),
+            "priority": int(m.group(3)),
+            "state": m.group(4),
+            "vip": m.group(5),
+        })
+    return rows
+
+
+def _parse_vrrp_brief(text):
+    """Parse Cisco IOS/NX-OS `show vrrp brief` rows."""
+    rows = []
+    pat = re.compile(
+        r"^\s*([A-Za-z0-9/._-]+)\s+(\d+)\s+(\d+)\s+\d+\s+[YN]\s+[YN]\s+([A-Za-z]+)\s+\S+\s+(\d{1,3}(?:\.\d{1,3}){3})\b"
+    )
+    for line in (text or "").splitlines():
+        if line.strip().startswith("%"):
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        rows.append({
+            "interface": m.group(1),
+            "group_id": int(m.group(2)),
+            "priority": int(m.group(3)),
+            "state": m.group(4),
+            "vip": m.group(5),
+        })
+    return rows
+
+
+def _cisco_fhrp_groups(hsrp_rows, vrrp_rows, *, hostname=None):
+    """Convert Cisco HSRP + VRRP brief rows into fhrp_sync group payloads."""
+    groups = []
+    for r in (hsrp_rows or ()):
+        groups.append({
+            "name": f"HSRP grp-{r['group_id']} ({r['vip']})",
+            "protocol": "hsrp",
+            "group_id": r["group_id"],
+            "description": f"Cisco HSRP {r['vip']} ({r['interface']})",
+            "vips": [r["vip"]],
+            "assignments": [{
+                "device_name": hostname,
+                "interface": r["interface"],
+                "priority": r["priority"],
+            }],
+        })
+    for r in (vrrp_rows or ()):
+        groups.append({
+            "name": f"VRRP grp-{r['group_id']} ({r['vip']})",
+            "protocol": "vrrp2",
+            "group_id": r["group_id"],
+            "description": f"Cisco VRRP {r['vip']} ({r['interface']})",
+            "vips": [r["vip"]],
+            "assignments": [{
+                "device_name": hostname,
+                "interface": r["interface"],
+                "priority": r["priority"],
+            }],
+        })
+    return groups
 
 # ── interfaces ───────────────────────────────────────────────────────────────
 
