@@ -319,3 +319,48 @@ def correlate_advisory(advisory_ranges, fp, *, min_confidence="version_range"):
             return True, "model_only"
 
     return False, ""
+
+
+ADVISORY_RANGE_OVERRIDES = {
+    # Fortinet PSIRT FG-IR-24-259: NVD CPE collapsed FortiWeb branches into 6.4.0..<7.4.5
+    # even though 7.0.13+, 7.2.13+, 7.4.5+, and 7.6.1+ are fixed.
+    ("CVE-2024-48884", "fortinet", "fortiweb"): [
+        {"vendor": "fortinet", "product": "fortiweb", "version_start_including": "6.4.0", "version_end_excluding": "6.5.0"},
+        {"vendor": "fortinet", "product": "fortiweb", "version_start_including": "7.0.0", "version_end_excluding": "7.0.13"},
+        {"vendor": "fortinet", "product": "fortiweb", "version_start_including": "7.2.0", "version_end_excluding": "7.2.13"},
+        {"vendor": "fortinet", "product": "fortiweb", "version_start_including": "7.4.0", "version_end_excluding": "7.4.5"},
+        {"vendor": "fortinet", "product": "fortiweb", "version": "7.6.0"},
+    ],
+}
+
+
+def normalize_advisory_ranges(cve_id, ranges):
+    """Replace known coarse upstream CVE ranges with exact vendor per-branch bounds."""
+    cve_key = str(cve_id or "").strip().upper()
+    entries = list(ranges or ())
+    if not cve_key or not entries:
+        return entries
+    matching_overrides = {
+        (ov_vendor, ov_product): ov_ranges
+        for (ov_cve, ov_vendor, ov_product), ov_ranges in ADVISORY_RANGE_OVERRIDES.items()
+        if ov_cve == cve_key
+    }
+    if not matching_overrides:
+        return entries
+    normalized = []
+    inserted = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            normalized.append(entry)
+            continue
+        key = (
+            str(entry.get("vendor") or "").strip().lower(),
+            str(entry.get("product") or "").strip().lower(),
+        )
+        if key in matching_overrides:
+            if key not in inserted:
+                normalized.extend(dict(r) for r in matching_overrides[key])
+                inserted.add(key)
+        else:
+            normalized.append(entry)
+    return normalized

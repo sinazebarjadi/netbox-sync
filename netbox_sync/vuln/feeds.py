@@ -9,6 +9,8 @@ from xml.etree import ElementTree as ET
 
 import requests
 
+from .matcher import normalize_advisory_ranges
+
 
 DEFAULT_FEED_URLS = {
     "cisa_kev": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
@@ -316,7 +318,7 @@ def _parse_nvd_payload(payload):
             summary=str(en_desc)[:1000],
             fixed_version=str(fixed)[:300],
             reference_url=str(ref_url)[:500],
-            affected_ranges=ranges,
+            affected_ranges=normalize_advisory_ranges(cve_id, ranges),
             provider="nvd_api",
         ))
     return records

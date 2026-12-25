@@ -1303,6 +1303,107 @@ def test_ruckus_build_unifi_inc_and_hpe_ilo_gen_matching():
     assert correlate_advisory(cve_155706, fps["Afra-Host-01"]) == (False, "")
 
 
+def test_cve_2024_48884_fortiweb_per_branch_override_excludes_7213(monkeypatch):
+    from netbox_sync.vuln import normalize_advisory_ranges
+    from netbox_sync.vuln.feeds import _parse_nvd_payload
+    from netbox_sync_plugin.vuln_models import (
+        DeviceVulnerability,
+        VulnerabilityAdvisory,
+        VulnerabilityScanRun,
+        VulnerabilitySource,
+    )
+
+    payload = {
+        "vulnerabilities": [{
+            "cve": {
+                "id": "CVE-2024-48884",
+                "descriptions": [{"lang": "en", "value": "Fortinet csfd path traversal"}],
+                "configurations": [{
+                    "nodes": [{
+                        "cpeMatch": [
+                            {
+                                "vulnerable": True,
+                                "criteria": "cpe:2.3:a:fortinet:fortiweb:*:*:*:*:*:*:*:*",
+                                "versionStartIncluding": "6.4.0",
+                                "versionEndExcluding": "7.4.5",
+                            },
+                            {
+                                "vulnerable": True,
+                                "criteria": "cpe:2.3:a:fortinet:fortiweb:7.6.0:*:*:*:*:*:*:*",
+                            },
+                            {
+                                "vulnerable": True,
+                                "criteria": "cpe:2.3:o:fortinet:fortios:7.4.0:*:*:*:*:*:*:*",
+                            },
+                        ],
+                    }],
+                }],
+            }
+        }]
+    }
+    rec = _parse_nvd_payload(payload)[0]
+    fortios_entries = [r for r in rec.affected_ranges if r.get("product") == "fortios"]
+    assert fortios_entries == [{"vendor": "fortinet", "product": "fortios", "version": "7.4.0"}]
+
+    for ver, exp_conf in (
+        ("6.4.15", "version_range"),
+        ("7.0.12", "version_range"),
+        ("7.2.12", "version_range"),
+        ("7.4.4", "version_range"),
+        ("7.6.0", "exact_cpe"),
+    ):
+        fp = _fake_device(601, f"fw-{ver}", "Fortinet", "FortiWeb 1000E", {"fortiweb_firmware": ver})
+        fp_obj = extract_fingerprints([fp])[0]
+        assert correlate_advisory(rec.affected_ranges, fp_obj) == (True, exp_conf), ver
+
+    for ver in ("7.0.13", "7.2.13", "7.4.5", "7.6.1"):
+        fp = _fake_device(602, f"fw-{ver}", "Fortinet", "FortiWeb 1000E", {"fortiweb_firmware": ver})
+        fp_obj = extract_fingerprints([fp])[0]
+        assert correlate_advisory(rec.affected_ranges, fp_obj) == (False, ""), ver
+
+    # Cached DB advisory with legacy coarse NVD range is normalized and mitigated on scan
+    VulnerabilityAdvisory.objects.filter(cve_id="CVE-2024-48884").delete()
+    src, _ = VulnerabilitySource.objects.get_or_create(
+        name="nvd-test-48884",
+        defaults={"provider": "nvd_api", "enabled": False},
+    )
+    adv = VulnerabilityAdvisory.objects.create(
+        cve_id="CVE-2024-48884",
+        severity="high",
+        source_provider="nvd_api",
+        affected_ranges=[
+            {"vendor": "fortinet", "product": "fortiweb", "version_start_including": "6.4.0", "version_end_excluding": "7.4.5"},
+            {"vendor": "fortinet", "product": "fortiweb", "version": "7.6.0"},
+        ],
+    )
+    dev_7213 = _fake_device(611, "FortiWeb-Azadegan", "Fortinet", "FortiWeb 1000E", {"fortiweb_firmware": "7.2.13"})
+    dev_7212 = _fake_device(612, "FortiWeb-Legacy", "Fortinet", "FortiWeb 1000E", {"fortiweb_firmware": "7.2.12"})
+    stale = DeviceVulnerability.objects.create(
+        advisory=adv,
+        source=src,
+        object_kind="device",
+        netbox_object_id=611,
+        device_name="FortiWeb-Azadegan",
+        vendor="fortinet",
+        model_name="FortiWeb 1000E",
+        detected_version="7.2.13",
+        match_confidence="version_range",
+        status="open",
+    )
+
+    monkeypatch.setattr("netbox_sync_plugin.vuln_services.VulnerabilitySource.objects.filter", lambda **kw: VulnerabilitySource.objects.none())
+
+    svc = VulnerabilityService(inventory_fetcher=lambda: ([dev_7213, dev_7212], []))
+    scan = VulnerabilityScanRun.objects.create(status="queued", trigger="manual")
+    svc.execute(scan, use_lock=False)
+
+    adv.refresh_from_db()
+    stale.refresh_from_db()
+    assert adv.affected_ranges == normalize_advisory_ranges("CVE-2024-48884", adv.affected_ranges)
+    assert stale.status == "mitigated"
+    assert DeviceVulnerability.objects.get(advisory=adv, netbox_object_id=612).status == "open"
+
+
 
 
 

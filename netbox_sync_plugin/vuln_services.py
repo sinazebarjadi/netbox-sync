@@ -14,7 +14,11 @@ from django.utils.dateparse import parse_date, parse_datetime
 
 from netbox_sync.locking import RedisExecutionLock, RedisLockError
 from netbox_sync.report import sanitize_text
-from netbox_sync.vuln import correlate_advisory, extract_fingerprints
+from netbox_sync.vuln import (
+    correlate_advisory,
+    extract_fingerprints,
+    normalize_advisory_ranges,
+)
 from netbox_sync.vuln.feeds import (
     DEFAULT_FEED_URLS, fetch_broadcom_vmsa, fetch_cisco_psirt, fetch_cisa_kev,
     fetch_debian_tracker, fetch_fortinet_psirt, fetch_hikvision_psirt,
@@ -409,7 +413,7 @@ class VulnerabilityService:
             "source_provider": record.provider or "",
             "reference_url": (record.reference_url or "")[:500],
             "remediation": sanitize_text(record.fixed_version or "")[:1000],
-            "affected_ranges": list(record.affected_ranges or ()),
+            "affected_ranges": normalize_advisory_ranges(record.cve_id, record.affected_ranges),
         }
         if existing is None:
             return VulnerabilityAdvisory.objects.create(cve_id=record.cve_id, **defaults)
@@ -542,9 +546,13 @@ class VulnerabilityService:
             scan_ts = timezone.now()
 
             for adv in all_advisories:
-                ranges = adv.affected_ranges or []
-                if not ranges:
+                raw_ranges = adv.affected_ranges or []
+                if not raw_ranges:
                     continue
+                ranges = normalize_advisory_ranges(adv.cve_id, raw_ranges)
+                if ranges != raw_ranges:
+                    adv.affected_ranges = ranges
+                    adv.save(update_fields=("affected_ranges",))
                 for fp in fingerprints:
                     matched, conf = correlate_advisory(
                         ranges, fp, min_confidence=min_confidence
