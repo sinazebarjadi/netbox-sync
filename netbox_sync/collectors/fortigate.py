@@ -287,7 +287,14 @@ def _fg_ipsec_tunnels(phase1_data, phase2_data, monitor_data, *, ports=None, cmd
         sa_state = "up" if sa_up else ("down" if mon or proxies else "idle")
         admin_down = iface_status.get(name) == "down"
 
-        terms = [{"is_local": True, "interface": local_iface, "outside_ip": local_gw, "role": "peer"}]
+        terms = [{
+            "is_local": True,
+            "interface": local_iface,
+            "virtual_interface": name,
+            "enabled": not admin_down,
+            "outside_ip": local_gw,
+            "role": "peer",
+        }]
         if remote_gw and remote_gw != "0.0.0.0":
             terms.append({"outside_ip": remote_gw, "role": "peer"})
 
@@ -746,7 +753,7 @@ def sync_fortigate_interfaces(dev_id, ports, vid_map, *, port_vid_map=None):
                 log("DEBUG", f"  FortiGate MAC sync skipped for {p['name']}: {exc}")
     for name, iface in existing.items():
         if name not in seen:
-            if getattr(iface, "mgmt_only", False):
-                continue   # never delete management interfaces
+            if getattr(iface, "mgmt_only", False) or str(getattr(iface, "description", "") or "").startswith("netbox-sync: vpn"):
+                continue   # never delete management or VPN virtual interfaces
             try: iface.delete()
             except Exception: pass

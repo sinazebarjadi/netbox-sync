@@ -100,6 +100,7 @@ def test_parse_fortigate_ipsec_tunnels():
     assert t["ike"]["dh_group"] == 14
     assert t["ipsec"]["pfs_group"] == 14
     assert t["terminations"][0]["outside_ip"] == "198.51.100.1"
+    assert t["terminations"][0]["virtual_interface"] == "To-Branch"
     assert t["terminations"][1]["outside_ip"] == "198.51.100.2"
 
 
@@ -171,3 +172,24 @@ def test_sync_vpn_tunnels_creates_and_updates_idempotently():
     t_ids = {(t.termination_type, t.termination_id, t.outside_ip) for t in terms}
     assert ("dcim.interface", i1.id, ip1.id) in t_ids
     assert ("dcim.interface", i2.id, ip2.id) in t_ids
+
+
+def test_sync_vpn_tunnels_creates_per_tunnel_vti_over_shared_underlay():
+    vpn_sync.reset_vpn_caches()
+    nb = _FakeNB()
+    d1 = nb.dcim.devices.create({"name": "HQ-FW"})
+    wan = nb.dcim.interfaces.create({"device": d1.id, "device_id": d1.id, "name": "wan1"})
+    ip1 = nb.ipam.ip_addresses.create({"address": "198.51.100.1/24", "assigned_object_type": "dcim.interface", "assigned_object_id": wan.id})
+
+    tunnels = [
+        {"name": "Tunnel-A", "status": "active", "terminations": [{"is_local": True, "interface": "wan1", "virtual_interface": "Tunnel-A", "outside_ip": "198.51.100.1"}]},
+        {"name": "Tunnel-B", "status": "active", "terminations": [{"is_local": True, "interface": "wan1", "virtual_interface": "Tunnel-B", "outside_ip": "198.51.100.1"}]},
+    ]
+    res = vpn_sync.sync_vpn_tunnels(tunnels, default_device_id=d1.id, api=nb)
+    assert res == {"tunnels": 2, "terminations": 2}
+    ifaces = {i.name: i for i in nb.dcim.interfaces.all()}
+    assert "Tunnel-A" in ifaces and ifaces["Tunnel-A"].parent == wan.id
+    assert "Tunnel-B" in ifaces and ifaces["Tunnel-B"].parent == wan.id
+    terms = nb.vpn.tunnel_terminations.all()
+    assert {t.termination_id for t in terms} == {ifaces["Tunnel-A"].id, ifaces["Tunnel-B"].id}
+    assert all(t.outside_ip == ip1.id for t in terms)

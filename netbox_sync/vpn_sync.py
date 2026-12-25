@@ -418,6 +418,45 @@ def _resolve_interface_id(api, device_id, iface_name):
     return iid
 
 
+def _ensure_virtual_tunnel_interface(api, dev_id, vti_name, underlay_iface_id=None, enabled=True):
+    """Get or create a dedicated virtual tunnel interface on `dev_id` so multiple
+    tunnels over one WAN underlay never hit NetBox's 1-tunnel-per-interface limit."""
+    ifaces_ep = getattr(getattr(api, "dcim", None), "interfaces", None)
+    if ifaces_ep is None or not dev_id or not vti_name:
+        return None
+    cache = _cache_bucket(api, "vti_ifaces")
+    raw = str(vti_name).strip()[:64]
+    ckey = (int(dev_id), raw.lower())
+    if ckey in cache:
+        return cache[ckey]
+    for cand in (raw, f"vpn-{raw}"[:64]):
+        existing = ifaces_ep.get(device_id=dev_id, name=cand)
+        if existing:
+            desc = str(getattr(existing, "description", "") or "")
+            if desc.startswith("netbox-sync: vpn") or str(getattr(existing, "type", "") or "").lower() == "virtual":
+                cache[ckey] = existing.id
+                return existing.id
+            continue
+        payload = {
+            "device": dev_id,
+            "name": cand,
+            "type": "virtual",
+            "enabled": bool(enabled),
+            "mgmt_only": False,
+            "description": "netbox-sync: vpn tunnel interface",
+        }
+        if underlay_iface_id:
+            payload["parent"] = underlay_iface_id
+        try:
+            rec = ifaces_ep.create(payload)
+            cache[ckey] = rec.id
+            return rec.id
+        except Exception as exc:
+            log("DEBUG", f"  VTI interface create failed on device {dev_id} ({cand}): {exc}")
+            return None
+    return None
+
+
 def _resolve_termination(api, term):
     """Turn one normalized termination dict into NetBox TunnelTermination fields or None."""
     role = str(term.get("role") or "peer").strip().lower()
@@ -432,7 +471,16 @@ def _resolve_termination(api, term):
     outside_ip_id = ip_entry[0] if ip_entry else None
 
     dev_id = term.get("device_id") or _resolve_device_id(api, term.get("device_name"))
-    iface_id = _resolve_interface_id(api, dev_id, term.get("interface"))
+    underlay_iface_id = _resolve_interface_id(api, dev_id, term.get("interface"))
+    iface_id = underlay_iface_id
+    if term.get("virtual_interface") and dev_id:
+        vti_id = _ensure_virtual_tunnel_interface(
+            api, dev_id, term["virtual_interface"],
+            underlay_iface_id=underlay_iface_id,
+            enabled=term.get("enabled", True),
+        )
+        if vti_id:
+            iface_id = vti_id
 
     # If no local device/interface given (e.g. remote peer IP), check if the IP belongs to a NetBox device
     ttype = None
