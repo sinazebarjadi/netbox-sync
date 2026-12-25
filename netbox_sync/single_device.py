@@ -4,12 +4,16 @@ import ipaddress
 from netbox_sync import change_log
 from netbox_sync.collectors.brocade import probe_san_switch, san_collect_inventory
 from netbox_sync.collectors.cisco import (
+    _site_switch_group_ids, _site_vlan_index,
     cisco_collect_inventory, ensure_svi_interface, ensure_vlan_group,
     probe_cisco_switch, sync_cisco_interfaces, sync_cisco_vlans,
     sync_interface_vlans,
 )
 from netbox_sync.collectors.dahua import dahua_collect, probe_dahua
-from netbox_sync.collectors.fortigate import fortigate_collect, probe_fortigate
+from netbox_sync.collectors.fortigate import (
+    fortigate_collect, probe_fortigate, resolve_fortigate_port_vlans,
+    sync_fortigate_interfaces,
+)
 from netbox_sync.collectors.fortiweb import fortiweb_collect, probe_fortiweb
 from netbox_sync.collectors.ftd import ftd_collect, probe_ftd
 from netbox_sync.collectors.hikvision import hikvision_collect, probe_hikvision
@@ -186,6 +190,35 @@ def _sync_cisco_detail(api, dev_id, ip, probe, data):
         log("ERROR", f"  host IP sweep failed for {ip}: {e}")
 
 
+def _sync_fortigate_detail(api, dev_id, ip, probe, data):
+    """Best-effort FortiGate detail sync in single_device: interfaces (with native
+    MACs), existing site VLAN linkage, and carrier primary IP."""
+    ports = data.get("ports") or []
+    vlans = data.get("vlans") or []
+    iface_vid_map = {}
+    vid_map = {}
+    try:
+        dev_rec = api.dcim.devices.get(id=dev_id)
+        site_id = getattr(getattr(dev_rec, "site", None), "id", None)
+        if site_id and vlans:
+            site_index = _site_vlan_index(site_id)
+            fg_host = (probe.get("hostname") or ip).strip()
+            sw_gids = _site_switch_group_ids(site_id, exclude_hosts={fg_host})
+            iface_vid_map, _ = resolve_fortigate_port_vlans(
+                site_index, vlans, lambda _: None, lambda *_: None,
+                preferred_group_ids=sw_gids or None)
+            for v in vlans:
+                if v.get("name") in iface_vid_map and v["vid"] not in vid_map:
+                    vid_map[v["vid"]] = iface_vid_map[v["name"]]
+    except Exception as e:
+        log("WARN", f"  FortiGate VLAN lookup failed for {ip}: {e}")
+    try:
+        sync_fortigate_interfaces(dev_id, ports, vid_map, port_vid_map=iface_vid_map)
+        log("INFO", f"  [OK] FortiGate {ip} — {len(ports)} interfaces synced")
+    except Exception as e:
+        log("ERROR", f"  FortiGate interface sync failed for {ip}: {e}")
+
+
 def sync_single_device(ip, family=None, reporter=None):
     """Probe and reconcile one device (or FMC appliance) by IPv4 address."""
     addr = ipaddress.ip_address(str(ip).strip())
@@ -242,7 +275,18 @@ def sync_single_device(ip, family=None, reporter=None):
                 _sync_cisco_detail(api, dev_id, ip, probe, data)
             else:
                 dev_id = ensure_fn(probe)
-                ensure_primary_ip(dev_id, ip, probe.get("hostname"))
+                if fam == "fortigate":
+                    _sync_fortigate_detail(api, dev_id, ip, probe, data)
+                carrier = None
+                if fam == "fortigate":
+                    for p in (data.get("ports") or []):
+                        if (p.get("ip") or "").split(" ")[0] == ip:
+                            carrier = p["name"]
+                            break
+                ensure_primary_ip(
+                    dev_id, ip, probe.get("hostname"),
+                    iface_name=carrier,
+                    mac=probe.get("ilo_mac") if fam == "server" else None)
 
             if fam in ("hikvision", "dahua", "unv"):
                 process_nvrs([probe], collect_fn, ensure_fn, fam, {}, {}, api)

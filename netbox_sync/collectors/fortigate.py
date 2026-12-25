@@ -102,7 +102,8 @@ def _fg_interfaces(monitor_data, cmdb_data):
             "name": name,
             "link": bool(m.get("link")),
             "speed_mbps": _fg_speed(m),
-            "mac": (m.get("mac") or c.get("macaddr") or "").strip(),
+            "mac": (m.get("mac") or m.get("macaddr") or m.get("hwaddr")
+                    or c.get("macaddr") or "").strip(),
             "type": c.get("type") or "",
             "ip": c.get("ip") or "",
             "vlanid": c.get("vlanid"),
