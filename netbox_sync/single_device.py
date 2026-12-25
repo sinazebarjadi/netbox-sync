@@ -27,6 +27,7 @@ from netbox_sync.config import log
 from netbox_sync.ipam import (
     _containing_prefix, _prefix_masklen, ensure_host_ip, sweep_stale_host_ips,
 )
+from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
 from netbox_sync.netbox import (
     ensure_ap_device, ensure_cisco_device, ensure_custom_fields,
     ensure_dahua_device, ensure_fortigate_device, ensure_fortiweb_device,
@@ -229,6 +230,7 @@ def sync_single_device(ip, family=None, reporter=None):
         raise ValueError(f"Unsupported device family: {family}")
 
     change_log.start_run()
+    reset_vpn_caches()
     reporter = reporter or get_reporter()
     api = get_netbox()
     ensure_custom_fields()
@@ -266,6 +268,10 @@ def sync_single_device(ip, family=None, reporter=None):
                     except Exception as e:
                         log("ERROR", f"  FTD sync failed for {ftd.get('name')}: {e}")
                         record_processing_failure(rep_key, ip, classify_error(e))
+                try:
+                    sync_vpn_tunnels(data.get("tunnels") or [])
+                except Exception as e:
+                    log("WARN", f"  FMC {ip} VPN tunnel sync failed: {e}")
                 log("INFO", f"  [OK] FMC {ip} — {synced} FTDs synced")
                 reporter.finish_family(rep_key)
                 return 0
@@ -287,6 +293,11 @@ def sync_single_device(ip, family=None, reporter=None):
                     dev_id, ip, probe.get("hostname"),
                     iface_name=carrier,
                     mac=probe.get("ilo_mac") if fam == "server" else None)
+                if fam in ("fortigate", "mikrotik") and data.get("tunnels"):
+                    try:
+                        sync_vpn_tunnels(data["tunnels"], default_device_id=dev_id)
+                    except Exception as e:
+                        log("WARN", f"  {fam} {ip} VPN tunnel sync failed: {e}")
 
             if fam in ("hikvision", "dahua", "unv"):
                 process_nvrs([probe], collect_fn, ensure_fn, fam, {}, {}, api)

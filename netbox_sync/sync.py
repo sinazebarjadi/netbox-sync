@@ -64,6 +64,7 @@ from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
                               sync_nat_ips, sweep_nat_ips,
                               sync_nat_services, sweep_nat_services,
                               sync_parent_prefixes, sweep_stale_parents)
+from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
 from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 ensure_storage_device, ensure_san_switch_device,
                                 ensure_cisco_device, ensure_fortigate_device,
@@ -374,6 +375,7 @@ def _live_device_ids(api, live_ips, cf_ip_field, cf_enabled_field):
 
 def run_sync():
     change_log.start_run()
+    reset_vpn_caches()
     log("INFO", "=" * 60)
     log("INFO", "Unified sync started (servers + storage + SAN + Cisco switches)")
     log("INFO", "=" * 60)
@@ -1044,6 +1046,14 @@ def run_sync():
             log("ERROR", f"  NAT IPAM sync failed for {ip}: {e}")
             record_processing_failure("fortigates", ip, classify_error(e))
 
+        if _is_primary_probe and data.get("tunnels"):
+            try:
+                vpn_res = sync_vpn_tunnels(data["tunnels"], default_device_id=dev_id)
+                log("INFO", f"  [OK] FortiGate {ip} — {vpn_res['tunnels']} VPN tunnels synced "
+                            f"({vpn_res['terminations']} terminations)")
+            except Exception as e:
+                log("WARN", f"  FortiGate VPN tunnel sync failed for {ip}: {e}")
+
         try:
             sync_cdp_cables(dev_id, neighbors, protocol="lldp")
             log("INFO", f"  [OK] FortiGate {ip} — {len(neighbors)} neighbors processed")
@@ -1145,6 +1155,12 @@ def run_sync():
                 log("ERROR", f"  FTD sync failed for {ftd.get('name')}: {e}")
                 record_processing_failure("ftds", ftd.get('name'), classify_error(e))
         log("INFO", f"  [OK] FMC {fmc_ip} — {len(data['ftds'])} FTDs synced")
+        if data.get("tunnels"):
+            try:
+                vpn_res = sync_vpn_tunnels(data["tunnels"])
+                log("INFO", f"  [OK] FMC {fmc_ip} — {vpn_res['tunnels']} VPN tunnels synced")
+            except Exception as e:
+                log("WARN", f"  FMC {fmc_ip} VPN tunnel sync failed: {e}")
 
     reporter.finish_family("ftds")
     # ── Process MikroTik RouterOS ──────────────────────────────────────────
@@ -1161,6 +1177,12 @@ def run_sync():
                 if dev_id:
                     live_mikrotik_ips.add(ip)
                     ensure_primary_ip(dev_id, ip, eff_probe.get("hostname"))
+                    if data.get("tunnels"):
+                        try:
+                            vpn_res = sync_vpn_tunnels(data["tunnels"], default_device_id=dev_id)
+                            log("INFO", f"  [OK] MikroTik {ip} — {vpn_res['tunnels']} VPN tunnels synced")
+                        except Exception as e:
+                            log("WARN", f"  MikroTik {ip} VPN tunnel sync failed: {e}")
             except Exception as e:
                 log("ERROR", f"  MikroTik collection failed for {ip}: {e}")
                 record_processing_failure("mikrotiks", ip, classify_error(e))

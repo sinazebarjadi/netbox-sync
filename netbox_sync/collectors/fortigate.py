@@ -187,6 +187,131 @@ def _fg_firewall_ippools(data):
             for p in (data.get("results") or [])]
 
 
+def _pick_fg_proposal(proposal_str):
+    """Pick first NetBox-supported (enc, auth) tuple from a FortiGate proposal string."""
+    from netbox_sync.vpn_sync import parse_proposal_token
+    for tok in re.split(r"[\s,;]+", str(proposal_str or "").strip()):
+        if not tok:
+            continue
+        enc, auth = parse_proposal_token(tok)
+        if enc and (auth or enc.endswith("-gcm")):
+            return enc, auth
+    return None, None
+
+
+def _fg_ipsec_tunnels(phase1_data, phase2_data, monitor_data, *, ports=None, cmdb_iface_data=None):
+    """Normalize FortiOS IPsec phase1/phase2/monitor results into vpn_sync tunnel dicts."""
+    from netbox_sync.vpn_sync import norm_dh
+
+    p2_by_p1 = {}
+    for p2 in ((phase2_data or {}).get("results") or []):
+        if isinstance(p2, dict) and p2.get("phase1name"):
+            p2_by_p1.setdefault(p2["phase1name"], []).append(p2)
+
+    mon_by_name = {}
+    for m in ((monitor_data or {}).get("results") or []):
+        if isinstance(m, dict) and m.get("name"):
+            mon_by_name[m["name"]] = m
+
+    iface_status = {}
+    for c in ((cmdb_iface_data or {}).get("results") or []):
+        if isinstance(c, dict) and c.get("name"):
+            iface_status[c["name"]] = str(c.get("status") or "").strip().lower()
+
+    port_ips = {}
+    for p in (ports or ()):
+        ip_raw = str(p.get("ip") or "").split(" ", 1)[0].strip()
+        if ip_raw and ip_raw != "0.0.0.0" and p.get("name"):
+            port_ips[p["name"]] = ip_raw
+
+    tunnels = []
+    for p1 in ((phase1_data or {}).get("results") or []):
+        if not isinstance(p1, dict):
+            continue
+        name = (p1.get("name") or "").strip()
+        if not name:
+            continue
+        p1_type = str(p1.get("type") or "static").strip().lower()
+        remote_gw = str(p1.get("remote-gw") or "").strip()
+        remote_fqdn = str(p1.get("remotegw-fqdn") or "").strip()
+        if p1_type == "dynamic" and (not remote_gw or remote_gw == "0.0.0.0") and not remote_fqdn:
+            continue
+
+        local_iface = (p1.get("interface") or "").strip()
+        local_gw = str(p1.get("local-gw") or "").strip()
+        if not local_gw or local_gw == "0.0.0.0":
+            local_gw = port_ips.get(local_iface, "")
+
+        ike_enc, ike_auth = _pick_fg_proposal(p1.get("proposal"))
+        ike_dh = norm_dh(p1.get("dhgrp"))
+        ike_ver = 2 if str(p1.get("ike-version") or "1").strip() == "2" else 1
+        ike_mode = str(p1.get("mode") or "main").strip().lower()
+        auth_raw = str(p1.get("authmethod") or p1.get("peertype") or "").lower()
+        auth_method = "certificates" if "signature" in auth_raw else "preshared-keys"
+
+        ike = None
+        if ike_enc and ike_dh:
+            ike = {
+                "version": ike_ver,
+                "mode": ike_mode,
+                "auth_method": auth_method,
+                "encryption": ike_enc,
+                "authentication": ike_auth,
+                "dh_group": ike_dh,
+                "lifetime": p1.get("keylife"),
+            }
+
+        p2_list = p2_by_p1.get(name, [])
+        ipsec = None
+        selectors = []
+        for p2 in p2_list:
+            src_sub = str(p2.get("src-subnet") or "").strip()
+            dst_sub = str(p2.get("dst-subnet") or "").strip()
+            if src_sub or dst_sub:
+                selectors.append(f"{src_sub or 'any'} -> {dst_sub or 'any'}")
+            if ipsec is None:
+                p2_enc, p2_auth = _pick_fg_proposal(p2.get("proposal"))
+                if p2_enc:
+                    pfs_enabled = str(p2.get("pfs") or "enable").strip().lower() != "disable"
+                    ipsec = {
+                        "mode": "esp",
+                        "encryption": p2_enc,
+                        "authentication": p2_auth,
+                        "pfs_group": norm_dh(p2.get("dhgrp")) if pfs_enabled else None,
+                        "lifetime_seconds": p2.get("keylifeseconds"),
+                    }
+
+        mon = mon_by_name.get(name) or {}
+        proxies = mon.get("proxyid") or []
+        sa_up = any(str(pr.get("status") or "").lower() == "up" for pr in proxies if isinstance(pr, dict))
+        sa_state = "up" if sa_up else ("down" if mon or proxies else "idle")
+        admin_down = iface_status.get(name) == "down"
+
+        terms = [{"is_local": True, "interface": local_iface, "outside_ip": local_gw, "role": "peer"}]
+        if remote_gw and remote_gw != "0.0.0.0":
+            terms.append({"outside_ip": remote_gw, "role": "peer"})
+
+        peer_label = remote_gw or remote_fqdn or p1_type
+        comment_lines = [f"SA state: {sa_state}"]
+        if p1.get("comments"):
+            comment_lines.append(f"Comments: {p1['comments']}")
+        if selectors:
+            comment_lines.append("Phase2 selectors: " + "; ".join(selectors[:10]))
+
+        tunnels.append({
+            "name": name,
+            "group": "FortiGate IPsec",
+            "encapsulation": "ipsec-tunnel",
+            "status": "disabled" if admin_down else "active",
+            "description": f"peer={peer_label} iface={local_iface or '-'} sa={sa_state}",
+            "comments": "\n".join(comment_lines),
+            "ike": ike,
+            "ipsec": ipsec,
+            "terminations": terms,
+        })
+    return tunnels
+
+
 def _fg_ha(stats_data, checksums_data, ha_cfg_data):
     """Build the HA picture from /monitor/system/ha-statistics (units),
     /monitor/system/ha-checksums (roles) and /cmdb/system/ha (group/mode)."""
@@ -381,6 +506,16 @@ def fortigate_collect(ip):
     log("INFO", f"  firewall: {len(firewall['vips'])} vips, "
                 f"{len(firewall['ippools'])} pools")
 
+    tunnels = []
+    try:
+        p1 = fg.get("/api/v2/cmdb/vpn.ipsec/phase1-interface?vdom=root")
+        p2 = fg.get("/api/v2/cmdb/vpn.ipsec/phase2-interface?vdom=root")
+        mon = fg.get("/api/v2/monitor/vpn/ipsec?vdom=root")
+        tunnels = _fg_ipsec_tunnels(p1, p2, mon, ports=ports, cmdb_iface_data=cmdb)
+        log("INFO", f"  vpn tunnels: {len(tunnels)} site-to-site IPsec tunnels")
+    except Exception as exc:
+        log("WARN", f"  vpn tunnel collection failed: {exc}")
+
     neighbors = []
     inventory = {}
     sess = FortiGateSSHSession(ip)
@@ -418,7 +553,7 @@ def fortigate_collect(ip):
     }
     return {"summary": summary, "ports": ports, "vlans": vlans,
             "neighbors": neighbors, "inventory": inventory, "ha": ha,
-            "firewall": firewall}
+            "firewall": firewall, "tunnels": tunnels}
 
 def _fortigate_iface_mac(ip, iface_name):
     """Fetch ONE interface's MAC via fnsysctl ifconfig "<name>".
