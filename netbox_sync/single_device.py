@@ -30,6 +30,7 @@ from netbox_sync.ipam import (
 )
 from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
 from netbox_sync.fhrp_sync import reset_fhrp_caches, sync_fhrp_groups
+from netbox_sync.ops_tracking import record_device_ops, reset_ops_caches
 from netbox_sync.netbox import (
     ensure_ap_device, ensure_cisco_device, ensure_custom_fields,
     ensure_dahua_device, ensure_fortigate_device, ensure_fortiweb_device,
@@ -242,6 +243,7 @@ def sync_single_device(ip, family=None, reporter=None):
     change_log.start_run()
     reset_vpn_caches()
     reset_fhrp_caches()
+    reset_ops_caches()
     reporter = reporter or get_reporter()
     api = get_netbox()
     ensure_custom_fields()
@@ -327,6 +329,19 @@ def sync_single_device(ip, family=None, reporter=None):
                     )
                 except Exception as e:
                     log("WARN", f"  {fam} {ip} service sync failed: {e}")
+                try:
+                    record_device_ops(
+                        dev_id,
+                        family=fam,
+                        ha_clustered=bool(
+                            (fam == "fortigate" and (data.get("ha") or {}).get("clustered"))
+                            or (fam == "fortiweb" and len(data.get("ha_members") or []) >= 2)
+                        ),
+                        stacked=bool(fam == "cisco" and len(data.get("stack") or []) > 1),
+                        config_payload=data.get("config_payload"),
+                    )
+                except Exception as e:
+                    log("WARN", f"  {fam} {ip} ops tracking failed: {e}")
 
             if fam in ("hikvision", "dahua", "unv"):
                 process_nvrs([probe], collect_fn, ensure_fn, fam, {}, {}, api)

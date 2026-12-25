@@ -69,6 +69,7 @@ from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
                               sync_rir_aggregates)
 from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
 from netbox_sync.fhrp_sync import reset_fhrp_caches, sync_fhrp_groups
+from netbox_sync.ops_tracking import record_device_ops, reset_ops_caches
 from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 ensure_storage_device, ensure_san_switch_device,
                                 ensure_cisco_device, ensure_fortigate_device,
@@ -381,6 +382,7 @@ def run_sync():
     change_log.start_run()
     reset_vpn_caches()
     reset_fhrp_caches()
+    reset_ops_caches()
     log("INFO", "=" * 60)
     log("INFO", "Unified sync started (servers + storage + SAN + Cisco switches)")
     log("INFO", "=" * 60)
@@ -488,8 +490,9 @@ def run_sync():
             record_processing_failure("servers", ip, classify_error(e))
         try:
             sync_appliance_management_services(dev_id, "server", ip)
+            record_device_ops(dev_id, family="server")
         except Exception as e:
-            log("WARN", f"  Server {ip} service sync failed: {e}")
+            log("WARN", f"  Server {ip} service/ops sync failed: {e}")
 
     reporter.finish_family("servers")
     # ── Process storage ──────────────────────────────────────────────────────
@@ -814,8 +817,13 @@ def run_sync():
                 log("WARN", f"  Cisco FHRP sync failed for {ip}: {e}")
         try:
             sync_appliance_management_services(dev_id, "cisco", ip)
+            record_device_ops(
+                dev_id, family="cisco",
+                stacked=len(data.get("stack") or []) > 1,
+                config_payload=data.get("config_payload"),
+            )
         except Exception as e:
-            log("WARN", f"  Cisco {ip} service sync failed: {e}")
+            log("WARN", f"  Cisco {ip} service/ops sync failed: {e}")
 
         try:
             sync_inventory(dev_id, inv)
@@ -1094,8 +1102,14 @@ def run_sync():
                 log("WARN", f"  FortiGate FHRP sync failed for {ip}: {e}")
         try:
             sync_appliance_management_services(dev_id, "fortigate", ip)
+            if _is_primary_probe:
+                record_device_ops(
+                    dev_id, family="fortigate",
+                    ha_clustered=bool(ha.get("clustered")),
+                    config_payload=data.get("config_payload"),
+                )
         except Exception as e:
-            log("WARN", f"  FortiGate {ip} service sync failed: {e}")
+            log("WARN", f"  FortiGate {ip} service/ops sync failed: {e}")
 
         try:
             sync_cdp_cables(dev_id, neighbors, protocol="lldp")
@@ -1181,8 +1195,13 @@ def run_sync():
             try:
                 sync_appliance_management_services(
                     dev_id, "fortiweb", ip, extra_services=data.get("services"))
+                record_device_ops(
+                    dev_id, family="fortiweb",
+                    ha_clustered=len(ha_members) >= 2,
+                    config_payload={"summary": summary, "services": data.get("services"), "ports": data.get("interfaces")},
+                )
             except Exception as e:
-                log("WARN", f"  FortiWeb {ip} service sync failed: {e}")
+                log("WARN", f"  FortiWeb {ip} service/ops sync failed: {e}")
         n = len(ha_members) if len(ha_members) >= 2 else 1
         log("INFO", f"  [OK] FortiWeb {ip} — {summary.get('model')} "
                     f"({summary.get('op_mode')}, HA {summary.get('ha_status')}"
@@ -1219,6 +1238,7 @@ def run_sync():
                     try:
                         ensure_primary_ip(dev_id, mgmt_ip, ftd.get("name"))
                         sync_appliance_management_services(dev_id, "ftd", mgmt_ip)
+                        record_device_ops(dev_id, family="ftd", config_payload=ftd)
                     except Exception as e:
                         log("WARN", f"  FTD {ftd.get('name')} primary IP failed: {e}")
             except Exception as e:
@@ -1249,8 +1269,9 @@ def run_sync():
                     ensure_primary_ip(dev_id, ip, eff_probe.get("hostname"))
                     try:
                         sync_appliance_management_services(dev_id, "mikrotik", ip)
+                        record_device_ops(dev_id, family="mikrotik", config_payload=data.get("config_payload"))
                     except Exception as e:
-                        log("WARN", f"  MikroTik {ip} service sync failed: {e}")
+                        log("WARN", f"  MikroTik {ip} service/ops sync failed: {e}")
                     if data.get("tunnels"):
                         try:
                             vpn_res = sync_vpn_tunnels(data["tunnels"], default_device_id=dev_id)
@@ -1326,8 +1347,9 @@ def run_sync():
                 log("WARN", f"  Ruckus FHRP HA sync failed for {ip}: {e}")
         try:
             sync_appliance_management_services(dev_id, "ruckus", vip or ip)
+            record_device_ops(dev_id, family="ruckus", ha_clustered=bool(vip and role in ("primary", "secondary")))
         except Exception as e:
-            log("WARN", f"  Ruckus {ip} service sync failed: {e}")
+            log("WARN", f"  Ruckus {ip} service/ops sync failed: {e}")
 
         seen_macs = set()
         wlc_fw = data["summary"].get("version") or probe.get("firmware")

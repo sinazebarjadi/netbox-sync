@@ -593,6 +593,14 @@ def cisco_collect_inventory(ip):
         except Exception as exc:
             log("DEBUG", f"  cisco HSRP/VRRP check skipped: {exc}")
 
+        config_text = None
+        try:
+            cfg_raw = sess.run("show running-config")
+            if cfg_raw and "%" not in cfg_raw[:120] and ("hostname " in cfg_raw or "interface " in cfg_raw):
+                config_text = cfg_raw
+        except Exception as exc:
+            log("DEBUG", f"  cisco show running-config skipped: {exc}")
+
         inventory = {}
         add_item = _make_add_item(inventory)
         for row in inv_rows:
@@ -606,11 +614,16 @@ def cisco_collect_inventory(ip):
             "hostname":  (ver.get("hostname") or "").strip(),
             "port_count": len(ports),
         }
+        config_payload = config_text if config_text is not None else {
+            "ports": ports, "vlans": vlans, "trunks": trunks,
+            "ip_brief": ip_brief, "fhrp": fhrp_groups,
+        }
         return {"summary": summary, "ports": ports,
                 "neighbors": neighbors, "inventory": inventory,
                 "vlans": vlans, "trunks": trunks, "vtp": vtp,
                 "ip_brief": ip_brief, "mac_table": mac_table,
-                "stack": stack, "fhrp_groups": fhrp_groups}
+                "stack": stack, "fhrp_groups": fhrp_groups,
+                "config_payload": config_payload}
     finally:
         sess.logout()
 

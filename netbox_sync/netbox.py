@@ -1239,6 +1239,11 @@ def _mark_offline(dev_id, dev_name, cf_key, label):
                               object_desc=f"{label} offline",
                               after="offline",
                               details={"family": label})
+            try:
+                from netbox_sync.ops_tracking import record_device_offlined
+                record_device_offlined(dev_id, label=label, api=api)
+            except Exception:
+                pass
         log("WARN", f"  {label} marked offline: {dev_name} (id={dev_id})")
     except Exception as e:
         log("ERROR", f"  Could not mark {label} offline {dev_name}: {e}")
@@ -1980,6 +1985,7 @@ CUSTOM_FIELDS = [
     ("ae_department",             "text",    "Department (AssetExplorer)"),
     ("ae_location",               "text",    "Location (AssetExplorer)"),
     ("venture",                   "text",    "Venture (AssetExplorer)"),
+    ("config_sha256",             "text",    "Running Config SHA-256"),
 ]
 
 # Rack-scoped custom fields (object_types=["dcim.rack"]) — separate from the

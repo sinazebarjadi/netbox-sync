@@ -265,4 +265,5 @@ def fortiweb_collect(ip):
         "ha_members": members,
         "ha_group": ha_group,
         "services": services,
+        "config_payload": {"summary": status, "interfaces": ifaces, "services": services},
     }

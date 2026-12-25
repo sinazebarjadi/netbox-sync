@@ -61,6 +61,14 @@ class FortiGateSession:
         r.raise_for_status()
         return r.json()
 
+    def get_text(self, path):
+        r = self.s.get(f"{self.base}{path}", timeout=self.timeout)
+        if r.status_code == 401:
+            self._login()
+            r = self.s.get(f"{self.base}{path}", timeout=self.timeout)
+        r.raise_for_status()
+        return r.text
+
     def close(self):
         self.s.close()
 
@@ -594,6 +602,14 @@ def fortigate_collect(ip):
     except Exception as exc:
         log("WARN", f"  vpn tunnel collection failed: {exc}")
 
+    config_text = None
+    try:
+        raw_cfg = fg.get_text("/api/v2/monitor/system/config/backup?scope=global")
+        if raw_cfg and ("#config-version=" in raw_cfg[:200] or "config system " in raw_cfg):
+            config_text = raw_cfg
+    except Exception as exc:
+        log("DEBUG", f"  fortigate config backup skipped (using API state hash): {exc}")
+
     neighbors = []
     inventory = {}
     sess = FortiGateSSHSession(ip)
@@ -631,9 +647,14 @@ def fortigate_collect(ip):
     }
     fhrp_groups = _fg_fhrp_groups(
         ha, cmdb, ports, ip, hostname=summary["hostname"] or (ha or {}).get("primary_hostname"))
+    config_payload = config_text if config_text is not None else {
+        "ports": ports, "vlans": vlans, "firewall": firewall,
+        "tunnels": tunnels, "fhrp": fhrp_groups,
+    }
     return {"summary": summary, "ports": ports, "vlans": vlans,
             "neighbors": neighbors, "inventory": inventory, "ha": ha,
-            "firewall": firewall, "tunnels": tunnels, "fhrp_groups": fhrp_groups}
+            "firewall": firewall, "tunnels": tunnels,
+            "fhrp_groups": fhrp_groups, "config_payload": config_payload}
 
 def _fortigate_iface_mac(ip, iface_name):
     """Fetch ONE interface's MAC via fnsysctl ifconfig "<name>".

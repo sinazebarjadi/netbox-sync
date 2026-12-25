@@ -253,6 +253,7 @@ def mikrotik_collect(ip):
     if not probe:
         raise RuntimeError(f"MikroTik probe failed for {ip}")
     tunnels = []
+    config_text = None
     sess = None
     try:
         _, port, _, _ = resolve_collector_profile(
@@ -266,9 +267,12 @@ def mikrotik_collect(ip):
             sess.run("/ip/ipsec/active-peers/print without-paging"),
             sess.run("/interface/gre/print detail without-paging"),
         )
+        exp = sess.run("/export terse")
+        if exp and ("/interface" in exp or "/ip" in exp):
+            config_text = exp
     except Exception as exc:
-        log("DEBUG", f"  MikroTik {ip} VPN tunnel collection skipped: {exc}")
+        log("DEBUG", f"  MikroTik {ip} VPN/config collection skipped: {exc}")
     finally:
         if sess is not None:
             sess.close()
-    return {"summary": probe, "tunnels": tunnels}
+    return {"summary": probe, "tunnels": tunnels, "config_payload": config_text}
