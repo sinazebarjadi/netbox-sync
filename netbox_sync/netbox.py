@@ -444,6 +444,7 @@ def get_or_create_location(site_id, name, *, tenant_id=None, api=None):
             return rec.id
         except Exception:
             continue
+    cache[key] = None
     return None
 
 

@@ -478,6 +478,7 @@ def sync_assetexplorer():
     has_locations = getattr(getattr(api, "dcim", None), "locations", None) is not None
     if has_tenancy or has_locations:
         backfilled = 0
+        batch = []
         for d in all_devices:
             cf = getattr(d, "custom_fields", None) or {}
             upd = {"id": d.id}
@@ -508,11 +509,19 @@ def sync_assetexplorer():
                 except Exception:
                     pass
             if need:
-                try:
-                    api.dcim.devices.update([upd])
-                    backfilled += 1
-                except Exception as exc:
-                    log("DEBUG", f"  backfill tenant/location failed for {d.name}: {exc}")
+                batch.append(upd)
+        for i in range(0, len(batch), 50):
+            chunk = batch[i:i + 50]
+            try:
+                api.dcim.devices.update(chunk)
+                backfilled += len(chunk)
+            except Exception:
+                for item in chunk:
+                    try:
+                        api.dcim.devices.update([item])
+                        backfilled += 1
+                    except Exception as exc:
+                        log("DEBUG", f"  backfill tenant/location failed for device {item['id']}: {exc}")
         if backfilled:
             log("INFO", f"  backfilled native Tenant/Location on {backfilled} existing device(s)")
 
