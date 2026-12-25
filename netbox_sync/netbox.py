@@ -352,6 +352,160 @@ def get_or_create_inventory_role(name, color="9e9e9e"):
     _INVENTORY_ROLE_CACHE[name] = r.id
     return r.id
 
+
+_TENANCY_CACHE = {}
+
+
+def reset_tenancy_caches():
+    """Clear per-run Tenant, Location, and Contact caches."""
+    _TENANCY_CACHE.clear()
+
+
+def _tenancy_bucket(api, name):
+    return _TENANCY_CACHE.setdefault((id(api), name), {})
+
+
+def get_or_create_tenant(name, *, group_name=None, api=None):
+    """Get-or-create a NetBox tenancy.Tenant (and optional TenantGroup)."""
+    clean = (name or "").strip()[:100]
+    if not clean:
+        return None
+    api = api or get_netbox()
+    tenancy = getattr(api, "tenancy", None)
+    tenants_ep = getattr(tenancy, "tenants", None) if tenancy else None
+    if tenants_ep is None:
+        return None
+
+    cache = _tenancy_bucket(api, "tenants")
+    key = (clean.lower(), (group_name or "").strip().lower())
+    if key in cache:
+        return cache[key]
+
+    group_id = None
+    groups_ep = getattr(tenancy, "tenant_groups", None)
+    if group_name and groups_ep is not None:
+        gclean = group_name.strip()[:100]
+        gslug = _safe_slug(gclean)[:100]
+        g = groups_ep.get(name=gclean) or groups_ep.get(slug=gslug)
+        if not g:
+            g = groups_ep.create({"name": gclean, "slug": gslug})
+        group_id = g.id
+
+    slug = _safe_slug(clean)[:100]
+    existing = tenants_ep.get(name=clean) or tenants_ep.get(slug=slug)
+    if existing:
+        cache[key] = existing.id
+        return existing.id
+    payload = {"name": clean, "slug": slug, "description": "netbox-sync: AssetExplorer department"}
+    if group_id:
+        payload["group"] = group_id
+    rec = tenants_ep.create(payload)
+    cache[key] = rec.id
+    return rec.id
+
+
+def get_or_create_location(site_id, name, *, tenant_id=None, api=None):
+    """Get-or-create a NetBox dcim.Location scoped to `site_id`, avoiding slug collisions."""
+    clean = (name or "").strip()[:100]
+    if not site_id or not clean:
+        return None
+    api = api or get_netbox()
+    locs_ep = getattr(getattr(api, "dcim", None), "locations", None)
+    if locs_ep is None:
+        return None
+
+    cache = _tenancy_bucket(api, "locations")
+    key = (int(site_id), clean.lower())
+    if key in cache:
+        return cache[key]
+
+    for loc in list(locs_ep.filter(site_id=site_id)):
+        lname = str(getattr(loc, "name", "") or "").strip()
+        cache[(int(site_id), lname.lower())] = loc.id
+    if key in cache:
+        return cache[key]
+
+    base_slug = _safe_slug(clean)[:90] or "loc"
+    for cand_slug in (base_slug, f"s{int(site_id)}-{base_slug}"[:100]):
+        if locs_ep.get(slug=cand_slug):
+            continue
+        payload = {
+            "site": int(site_id),
+            "name": clean,
+            "slug": cand_slug,
+            "status": "active",
+            "description": "netbox-sync: AssetExplorer location",
+        }
+        if tenant_id:
+            payload["tenant"] = int(tenant_id)
+        try:
+            rec = locs_ep.create(payload)
+            cache[key] = rec.id
+            return rec.id
+        except Exception:
+            continue
+    return None
+
+
+def ensure_device_contact(dev_id, name, *, role_name="Owner", email=None, phone=None, api=None):
+    """Idempotently attach a tenancy.Contact to a Device via ContactAssignment."""
+    clean = (name or "").strip()[:100]
+    if not dev_id or not clean:
+        return None
+    api = api or get_netbox()
+    tenancy = getattr(api, "tenancy", None)
+    contacts_ep = getattr(tenancy, "contacts", None) if tenancy else None
+    roles_ep = getattr(tenancy, "contact_roles", None) if tenancy else None
+    assign_ep = getattr(tenancy, "contact_assignments", None) if tenancy else None
+    if contacts_ep is None or roles_ep is None or assign_ep is None:
+        return None
+
+    rcache = _tenancy_bucket(api, "contact_roles")
+    rclean = (role_name or "Owner").strip()[:100]
+    rkey = rclean.lower()
+    if rkey not in rcache:
+        rslug = _safe_slug(rclean)[:100]
+        r = roles_ep.get(name=rclean) or roles_ep.get(slug=rslug)
+        if not r:
+            r = roles_ep.create({"name": rclean, "slug": rslug})
+        rcache[rkey] = r.id
+    role_id = rcache[rkey]
+
+    ccache = _tenancy_bucket(api, "contacts")
+    ckey = clean.lower()
+    if ckey not in ccache:
+        c = (contacts_ep.get(email=email.strip()) if email else None) or contacts_ep.get(name=clean)
+        if not c:
+            payload = {"name": clean, "description": "netbox-sync: AssetExplorer user"}
+            if email:
+                payload["email"] = email.strip()[:254]
+            if phone:
+                payload["phone"] = phone.strip()[:50]
+            c = contacts_ep.create(payload)
+        else:
+            upd = {}
+            if email and not getattr(c, "email", None):
+                upd["email"] = email.strip()[:254]
+            if phone and not getattr(c, "phone", None):
+                upd["phone"] = phone.strip()[:50]
+            if upd:
+                contacts_ep.update([{"id": c.id, **upd}])
+        ccache[ckey] = c.id
+    contact_id = ccache[ckey]
+
+    for a in list(assign_ep.filter(object_type="dcim.device", object_id=dev_id)):
+        cid = getattr(getattr(a, "contact", None), "id", None) or getattr(a, "contact", None)
+        rid = getattr(getattr(a, "role", None), "id", None) or getattr(a, "role", None)
+        if cid == contact_id and rid == role_id:
+            return a.id
+    return assign_ep.create({
+        "object_type": "dcim.device",
+        "object_id": dev_id,
+        "contact": contact_id,
+        "role": role_id,
+        "priority": "primary",
+    }).id
+
 def get_or_create_site(name):
     key = name.lower()
     if key in _SITE_CACHE:
