@@ -63,7 +63,8 @@ from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
                               sweep_stale_prefixes, sweep_stale_host_ips,
                               sync_nat_ips, sweep_nat_ips,
                               sync_nat_services, sweep_nat_services,
-                              sync_parent_prefixes, sweep_stale_parents)
+                              sync_parent_prefixes, sweep_stale_parents,
+                              sync_rir_aggregates)
 from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
 from netbox_sync.fhrp_sync import reset_fhrp_caches, sync_fhrp_groups
 from netbox_sync.netbox import (get_netbox, ensure_server_device,
@@ -1514,6 +1515,12 @@ def run_sync():
         sweep_stale_parents()
     except Exception as e:
         log("ERROR", f"  parent prefix sweep failed: {e}")
+    try:
+        agg_res = sync_rir_aggregates()
+        log("INFO", f"  IPAM RIR/Aggregates synced: {agg_res['rirs']} RIRs, "
+                    f"{agg_res['aggregates']} aggregates")
+    except Exception as e:
+        log("WARN", f"  IPAM RIR/Aggregate sync failed: {e}")
     for group_id, seen in group_vlan_seen.items():
         try:
             sweep_stale_vlans(group_id, seen)

@@ -422,3 +422,138 @@ def sweep_stale_host_ips(dev_id, seen_addresses):
                 log("INFO", f"  host IP {ip.address} (device {dev_id}) deleted — no longer seen")
             except Exception as exc:
                 log("WARN", f"  could not delete host IP {ip.address}: {exc}")
+
+
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_RFC6598_NET = ipaddress.ip_network("100.64.0.0/10")
+_AGGREGATE_MARKER = "netbox-sync: aggregate "
+
+
+def _ensure_rir(api, name, slug, *, is_private):
+    rirs_ep = api.ipam.rirs
+    existing = rirs_ep.get(name=name) or rirs_ep.get(slug=slug)
+    if existing:
+        return existing.id
+    return rirs_ep.create({
+        "name": name,
+        "slug": slug,
+        "is_private": bool(is_private),
+        "description": "netbox-sync: automated IPAM RIR",
+    }).id
+
+
+def sync_rir_aggregates(api=None):
+    """Idempotently ensure IPAM RIRs and supernet Aggregates covering all NetBox Prefixes.
+
+    - Creates RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and
+      RFC 6598 (`100.64.0.0/10`) private Aggregates when NetBox holds prefixes in them.
+    - Collapses global/public IPv4 prefixes into disjoint non-overlapping Aggregates
+      under `Public IPv4` (never overlapping or modifying manual Aggregates).
+    - Sweeps stale marker-owned Aggregates that no longer cover any NetBox Prefix.
+    """
+    api = api or netbox.get_netbox()
+    ipam = getattr(api, "ipam", None)
+    rirs_ep = getattr(ipam, "rirs", None) if ipam else None
+    aggs_ep = getattr(ipam, "aggregates", None) if ipam else None
+    pfxs_ep = getattr(ipam, "prefixes", None) if ipam else None
+    if rirs_ep is None or aggs_ep is None or pfxs_ep is None:
+        return {"rirs": 0, "aggregates": 0, "deleted": 0}
+
+    nets = []
+    for p in list(pfxs_ep.filter()):
+        try:
+            net = ipaddress.ip_network(str(getattr(p, "prefix", "")), strict=False)
+        except ValueError:
+            continue
+        if net.version != 4 or net.prefixlen == 0:
+            continue
+        if net.is_loopback or net.is_link_local or net.is_multicast:
+            continue
+        nets.append(net)
+
+    desired = {}  # net_str -> (IPv4Network, rir_spec, desc)
+    for supernet in _RFC1918_NETS:
+        if any(n.subnet_of(supernet) or n == supernet for n in nets):
+            desired[str(supernet)] = (
+                supernet,
+                ("RFC 1918", "rfc-1918", True),
+                f"{_AGGREGATE_MARKER}(RFC 1918 private space)",
+            )
+    if any(n.subnet_of(_RFC6598_NET) or n == _RFC6598_NET for n in nets):
+        desired[str(_RFC6598_NET)] = (
+            _RFC6598_NET,
+            ("RFC 6598", "rfc-6598", True),
+            f"{_AGGREGATE_MARKER}(RFC 6598 CGNAT space)",
+        )
+
+    public_raw = [
+        n for n in nets
+        if n.is_global
+        and not any(n.subnet_of(s) or n == s for s in (*_RFC1918_NETS, _RFC6598_NET))
+    ]
+    for pub_net in ipaddress.collapse_addresses(public_raw):
+        desired[str(pub_net)] = (
+            pub_net,
+            ("Public IPv4", "public-ipv4", False),
+            f"{_AGGREGATE_MARKER}(discovered public block)",
+        )
+
+    existing_aggs = list(aggs_ep.filter())
+    existing_by_prefix = {}
+    existing_nets = []
+    for agg in existing_aggs:
+        pstr = str(getattr(agg, "prefix", "") or "")
+        try:
+            anet = ipaddress.ip_network(pstr, strict=False)
+        except ValueError:
+            continue
+        existing_by_prefix[str(anet)] = agg
+        existing_nets.append((anet, agg))
+
+    rir_ids = {}
+    created_or_kept = 0
+    for pstr, (dnet, (r_name, r_slug, r_priv), desc) in desired.items():
+        if r_name not in rir_ids:
+            rir_ids[r_name] = _ensure_rir(api, r_name, r_slug, is_private=r_priv)
+        rir_id = rir_ids[r_name]
+
+        cur = existing_by_prefix.get(pstr)
+        if cur is not None:
+            if str(getattr(cur, "description", "") or "").startswith("netbox-sync:"):
+                cur_rir = getattr(getattr(cur, "rir", None), "id", None) or getattr(cur, "rir", None)
+                if cur_rir != rir_id or getattr(cur, "description", "") != desc:
+                    aggs_ep.update([{"id": cur.id, "rir": rir_id, "description": desc[:200]}])
+            created_or_kept += 1
+            continue
+
+        # Never create an aggregate overlapping any existing manual/unmanaged aggregate
+        if any(dnet.overlaps(enet) for enet, _ in existing_nets):
+            continue
+        try:
+            rec = aggs_ep.create({"prefix": pstr, "rir": rir_id, "description": desc[:200]})
+            existing_by_prefix[pstr] = rec
+            existing_nets.append((dnet, rec))
+            created_or_kept += 1
+        except Exception as exc:
+            log("WARN", f"  Aggregate {pstr} create skipped: {exc}")
+
+    deleted = 0
+    for pstr, agg in existing_by_prefix.items():
+        desc = str(getattr(agg, "description", "") or "")
+        if not desc.startswith(_AGGREGATE_MARKER):
+            continue
+        if pstr not in desired:
+            try:
+                agg_net = ipaddress.ip_network(pstr, strict=False)
+                still_used = any(n.subnet_of(agg_net) or n == agg_net for n in nets)
+                if not still_used:
+                    agg.delete()
+                    deleted += 1
+            except Exception as exc:
+                log("WARN", f"  could not delete stale aggregate {pstr}: {exc}")
+
+    return {"rirs": len(rir_ids), "aggregates": created_or_kept, "deleted": deleted}
