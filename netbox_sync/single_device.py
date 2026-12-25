@@ -317,31 +317,32 @@ def sync_single_device(ip, family=None, reporter=None):
                         sync_fhrp_groups(data["fhrp_groups"])
                     except Exception as e:
                         log("WARN", f"  FortiGate {ip} FHRP sync failed: {e}")
-                if fam in ("fortigate", "cisco"):
-                    try:
-                        sync_rir_aggregates()
-                    except Exception as e:
-                        log("WARN", f"  RIR/Aggregate sync failed: {e}")
+
+            if fam in ("fortigate", "cisco"):
                 try:
-                    sync_appliance_management_services(
-                        dev_id, fam, ip,
-                        extra_services=data.get("services") if fam == "fortiweb" else None,
-                    )
+                    sync_rir_aggregates()
                 except Exception as e:
-                    log("WARN", f"  {fam} {ip} service sync failed: {e}")
-                try:
-                    record_device_ops(
-                        dev_id,
-                        family=fam,
-                        ha_clustered=bool(
-                            (fam == "fortigate" and (data.get("ha") or {}).get("clustered"))
-                            or (fam == "fortiweb" and len(data.get("ha_members") or []) >= 2)
-                        ),
-                        stacked=bool(fam == "cisco" and len(data.get("stack") or []) > 1),
-                        config_payload=data.get("config_payload"),
-                    )
-                except Exception as e:
-                    log("WARN", f"  {fam} {ip} ops tracking failed: {e}")
+                    log("WARN", f"  RIR/Aggregate sync failed: {e}")
+            try:
+                sync_appliance_management_services(
+                    dev_id, fam, ip,
+                    extra_services=data.get("services") if fam == "fortiweb" else None,
+                )
+            except Exception as e:
+                log("WARN", f"  {fam} {ip} service sync failed: {e}")
+            try:
+                record_device_ops(
+                    dev_id,
+                    family=fam,
+                    ha_clustered=bool(
+                        (fam == "fortigate" and (data.get("ha") or {}).get("clustered"))
+                        or (fam == "fortiweb" and len(data.get("ha_members") or []) >= 2)
+                    ),
+                    stacked=bool(fam == "cisco" and len(data.get("stack") or []) > 1),
+                    config_payload=data.get("config_payload"),
+                )
+            except Exception as e:
+                log("WARN", f"  {fam} {ip} ops tracking failed: {e}")
 
             if fam in ("hikvision", "dahua", "unv"):
                 process_nvrs([probe], collect_fn, ensure_fn, fam, {}, {}, api)
