@@ -102,6 +102,7 @@ def _fg_interfaces(monitor_data, cmdb_data):
             "name": name,
             "link": bool(m.get("link")),
             "speed_mbps": _fg_speed(m),
+            "mac": (m.get("mac") or c.get("macaddr") or "").strip(),
             "type": c.get("type") or "",
             "ip": c.get("ip") or "",
             "vlanid": c.get("vlanid"),
@@ -590,9 +591,23 @@ def sync_fortigate_interfaces(dev_id, ports, vid_map, *, port_vid_map=None):
         api.dcim.interfaces.update(updates)
     if creates:
         try:
-            api.dcim.interfaces.create(creates)
+            recs = api.dcim.interfaces.create(creates)
+            if hasattr(recs, "id"):
+                recs = [recs]
+            for r in (recs or ()):
+                name_to_id[str(r.name)] = r.id
+                existing[str(r.name)] = r
         except Exception as e:
             log("WARN", f"  Could not create interfaces: {e}")
+    for p in ports:
+        if p.get("mac") and name_to_id.get(p["name"]):
+            try:
+                netbox.ensure_interface_mac(
+                    "dcim.interface", name_to_id[p["name"]], p["mac"],
+                    description=f"netbox-sync: FortiGate {p['name']}",
+                    iface_obj=existing.get(p["name"]), api=api)
+            except Exception as exc:
+                log("DEBUG", f"  FortiGate MAC sync skipped for {p['name']}: {exc}")
     for name, iface in existing.items():
         if name not in seen:
             if getattr(iface, "mgmt_only", False):

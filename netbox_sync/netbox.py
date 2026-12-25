@@ -391,6 +391,74 @@ def _sanitize_dns_name(hostname):
     h = re.sub(r'[^a-z0-9.-]', '', (hostname or "").lower())[:63]
     return h or None
 
+
+def normalize_mac(mac):
+    """Normalize any valid unicast MAC into NetBox's canonical AA:BB:CC:DD:EE:FF
+    format; returns None for empty, invalid, all-zero, or broadcast addresses."""
+    s = re.sub(r'[^0-9a-fA-F]', '', str(mac or ''))
+    if len(s) != 12:
+        return None
+    s = s.upper()
+    if s in ("000000000000", "FFFFFFFFFFFF"):
+        return None
+    return ":".join(s[i:i + 2] for i in range(0, 12, 2))
+
+
+def ensure_interface_mac(object_type, object_id, mac, description="",
+                         iface_obj=None, api=None):
+    """Create/reuse a native NetBox MACAddress for `object_type` (`dcim.interface`
+    or `virtualization.vminterface`) and link it as `primary_mac_address`.
+    No-op when the mocked API lacks `dcim.mac_addresses`."""
+    norm = normalize_mac(mac)
+    if not norm or not object_id:
+        return None
+    api = api or get_netbox()
+    mac_ep = getattr(getattr(api, "dcim", None), "mac_addresses", None)
+    if mac_ep is None:
+        return None
+
+    cur_pm = getattr(iface_obj, "primary_mac_address", None) if iface_obj else None
+    if cur_pm is not None:
+        cur_mac = normalize_mac(
+            getattr(cur_pm, "mac_address", None) or getattr(cur_pm, "display", None))
+        if cur_mac == norm:
+            return getattr(cur_pm, "id", cur_pm)
+
+    existing = [
+        m for m in mac_ep.filter(assigned_object_id=object_id)
+        if getattr(m, "assigned_object_type", None) in (None, object_type)
+    ]
+    mac_rec = next(
+        (m for m in existing if normalize_mac(getattr(m, "mac_address", None)) == norm),
+        None,
+    )
+    if mac_rec is None:
+        for old in existing:
+            if (getattr(old, "description", None) or "").startswith("netbox-sync:"):
+                try:
+                    old.delete()
+                except Exception:
+                    pass
+        mac_rec = mac_ep.create({
+            "mac_address": norm,
+            "assigned_object_type": object_type,
+            "assigned_object_id": object_id,
+            "description": (description or "netbox-sync: MAC")[:200],
+        })
+
+    target_ep = (
+        api.dcim.interfaces if object_type == "dcim.interface"
+        else getattr(getattr(api, "virtualization", None), "interfaces", None)
+    )
+    if target_ep is not None:
+        cur_pm_id = getattr(cur_pm, "id", cur_pm) if cur_pm is not None else None
+        if cur_pm_id != mac_rec.id:
+            try:
+                target_ep.update([{"id": object_id, "primary_mac_address": mac_rec.id}])
+            except Exception as exc:
+                log("WARN", f"  primary_mac_address link failed for {object_type} id={object_id}: {exc}")
+    return mac_rec.id
+
 MGMT_IFACE_NAME = "mgmt"
 
 def _get_or_create_mgmt_iface(api, dev_id):
@@ -417,7 +485,7 @@ def _is_usable_mgmt_ip(value):
     return True
 
 
-def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
+def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None, mac=None):
     """Create/update the management IP in IPAM, assign it to the device's
     carrier interface, and set it as primary IPv4. NetBox REJECTS primary_ip4
     unless the IP is assigned to an interface on the same device. The carrier
@@ -541,6 +609,14 @@ def ensure_primary_ip(dev_id, ip, hostname=None, iface_name=None):
                 before=before_text,
                 after=str(applied),
                 details={"ip_id": ip_id})
+    if mac and iface is not None:
+        try:
+            ensure_interface_mac(
+                "dcim.interface", iface.id, mac,
+                description=f"netbox-sync: {getattr(iface, 'name', MGMT_IFACE_NAME)}",
+                iface_obj=iface, api=api)
+        except Exception as exc:
+            log("DEBUG", f"  MAC sync skipped for dev id={dev_id}: {exc}")
     return ip_id
 
 
@@ -556,7 +632,7 @@ def _get_or_create_ha_vrf(api):
     return vrf.id
 
 
-def ensure_shared_primary_ip(dev_id, ip, hostname=None):
+def ensure_shared_primary_ip(dev_id, ip, hostname=None, mac=None):
     """HA variant of ensure_primary_ip: give a passive node the SAME mgmt IP
     the primary holds. NetBox won't let one address live on two devices and
     rejects a duplicate in the global table, so the passive node's copy goes
@@ -567,6 +643,7 @@ def ensure_shared_primary_ip(dev_id, ip, hostname=None):
     vrf_id = _get_or_create_ha_vrf(api)
     # this node's own HA copy of the address (in the HA VRF, assigned to it)
     mine = None
+    iface_obj = None
     for a in api.ipam.ip_addresses.filter(address=bare, vrf_id=vrf_id):
         ao = getattr(a, "assigned_object_id", None)
         if getattr(a, "assigned_object_type", None) == "dcim.interface" and ao:
@@ -574,14 +651,15 @@ def ensure_shared_primary_ip(dev_id, ip, hostname=None):
             d = getattr(iface, "device", None) if iface else None
             if (getattr(d, "id", None) if d else getattr(iface, "device_id", None)) == dev_id:
                 mine = a
+                iface_obj = iface
                 break
     if mine is None:
-        iface = _get_or_create_mgmt_iface(api, dev_id)
+        iface_obj = _get_or_create_mgmt_iface(api, dev_id)
         payload = {"address": f"{bare}/32",   # host route — scan range is discovery-only
                    "status": "active", "role": "vrrp", "vrf": vrf_id,
                    "description": "netbox-sync: ha shared mgmt IP",
                    "assigned_object_type": "dcim.interface",
-                   "assigned_object_id": iface.id}
+                   "assigned_object_id": iface_obj.id}
         dns = _sanitize_dns_name(hostname)
         if dns:
             payload["dns_name"] = dns
@@ -590,6 +668,14 @@ def ensure_shared_primary_ip(dev_id, ip, hostname=None):
     current = getattr(getattr(dev, "primary_ip4", None), "id", None) if dev else None
     if current != mine.id:
         api.dcim.devices.update([{"id": dev_id, "primary_ip4": mine.id}])
+    if mac and iface_obj is not None:
+        try:
+            ensure_interface_mac(
+                "dcim.interface", iface_obj.id, mac,
+                description=f"netbox-sync: {getattr(iface_obj, 'name', MGMT_IFACE_NAME)}",
+                iface_obj=iface_obj, api=api)
+        except Exception as exc:
+            log("DEBUG", f"  shared MAC sync skipped for dev id={dev_id}: {exc}")
     return mine.id
 
 # ── device ensure / mark offline ─────────────────────────────────────────────
@@ -1530,24 +1616,34 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
 
 CAMERA_IFACE_NAME = "eth0"
 
-def ensure_camera_interface(dev_id, online=True):
+def ensure_camera_interface(dev_id, online=True, mac=None):
     """Get-or-create the camera's single LAN interface — the cable
-    termination point for camera<->switch cabling. Only `enabled` is
-    refreshed on existing interfaces."""
+    termination point for camera<->switch cabling. Only `enabled` (and
+    optional native MACAddress) are refreshed on existing interfaces."""
     api = get_netbox()
     existing = api.dcim.interfaces.get(device_id=dev_id, name=CAMERA_IFACE_NAME)
     if existing:
         if bool(getattr(existing, "enabled", True)) != bool(online):
             api.dcim.interfaces.update([{"id": existing.id,
                                          "enabled": bool(online)}])
-        return existing.id
-    new = api.dcim.interfaces.create({
-        "device": dev_id, "name": CAMERA_IFACE_NAME, "type": "1000base-t",
-        "enabled": bool(online), "mgmt_only": False,
-        "description": "netbox-sync: camera LAN"})
-    log("INFO", f"  camera interface created: {CAMERA_IFACE_NAME} "
-                f"(device id={dev_id})")
-    return new.id
+        iface_id = existing.id
+    else:
+        new = api.dcim.interfaces.create({
+            "device": dev_id, "name": CAMERA_IFACE_NAME, "type": "1000base-t",
+            "enabled": bool(online), "mgmt_only": False,
+            "description": "netbox-sync: camera LAN"})
+        log("INFO", f"  camera interface created: {CAMERA_IFACE_NAME} "
+                    f"(device id={dev_id})")
+        existing = new
+        iface_id = new.id
+    if mac and iface_id:
+        try:
+            ensure_interface_mac("dcim.interface", iface_id, mac,
+                                 description="netbox-sync: camera LAN",
+                                 iface_obj=existing, api=api)
+        except Exception as exc:
+            log("DEBUG", f"  camera MAC sync skipped for dev id={dev_id}: {exc}")
+    return iface_id
 
 
 def mark_camera_offline(dev_id, dev_name):
@@ -1558,27 +1654,37 @@ DEVICE_IFACE_NAME = "eth0"
 
 
 def ensure_device_interface(dev_id, iface_name=DEVICE_IFACE_NAME,
-                            description="netbox-sync: device LAN"):
+                            description="netbox-sync: device LAN", mac=None):
     """Get-or-create the single LAN interface used as the cable termination
     for managed end devices that NetBox has no interface for (APs, NVRs,
     firewalls, storage systems, UniFi consoles, WLCs). Idempotent."""
     api = get_netbox()
     existing = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
     if existing:
-        return existing.id
-    try:
-        new = api.dcim.interfaces.create({
-            "device": dev_id, "name": iface_name, "type": "1000base-t",
-            "enabled": True, "mgmt_only": False, "description": description})
-    except Exception as e:
-        # concurrent create or a name clash: fetch whatever is there
-        rec = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
-        if rec:
-            return rec.id
-        log("WARN", f"  device interface create failed (dev {dev_id}): {e}")
-        return None
-    log("INFO", f"  device interface created: {iface_name} (device id={dev_id})")
-    return new.id
+        iface_id = existing.id
+    else:
+        try:
+            existing = api.dcim.interfaces.create({
+                "device": dev_id, "name": iface_name, "type": "1000base-t",
+                "enabled": True, "mgmt_only": False, "description": description})
+            log("INFO", f"  device interface created: {iface_name} (device id={dev_id})")
+            iface_id = existing.id
+        except Exception as e:
+            # concurrent create or a name clash: fetch whatever is there
+            rec = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
+            if rec:
+                existing = rec
+                iface_id = rec.id
+            else:
+                log("WARN", f"  device interface create failed (dev {dev_id}): {e}")
+                return None
+    if mac and iface_id:
+        try:
+            ensure_interface_mac("dcim.interface", iface_id, mac,
+                                 description=description, iface_obj=existing, api=api)
+        except Exception as exc:
+            log("DEBUG", f"  device MAC sync skipped for dev id={dev_id}: {exc}")
+    return iface_id
 
 
 def ensure_custom_fields_if_set():

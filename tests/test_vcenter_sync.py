@@ -89,6 +89,7 @@ class FakeNB:
         self.dcim = type("D", (), {
             "sites": FakeEndpoint(),
             "platforms": FakeEndpoint(),
+            "mac_addresses": FakeEndpoint(),
         })()
         self.ipam = type("I", (), {"ip_addresses": FakeEndpoint()})()
         self.extras = type("E", (), {"custom_fields": FakeEndpoint()})()
@@ -191,12 +192,15 @@ def test_sync_vm_powered_off_status(monkeypatch):
 def test_sync_vm_interfaces_ip_disk(monkeypatch):
     nb = _fresh(monkeypatch)
     vs.sync_vm(_vm())
-    # interface created with mac + network CF
+    # interface created with mac + network CF + native MACAddress
     ifaces = nb.virtualization.interfaces.all()
     assert len(ifaces) == 1
     iface = ifaces[0]
     assert str(iface.mac_address).lower() == "00:50:56:aa:bb:cc"
     assert iface.custom_fields["vc_network"] == "VM Network"
+    assert len(nb.dcim.mac_addresses.all()) == 1
+    assert nb.dcim.mac_addresses.all()[0].mac_address == "00:50:56:AA:BB:CC"
+    assert iface.primary_mac_address == nb.dcim.mac_addresses.all()[0].id
     # IP created + assigned + primary
     ips = nb.ipam.ip_addresses.all()
     assert len(ips) == 1

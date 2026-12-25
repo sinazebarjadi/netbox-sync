@@ -198,6 +198,7 @@ def sync_vm(v):
 
 
 def _sync_interfaces(api, vm_id, v):
+    from netbox_sync.netbox import ensure_interface_mac
     first_ipv4 = None
     for nic in v["nics"]:
         iface = api.virtualization.interfaces.get(virtual_machine_id=vm_id, name=nic["label"])
@@ -212,7 +213,16 @@ def _sync_interfaces(api, vm_id, v):
             api.virtualization.interfaces.update([payload])
             iface_id = iface.id
         else:
-            iface_id = api.virtualization.interfaces.create(payload).id
+            iface = api.virtualization.interfaces.create(payload)
+            iface_id = iface.id
+        if nic["mac"] and iface_id:
+            try:
+                ensure_interface_mac(
+                    "virtualization.vminterface", iface_id, nic["mac"],
+                    description=f"netbox-sync: vCenter {v['name']} {nic['label']}",
+                    iface_obj=iface, api=api)
+            except Exception as exc:
+                log("DEBUG", f"  VM MAC sync skipped for {v['name']} {nic['label']}: {exc}")
         for ip in nic["ips"]:
             if _is_ipv4(ip):
                 # only an IP actually linked to THIS iface can become primary

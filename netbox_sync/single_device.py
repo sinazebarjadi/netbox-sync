@@ -98,7 +98,8 @@ def _sync_unifi(ip, probe):
                     _ap_id = next(iter(get_netbox().dcim.devices.filter(
                         cf_wap_mac=ap["mac"])), None)
                     if _ap_id:
-                        ensure_primary_ip(_ap_id.id, ap["ip"], ap.get("name"))
+                        ensure_primary_ip(_ap_id.id, ap["ip"], ap.get("name"),
+                                          mac=ap.get("mac"))
                 except Exception:
                     pass
             synced += 1

@@ -2373,6 +2373,45 @@ def test_resolve_and_assign_device_platform(monkeypatch):
     assert devices_ep.created[0]["platform"] is not None
 
 
+def test_ensure_interface_mac_creates_reuses_and_replaces(monkeypatch):
+    """Native MACAddress creation, primary_mac_address linkage, idempotent
+    fast path, and stale netbox-sync MAC cleanup on drift."""
+    assert nbx.normalize_mac("00:50:56:aa:bb:cc") == "00:50:56:AA:BB:CC"
+    assert nbx.normalize_mac("0000.0000.0000") is None
+    assert nbx.normalize_mac("ff:ff:ff:ff:ff:ff") is None
+
+    ifaces_ep = FakeEndpoint([FakeRecord(10, name="eth0", device_id=7)])
+    macs_ep = FakeEndpoint()
+    api = _fake_api(interfaces=ifaces_ep, mac_addresses=macs_ep)
+
+    mid = nbx.ensure_interface_mac(
+        "dcim.interface", 10, "aa-bb-cc-dd-ee-01",
+        description="netbox-sync: camera LAN",
+        iface_obj=ifaces_ep.items[0], api=api)
+    assert mid is not None
+    assert macs_ep.created[0]["mac_address"] == "AA:BB:CC:DD:EE:01"
+    assert macs_ep.created[0]["assigned_object_type"] == "dcim.interface"
+    assert macs_ep.created[0]["assigned_object_id"] == 10
+    assert ifaces_ep.items[0].primary_mac_address == mid
+
+    # Fast path: when iface_obj already links matching primary_mac_address, no writes
+    ifaces_ep.items[0].primary_mac_address = FakeRecord(mid, mac_address="AA:BB:CC:DD:EE:01")
+    before_calls = macs_ep.create_calls
+    same_id = nbx.ensure_interface_mac(
+        "dcim.interface", 10, "aa:bb:cc:dd:ee:01",
+        iface_obj=ifaces_ep.items[0], api=api)
+    assert same_id == mid
+    assert macs_ep.create_calls == before_calls
+
+    # Drift: new MAC replaces the old netbox-sync: MAC and updates primary_mac_address
+    new_id = nbx.ensure_interface_mac(
+        "dcim.interface", 10, "aa:bb:cc:dd:ee:02",
+        iface_obj=ifaces_ep.items[0], api=api)
+    assert new_id != mid
+    assert mid in macs_ep.deleted_ids
+    assert ifaces_ep.items[0].primary_mac_address == new_id
+
+
 def test_camera_interface_created_when_missing(monkeypatch):
     ifaces = FakeEndpoint()
     monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(interfaces=ifaces))

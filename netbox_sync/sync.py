@@ -295,14 +295,15 @@ def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
                 if mac_map:
                     try:
                         cam_iface = ensure_camera_interface(
-                            cam_dev, bool(cam.get("online")))
+                            cam_dev, bool(cam.get("online")), mac=cam.get("mac"))
                     except Exception as e:
                         log("WARN", f"  camera {cam.get('name')} interface sync failed: {e}")
                 if cam.get("ip"):
                     try:
                         ensure_primary_ip(
                             cam_dev, cam["ip"], cam.get("name"),
-                            iface_name=CAMERA_IFACE_NAME if cam_iface else None)
+                            iface_name=CAMERA_IFACE_NAME if cam_iface else None,
+                            mac=cam.get("mac"))
                     except Exception as e:
                         log("WARN", f"  camera {cam.get('name')} primary IP failed: {e}")
                 if cam_iface and cam.get("mac") and mac_map:
@@ -422,7 +423,8 @@ def run_sync():
         live_server_dev_ids.add(dev_id)
 
         try:
-            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
+            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"),
+                              mac=probe.get("ilo_mac"))
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
 
@@ -494,7 +496,8 @@ def run_sync():
         live_storage_dev_ids.add(dev_id)
 
         try:
-            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
+            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"),
+                              mac=probe.get("ilo_mac"))
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
 
@@ -552,7 +555,8 @@ def run_sync():
             continue
 
         try:
-            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
+            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"),
+                              mac=probe.get("ilo_mac"))
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
 
@@ -1219,7 +1223,8 @@ def run_sync():
                 seen_macs.add(ap["mac"])
                 if ap.get("ip"):
                     try:
-                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"))
+                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"),
+                                          mac=ap.get("mac"))
                     except Exception as e:
                         log("WARN", f"  AP {ap.get('name')} primary IP failed: {e}")
             except Exception as e:
@@ -1364,7 +1369,8 @@ def run_sync():
                 votes[site_name] = votes.get(site_name, 0) + 1
                 if ap.get("ip"):
                     try:
-                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"))
+                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"),
+                                          mac=ap.get("mac"))
                     except Exception as e:
                         log("WARN", f"  AP {ap.get('name')} primary IP failed: {e}")
             except Exception as e:
@@ -1750,7 +1756,8 @@ def _run_attachment_cabling_pass(collected, switch_by_ip):
             summary["checked"] += 1
             try:
                 iid = ensure_device_interface(dev.id, iface_name=iface_name,
-                                              description=f"netbox-sync: {label} LAN")
+                                              description=f"netbox-sync: {label} LAN",
+                                              mac=mac)
                 if not iid:
                     continue
                 rec = api.dcim.devices.get(id=dev.id)
