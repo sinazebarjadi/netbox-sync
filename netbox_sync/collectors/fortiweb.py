@@ -8,6 +8,7 @@ FortiWeb 1000E/1000F 7.2.12 with a readonly admin account on port 58291.
 """
 import base64
 import json
+import re
 import time
 
 import requests
@@ -121,6 +122,71 @@ def _parse_interfaces(results):
              if isinstance(i, dict) and i.get("type") == "physical"]
     return {"port_count": len(ports)}
 
+
+def _service_ports_from_label(label, rec=None):
+    """Map FortiWeb server-policy service name ('HTTP', 'HTTPS', 'HTTP_8080') -> TCP ports."""
+    s = str(label or "").strip().upper()
+    ports = []
+    if "HTTPS" in s:
+        ports.append(443)
+    if re.search(r"(?:^|[^A-Z])HTTP(?:$|[^A-Z])", s):
+        ports.append(80)
+    ports.sort()
+    if not ports:
+        for m in re.findall(r"(\d{2,5})", s):
+            n = int(m)
+            if 1 <= n <= 65535 and n not in ports:
+                ports.append(n)
+    if not ports and isinstance(rec, dict):
+        for fld in ("http", "https", "port"):
+            val = rec.get(fld)
+            if isinstance(val, int) and 1 <= val <= 65535:
+                ports.append(val)
+    return ports
+
+
+def _parse_fortiweb_services(policies, vservers):
+    """Normalize FortiWeb server-policy + vserver definitions into ipam.Service dicts."""
+    vs_ip = {}
+    for vs in (vservers or ()):
+        if not isinstance(vs, dict) or not vs.get("name"):
+            continue
+        ip_val = vs.get("vip") or vs.get("ip") or ""
+        if not ip_val and isinstance(vs.get("list"), list) and vs["list"]:
+            first = vs["list"][0]
+            if isinstance(first, dict):
+                ip_val = first.get("vip") or first.get("ip") or ""
+        if ip_val:
+            vs_ip[str(vs["name"]).strip()] = str(ip_val).split("/", 1)[0].strip()
+
+    services = []
+    for pol in (policies or ()):
+        if not isinstance(pol, dict):
+            continue
+        name = (pol.get("name") or "").strip()
+        if not name:
+            continue
+        ports = _service_ports_from_label(pol.get("service"), pol)
+        if not ports:
+            continue
+        vserver = (pol.get("vserver") or "").strip()
+        pool = (pol.get("server-pool") or pol.get("server_pool") or "").strip()
+        status = (pol.get("status") or "enable").strip()
+        desc_parts = [f"waf {pol.get('service') or 'web'}"]
+        if vserver:
+            desc_parts.append(f"vs={vserver}")
+        if pool:
+            desc_parts.append(f"pool={pool}")
+        desc_parts.append(f"({status})")
+        services.append({
+            "name": f"WAF: {name}",
+            "protocol": "tcp",
+            "ports": ports,
+            "ip": vs_ip.get(vserver),
+            "description": " ".join(desc_parts),
+        })
+    return services
+
 # ── probe & collect ──────────────────────────────────────────────────────────
 
 def probe_fortiweb(ip, retries=2, retry_delay=3):
@@ -181,10 +247,22 @@ def fortiweb_collect(ip):
     except Exception as e:
         ifaces = {"port_count": None}
         log("WARN", f"  fortiweb {ip}: interfaces failed: {e}")
+    services = []
+    try:
+        policies = sess.get("/api/v2/cmdb/server-policy/policy")
+        try:
+            vservers = sess.get("/api/v2/cmdb/server-policy/vserver")
+        except Exception:
+            vservers = []
+        services = _parse_fortiweb_services(policies, vservers)
+        log("INFO", f"  fortiweb {ip}: {len(services)} virtual server policy service(s)")
+    except Exception as e:
+        log("DEBUG", f"  fortiweb {ip}: server-policy collection skipped: {e}")
     return {
         "summary": status,
         "resources": resources,
         "interfaces": ifaces,
-        "ha_members": members,     # [{hostname, serial, role}] — empty if Standalone
-        "ha_group": ha_group,      # cluster name, e.g. "WAF-HA"
+        "ha_members": members,
+        "ha_group": ha_group,
+        "services": services,
     }

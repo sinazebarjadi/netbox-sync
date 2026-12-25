@@ -26,7 +26,7 @@ from netbox_sync.collectors.unv import probe_unv, unv_collect
 from netbox_sync.config import log
 from netbox_sync.ipam import (
     _containing_prefix, _prefix_masklen, ensure_host_ip, sweep_stale_host_ips,
-    sync_rir_aggregates,
+    sync_appliance_management_services, sync_rir_aggregates,
 )
 from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
 from netbox_sync.fhrp_sync import reset_fhrp_caches, sync_fhrp_groups
@@ -275,6 +275,7 @@ def sync_single_device(ip, family=None, reporter=None):
                         dev_id = ensure_fn(ftd, fmc_ip=ip)
                         if mgmt_ip:
                             ensure_primary_ip(dev_id, mgmt_ip, ftd.get("name"))
+                            sync_appliance_management_services(dev_id, "ftd", mgmt_ip)
                         synced += 1
                     except Exception as e:
                         log("ERROR", f"  FTD sync failed for {ftd.get('name')}: {e}")
@@ -319,6 +320,13 @@ def sync_single_device(ip, family=None, reporter=None):
                         sync_rir_aggregates()
                     except Exception as e:
                         log("WARN", f"  RIR/Aggregate sync failed: {e}")
+                try:
+                    sync_appliance_management_services(
+                        dev_id, fam, ip,
+                        extra_services=data.get("services") if fam == "fortiweb" else None,
+                    )
+                except Exception as e:
+                    log("WARN", f"  {fam} {ip} service sync failed: {e}")
 
             if fam in ("hikvision", "dahua", "unv"):
                 process_nvrs([probe], collect_fn, ensure_fn, fam, {}, {}, api)

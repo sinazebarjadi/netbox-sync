@@ -12,6 +12,7 @@ from netbox_sync.config import log, SITE_IP_MAP
 IPAM_PREFIX_MARKER = "netbox-sync: last seen "
 IPAM_HOST_MARKER = "netbox-sync: if "
 NAT_MARKER = "netbox-sync: nat "
+SVC_MARKER = "netbox-sync: svc "
 
 
 def _nat_desc(entry):
@@ -194,6 +195,139 @@ def sweep_nat_services(dev_id, seen_names):
                 log("INFO", f"  nat service {s.name} (device {dev_id}) deleted — no longer seen")
             except Exception as exc:
                 log("WARN", f"  could not delete nat service {s.name}: {exc}")
+
+
+_FAMILY_DEFAULT_SERVICES = {
+    "server": [("HTTPS (Redfish / iLO)", "tcp", "https", 443)],
+    "storage": [("HTTPS (MSA Web/API)", "tcp", "https", 443), ("SSH", "tcp", "ssh", 22)],
+    "san": [("SSH (Fabric OS)", "tcp", "ssh", 22)],
+    "cisco": [("SSH", "tcp", "ssh", 22)],
+    "fortigate": [("HTTPS (FortiGate Admin)", "tcp", "https", 443), ("SSH", "tcp", "ssh", 22)],
+    "fortiweb": [("HTTPS (FortiWeb Admin)", "tcp", "https", 8443), ("SSH", "tcp", "ssh", 22)],
+    "ftd": [("SSH (FTD CLI)", "tcp", "ssh", 22)],
+    "fmc": [("HTTPS (FMC Admin)", "tcp", "https", 443)],
+    "mikrotik": [("SSH (RouterOS)", "tcp", "ssh", 22)],
+    "ruckus": [("HTTPS (ZoneDirector UI)", "tcp", "https", 443)],
+    "unifi": [("HTTPS (UniFi Console)", "tcp", "https", 443)],
+    "hikvision": [("HTTP/ISAPI", "tcp", "http", 80), ("RTSP", "tcp", "rtsp", 554)],
+    "dahua": [("HTTP", "tcp", "http", 80), ("RTSP", "tcp", "rtsp", 554)],
+    "unv": [("HTTP/LAPI", "tcp", "http", 80), ("RTSP", "tcp", "rtsp", 554)],
+}
+
+
+def sync_device_services(dev_id, services, *, marker=SVC_MARKER, sweep=True, api=None):
+    """Idempotently upsert NetBox `ipam.Service` records on `dev_id`."""
+    if not dev_id:
+        return set()
+    api = api or netbox.get_netbox()
+    ipam = getattr(api, "ipam", None)
+    svc_ep = getattr(ipam, "services", None) if ipam else None
+    if svc_ep is None:
+        return set()
+
+    dev_ip_ids = {}
+    ip_ep = getattr(ipam, "ip_addresses", None)
+    if ip_ep is not None:
+        try:
+            for r in list(ip_ep.filter(device_id=dev_id)):
+                dev_ip_ids[str(r.address).split("/", 1)[0]] = r.id
+        except Exception:
+            pass
+
+    seen = set()
+    for svc in (services or ()):
+        name = str(svc.get("name") or "").strip()[:100]
+        ports = sorted({int(p) for p in (svc.get("ports") or ()) if isinstance(p, int) and 1 <= p <= 65535})
+        if not name or not ports:
+            continue
+        proto = str(svc.get("protocol") or "tcp").strip().lower()
+        if proto not in ("tcp", "udp", "sctp"):
+            proto = "tcp"
+        desc_body = str(svc.get("description") or name).strip()
+        desc = (desc_body if desc_body.startswith(marker) else f"{marker}{desc_body}")[:200]
+        payload = {
+            "parent_object_type": "dcim.device",
+            "parent_object_id": dev_id,
+            "name": name,
+            "protocol": proto,
+            "ports": ports,
+            "description": desc,
+        }
+        ip_bare = str(svc.get("ip") or "").split("/", 1)[0].strip()
+        ip_id = dev_ip_ids.get(ip_bare) if ip_bare else None
+        if not ip_id and ip_bare and ip_ep is not None:
+            rec = _find_ip_by_bare(api, ip_bare)
+            ip_id = rec.id if rec else None
+        if not ip_id and dev_ip_ids:
+            ip_id = next(iter(dev_ip_ids.values()))
+        if ip_id:
+            payload["ipaddresses"] = [ip_id]
+
+        seen.add(name)
+        existing = svc_ep.get(device_id=dev_id, name=name)
+        if existing:
+            upd = {k: v for k, v in payload.items()
+                   if k not in ("parent_object_type", "parent_object_id", "device")}
+            svc_ep.update([{"id": existing.id, **upd}])
+        else:
+            try:
+                _create_service(api, payload)
+            except Exception as exc:
+                log("WARN", f"  service {name} (device {dev_id}): create failed: {exc}")
+
+    if sweep:
+        for s in list(svc_ep.filter(device_id=dev_id)):
+            if not (getattr(s, "description", None) or "").startswith(marker):
+                continue
+            if s.name not in seen:
+                try:
+                    s.delete()
+                except Exception as exc:
+                    log("WARN", f"  could not delete service {s.name}: {exc}")
+    return seen
+
+
+def sync_appliance_management_services(
+    dev_id, family, ip=None, *, extra_services=None, ports_override=None, api=None,
+):
+    """Discover & sync core appliance management services plus extra L4/L7 services."""
+    if not dev_id:
+        return set()
+    from netbox_sync.config import resolve_collector_profile
+
+    fam = (family or "").strip().lower()
+    profile_family = {"server": "redfish", "san": "brocade"}.get(fam, fam)
+    resolved_https = resolved_ssh = None
+    if ip and fam not in ("ftd",):
+        try:
+            _, p_main, p_ssh, _ = resolve_collector_profile(profile_family, ip, ("", ""))
+            resolved_https = p_main
+            resolved_ssh = p_ssh
+        except Exception:
+            pass
+
+    services = []
+    for svc_name, proto, kind, default_port in _FAMILY_DEFAULT_SERVICES.get(fam, ()):
+        port = (ports_override or {}).get(kind)
+        if not port:
+            if kind == "https" and resolved_https:
+                port = resolved_https
+            elif kind == "ssh" and resolved_ssh:
+                port = resolved_ssh
+            elif fam == "mikrotik" and resolved_https:
+                port = resolved_https
+            else:
+                port = default_port
+        services.append({
+            "name": svc_name,
+            "protocol": proto,
+            "ports": [int(port)],
+            "ip": ip,
+            "description": f"{fam} management ({svc_name})",
+        })
+    for extra in (extra_services or ()):
+        services.append(extra)
+    return sync_device_services(dev_id, services, marker=SVC_MARKER, sweep=True, api=api)
 
 
 def _prefix_from_ip(ip_field):
