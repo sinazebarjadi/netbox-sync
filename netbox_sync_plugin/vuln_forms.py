@@ -43,6 +43,8 @@ class VulnerabilityScheduleForm(forms.Form):
 class VulnerabilitySourceForm(forms.ModelForm):
     """Passive advisory feed source with optional UUID-linked write-only credential."""
 
+    url = forms.URLField(max_length=500, assume_scheme="https",
+                         widget=forms.URLInput(attrs={"class": "form-control"}))
     credential = UUIDModelChoiceField(
         queryset=SyncCredential.objects.none(),
         required=False,
@@ -65,7 +67,6 @@ class VulnerabilitySourceForm(forms.ModelForm):
         widgets = {
             "name": forms.TextInput(attrs={"class": "form-control"}),
             "provider": forms.Select(attrs={"class": "form-select"}),
-            "url": forms.URLInput(attrs={"class": "form-control"}),
             "proxy_url": forms.TextInput(
                 attrs={"class": "form-control", "placeholder": "http://proxy.internal:3128"}
             ),

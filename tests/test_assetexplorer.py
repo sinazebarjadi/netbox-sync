@@ -675,3 +675,13 @@ def test_exact_serial_still_wins_over_suffix(monkeypatch):
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
     assert ep.updated[0]["id"] == 1
+
+
+def test_failed_asset_write_reported(monkeypatch):
+    _patch_helpers(monkeypatch, FakeEndpoint([]))
+    _patch_fetch(monkeypatch, [_normalize(_asset())])
+    def fail(*args):
+        raise RuntimeError("write rejected")
+    monkeypatch.setattr(ae_sync, "_create_device", fail)
+    result = ae_sync.sync_assetexplorer()
+    assert result["failed"] == 1 and result["completed"] == 0

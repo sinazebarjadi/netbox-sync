@@ -43,11 +43,7 @@ from netbox_sync.collectors.ruckus import (ruckus_collect, probe_ruckus,
                                            _parse_ha_map)
 from netbox_sync.collectors.unifi import unifi_collect
 from netbox_sync.collectors.mikrotik import mikrotik_collect
-from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
-                                 CISCO_RANGES, FORTIGATE_RANGES, RUCKUS_RANGES,
-                                 RUCKUS_HA_MAP, HIKVISION_RANGES, UNIFI_RANGES,
-                                 DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
-                                 FMC_RANGES, MIKROTIK_RANGES, POWER_SYNC_ENABLED,
+from netbox_sync.config import (log, RUCKUS_HA_MAP, POWER_SYNC_ENABLED,
                                  VCENTER_SYNC_ENABLED, HOST_CABLING_ENABLED,
                                  HOST_ETHERNET_ENABLED, HOST_ILO_ENABLED,
                                  power_watts_for_model)
@@ -59,8 +55,8 @@ from netbox_sync.report import (classify_error, clear as clear_scan_report,
                                 get_reporter, print_summary, record_processing_failure)
 from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
                               ensure_prefix, ensure_host_ip,
-                              _containing_prefix, _prefix_masklen,
-                              sweep_stale_prefixes, sweep_stale_host_ips,
+                              PrefixLookup, _prefix_masklen,
+                              sweep_collected_prefixes, sweep_stale_host_ips,
                               sync_nat_ips, sweep_nat_ips,
                               sync_nat_services, sweep_nat_services,
                               sync_device_services,
@@ -378,6 +374,15 @@ def _live_device_ids(api, live_ips, cf_ip_field, cf_enabled_field):
     return ids
 
 
+def _ruckus_missing(fields, clusters, attempted, live):
+    vip = fields.get("wlc_vip")
+    units = clusters.get(vip, {}) if vip else {}
+    addresses = {vip or fields.get("wlc_ip"), units.get("primary"), units.get("secondary")}
+    addresses.discard(None)
+    addresses.discard("")
+    return bool(addresses) and addresses <= attempted and addresses.isdisjoint(live)
+
+
 def run_sync():
     change_log.start_run()
     reset_vpn_caches()
@@ -401,6 +406,7 @@ def run_sync():
         record_processing_failure("bootstrap", "custom fields", classify_error(e))
 
     found = scan_all()
+    attempted = getattr(found, "attempted", {})
     for family, probes in found.items():
         reporter.start_family(family)
         reporter.record_device_outcome("discovered", family=family, count=len(probes))
@@ -635,7 +641,9 @@ def run_sync():
     group_vlan_seen = {}
     switch_group_ips = {}
     site_indexes = {}
+    containing_prefix = PrefixLookup()
     site_prefix_seen = {}
+    prefix_owners = {}
     legacy_sites = set()
 
     # Pass 1: collect everything, then ensure devices — broadcast domains are
@@ -782,7 +790,7 @@ def run_sync():
         seen_host_ips = set()
         try:
             for iface_name, addr in ip_brief.items():
-                pfx_rec = _containing_prefix(addr)
+                pfx_rec = containing_prefix(addr)
                 if not pfx_rec:
                     log("DEBUG", f"  SVI {iface_name} {addr}: no containing prefix — skipped")
                     continue
@@ -1013,6 +1021,7 @@ def run_sync():
         if site_id:
             seen_pfx = site_prefix_seen.setdefault(site_id, set())
             hostname = probe.get("hostname") or ip
+            observed = set()
             try:
                 for p in ports:
                     pfx = _prefix_from_ip(p.get("ip"))
@@ -1021,7 +1030,10 @@ def run_sync():
                     target_vlan = iface_vid_map.get(p["name"]) or vid_map.get(p.get("vlanid"))
                     ensure_prefix(pfx, site_id, target_vlan,
                                   hostname, p["name"])
-                    seen_pfx.add(pfx)
+                    observed.add(pfx)
+                seen_pfx.update(observed)
+                if observed and data.get("prefix_inventory_complete"):
+                    prefix_owners.setdefault(site_id, set()).add(hostname)
                 log("INFO", f"  [OK] FortiGate {ip} — {len(seen_pfx)} prefixes synced")
             except Exception as e:
                 log("WARN", f"  IPAM prefix sync failed for {ip}: {e}")
@@ -1213,6 +1225,7 @@ def run_sync():
     # Each found entry is an FMC appliance; its managed FTDs are the targets.
     # Each FTD is its own device with its own distinct mgmt IP (no shared-IP).
     live_ftd_ips = set()
+    enumerated_fmcs = set()
     for probe in found["ftds"]:
         fmc_ip = probe["ip"]
         log("INFO", f"Processing FMC {fmc_ip}  (FTD enumeration)")
@@ -1229,12 +1242,15 @@ def run_sync():
         except Exception as e:
             log("WARN", f"  FMC {fmc_ip} version update failed: {e}")
 
+        live_ftd_ips.update(ftd["mgmt_ip"] for ftd in data["ftds"] if ftd.get("mgmt_ip"))
+        if (data.get("inventory_complete") and data["ftds"]
+                and all(ftd.get("mgmt_ip") for ftd in data["ftds"])):
+            enumerated_fmcs.add(fmc_ip)
         for ftd in data["ftds"]:
             mgmt_ip = ftd.get("mgmt_ip")
             try:
                 dev_id = ensure_ftd_device(ftd, fmc_ip=fmc_ip)
                 if mgmt_ip:
-                    live_ftd_ips.add(mgmt_ip)
                     try:
                         ensure_primary_ip(dev_id, mgmt_ip, ftd.get("name"))
                         sync_appliance_management_services(dev_id, "ftd", mgmt_ip)
@@ -1430,23 +1446,15 @@ def run_sync():
 
     # ZD offline: a cluster is offline only when the VIP AND all its units
     # are unreachable; standalone ZDs go offline when their IP is missing.
-    if RUCKUS_RANGES:
+    if attempted.get("ruckus"):
         try:
             for dev in list(api.dcim.devices.filter(cf_wlc_enabled=True)):
-                cf = dev.custom_fields or {}
-                vip = cf.get("wlc_vip")
-                if vip:
-                    units = ruckus_ha_map.get(vip, {})
-                    live = vip in live_ruckus_ips \
-                        or units.get("primary") in live_ruckus_ips \
-                        or units.get("secondary") in live_ruckus_ips
-                    if not live:
-                        mark_ruckus_offline(dev.id, dev.name)
-                elif cf.get("wlc_ip") and cf["wlc_ip"] not in live_ruckus_ips:
+                if _ruckus_missing(dev.custom_fields or {}, ruckus_ha_map,
+                                   attempted["ruckus"], live_ruckus_ips):
                     mark_ruckus_offline(dev.id, dev.name)
         except Exception as e:
             log("ERROR", f"  Ruckus offline sweep failed: {e}")
-            record_processing_failure("ruckus", ip, classify_error(e))
+            record_processing_failure("ruckus", "offline sweep", classify_error(e))
 
     reporter.finish_family("ruckus")
     # ── Process UniFi OS consoles ────────────────────────────────────────────
@@ -1550,28 +1558,22 @@ def run_sync():
                                 ensure_unv_device, "UNV",
                                 mac_map, switch_by_ip, api)
 
-    # ── IPAM parent prefixes from SITE_IP_MAP (containers for discovered ones)
+    # A VLAN observation does not authorize prefix deletion. Only a
+    # complete firewall snapshot can retire its own marked prefixes.
     try:
-        parent_seen = sync_parent_prefixes()
-        for site_id, pfxs in parent_seen.items():
-            site_prefix_seen.setdefault(site_id, set()).update(pfxs)
-        if parent_seen:
-            log("INFO", f"  IPAM parent prefixes synced for {len(parent_seen)} site(s)")
+        parents = sync_parent_prefixes()
     except Exception as e:
-        log("WARN", f"  parent prefix sync failed: {e}")
-
-    # ── Sweep stale marker-owned VLANs per group + legacy site VLANs ─────────
-    # Prefixes first: marked stale prefixes may reference stale VLANs, and
-    # NetBox blocks VLAN deletion while a prefix depends on it (409).
-    for site_id in legacy_sites:
+        log("WARN", f"  parent prefix sync failed, skipping prefix cleanup: {e}")
+    else:
         try:
-            sweep_stale_prefixes(site_id, site_prefix_seen.get(site_id, set()))
+            for site_id, prefixes in parents.items():
+                site_prefix_seen.setdefault(site_id, set()).update(prefixes)
+            sweep_collected_prefixes(site_prefix_seen, prefix_owners)
+            if parents:
+                sweep_stale_parents()
         except Exception as e:
-            log("ERROR", f"  prefix sweep failed for site {site_id}: {e}")
-    try:
-        sweep_stale_parents()
-    except Exception as e:
-        log("ERROR", f"  parent prefix sweep failed: {e}")
+            log("ERROR", f"  prefix sweep failed: {e}")
+    # Prefixes must be reconciled before VLANs that they reference.
     try:
         agg_res = sync_rir_aggregates()
         log("INFO", f"  IPAM RIR/Aggregates synced: {agg_res['rirs']} RIRs, "
@@ -1607,37 +1609,36 @@ def run_sync():
     except Exception as e:
         log("ERROR", f"  attachment cabling failed: {e}")
 
-    _offline_sweep(api, bool(BMC_RANGES), "cf_redfish_enabled", "bmc_ip",
+    _offline_sweep(api, attempted.get("servers"), "cf_redfish_enabled", "bmc_ip",
                    live_server_ips, mark_server_offline, "servers (Redfish)")
-    _offline_sweep(api, bool(STORAGE_RANGES), "cf_storage_enabled", "storage_ip",
+    _offline_sweep(api, attempted.get("storage"), "cf_storage_enabled", "storage_ip",
                    live_storage_ips, mark_storage_offline, "storage")
-    _offline_sweep(api, bool(SAN_RANGES), "cf_san_switch_enabled", "san_switch_ip",
+    _offline_sweep(api, attempted.get("san_switches"), "cf_san_switch_enabled", "san_switch_ip",
                    live_san_ips, mark_san_offline, "SAN switches")
-    _offline_sweep(api, bool(CISCO_RANGES), "cf_cisco_enabled", "cisco_ip",
+    _offline_sweep(api, attempted.get("cisco_switches"), "cf_cisco_enabled", "cisco_ip",
                    live_cisco_ips, mark_cisco_offline, "Cisco switches")
-    _offline_sweep(api, bool(FORTIGATE_RANGES), "cf_fortigate_enabled", "fortigate_ip",
+    _offline_sweep(api, attempted.get("fortigates"), "cf_fortigate_enabled", "fortigate_ip",
                    live_fortigate_ips, mark_fortigate_offline, "FortiGates")
-    _offline_sweep(api, bool(FORTIWEB_RANGES), "cf_fortiweb_enabled", "fortiweb_ip",
+    _offline_sweep(api, attempted.get("fortiwebs"), "cf_fortiweb_enabled", "fortiweb_ip",
                    live_fortiweb_ips, mark_fortiweb_offline, "FortiWeb WAFs")
-    _offline_sweep(api, bool(FMC_RANGES), "cf_ftd_enabled", "ftd_ip",
+    _offline_sweep(api, enumerated_fmcs, "cf_ftd_enabled", "ftd_ip",
                    live_ftd_ips, mark_ftd_offline, "Cisco FTDs")
-    _offline_sweep(api, bool(HIKVISION_RANGES), "cf_nvr_enabled", "nvr_ip",
+    _offline_sweep(api, attempted.get("hikvision_nvrs"), "cf_nvr_enabled", "nvr_ip",
                    live_hikvision_ips, mark_hikvision_offline, "Hikvision NVRs",
                    mfr="Hikvision")
-    _offline_sweep(api, bool(DAHUA_RANGES), "cf_nvr_enabled", "nvr_ip",
+    _offline_sweep(api, attempted.get("dahua_nvrs"), "cf_nvr_enabled", "nvr_ip",
                    live_dahua_ips, mark_dahua_offline, "Dahua NVRs",
                    mfr="Dahua")
-    _offline_sweep(api, bool(UNV_RANGES), "cf_nvr_enabled", "nvr_ip",
+    _offline_sweep(api, attempted.get("unv_nvrs"), "cf_nvr_enabled", "nvr_ip",
                    live_unv_ips, mark_unv_offline, "Uniview NVRs",
                    mfr="Uniview")
-    _offline_sweep(api, bool(UNIFI_RANGES), "cf_unifi_enabled", "unifi_ip",
+    _offline_sweep(api, attempted.get("unifi"), "cf_unifi_enabled", "unifi_ip",
                    live_unifi_ips, mark_unifi_offline, "UniFi consoles")
-    _offline_sweep(api, bool(MIKROTIK_RANGES), "cf_mikrotik_enabled", "mikrotik_ip",
+    _offline_sweep(api, attempted.get("mikrotiks"), "cf_mikrotik_enabled", "mikrotik_ip",
                    live_mikrotik_ips, mark_mikrotik_offline, "MikroTik routers")
 
     reporter.finish_family("offline_sweeps")
-    # Custom-field hygiene: every CF stays ui_visible=if-set (including any
-    # added manually between runs).
+    # Respect administrator choices for unrelated custom fields.
     try:
         ensure_custom_fields_if_set()
     except Exception as e:
@@ -1650,10 +1651,12 @@ def run_sync():
         log("ERROR", f"  power sync pass failed: {e}")
 
     # ── vCenter VMs -> NetBox virtualization (read-only from vCenter) ─────────
+    vcenter_summary = {}
     if VCENTER_SYNC_ENABLED:
         try:
-            sync_vcenter_all()
+            vcenter_summary = sync_vcenter_all()
         except Exception as e:
+            vcenter_summary = {"vcenter": {"failed": 1}}
             log("ERROR", f"  vCenter sync failed: {e}")
 
     # ── Chat history retention (30 days) ─────────────────────────────────────
@@ -1675,6 +1678,7 @@ def run_sync():
     log("INFO", "Unified sync complete")
     log("INFO", "=" * 60)
     print_summary(found)
+    return vcenter_summary
 
 
 def _run_host_cabling_pass(collect_fn, mac_map, switch_by_ip):
@@ -1928,13 +1932,6 @@ def _offline_sweep(api, enabled, cf_field, ip_field, live_ips, mark_fn, label,
     if not enabled:
         return
     log("INFO", f"Checking for unreachable {label} ...")
-    family = {
-        "Server": "servers", "Storage": "storage", "SAN switch": "san_switches",
-        "Cisco switch": "cisco_switches", "FortiGate": "fortigates",
-        "FortiWeb": "fortiwebs", "FTD": "ftds", "Cisco FTDs": "ftds", "UniFi": "unifi",
-        "Hikvision NVRs": "hikvision_nvrs", "Dahua NVRs": "dahua_nvrs",
-        "Uniview NVRs": "unv_nvrs",
-    }.get(label)
     try:
         for dev in list(api.dcim.devices.filter(**{cf_field: True})):
             if mfr and (getattr(getattr(dev, "manufacturer", None), "name", "")
@@ -1943,6 +1940,9 @@ def _offline_sweep(api, enabled, cf_field, ip_field, live_ips, mark_fn, label,
             stored_ip = (dev.custom_fields or {}).get(ip_field)
             if not stored_ip: continue
             ip = str(stored_ip).split("/")[0].strip()
+            target = dev.custom_fields.get("ftd_fmc") if ip_field == "ftd_ip" else ip
+            if enabled is not True and target not in enabled:
+                continue
             _check_offline(ip, live_ips, dev.id, dev.name, mark_fn, label, dev,
                            api.dcim.devices)
     except Exception as e:

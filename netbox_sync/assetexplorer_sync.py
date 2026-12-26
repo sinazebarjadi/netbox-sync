@@ -47,9 +47,11 @@ def sync_assetexplorer():
     log("INFO", "=" * 60)
     reset_tenancy_caches()
 
+    failures = updated = backfilled = 0
     try:
         ensure_custom_fields()
     except Exception as e:
+        failures += 1
         log("ERROR", f"  custom-field bootstrap failed: {e}")
 
     api = get_netbox()
@@ -152,7 +154,7 @@ def sync_assetexplorer():
             names = ", ".join(f"{r['name']!r}(id={r['ae_id']})" for r in recs)
             log("WARN", f"  duplicate asset tag in ME: {t} -> {names}")
 
-    created = tags_synced = matched_skipped = name_matched = failures = 0
+    created = tags_synced = matched_skipped = name_matched = 0
     suffix_matched = skipped_bad_serial = skipped_me_dup = 0
     inv_items_created = inv_items_updated = inv_items_skipped = 0
     failure_lines = []
@@ -367,6 +369,7 @@ def sync_assetexplorer():
                         update_payload["tenant"] = tid
                         changed = True
                 except Exception as e:
+                    failures += 1
                     log("WARN", f"  tenant lookup failed for {cur.name}: {e}")
 
             eff_loc = ae_loc or nb_loc_cf
@@ -384,6 +387,7 @@ def sync_assetexplorer():
                         update_payload["location"] = lid
                         changed = True
                 except Exception as e:
+                    failures += 1
                     log("WARN", f"  location lookup failed for {cur.name}: {e}")
 
             if rec.get("user"):
@@ -395,6 +399,7 @@ def sync_assetexplorer():
                         api=api,
                     )
                 except Exception as e:
+                    failures += 1
                     log("WARN", f"  contact sync failed for {cur.name}: {e}")
 
             # Serial fallback: fill NetBox serial from ME ONLY when empty.
@@ -410,6 +415,7 @@ def sync_assetexplorer():
             if changed:
                 try:
                     api.dcim.devices.update([update_payload])
+                    updated += 1
                     if "asset_tag" in update_payload:
                         tags_synced += 1
                         log("INFO", f"  asset-tag populated: {rec.get('serial')} "
@@ -477,7 +483,6 @@ def sync_assetexplorer():
     has_tenancy = getattr(getattr(api, "tenancy", None), "tenants", None) is not None
     has_locations = getattr(getattr(api, "dcim", None), "locations", None) is not None
     if has_tenancy or has_locations:
-        backfilled = 0
         batch = []
         for d in all_devices:
             cf = getattr(d, "custom_fields", None) or {}
@@ -492,7 +497,7 @@ def sync_assetexplorer():
                         upd["tenant"] = tid
                         need = True
                 except Exception:
-                    pass
+                    failures += 1
             loc_name = str(cf.get("ae_location") or "").strip()
             site_id = getattr(getattr(d, "site", None), "id", None) or (
                 getattr(d, "site", None) if isinstance(getattr(d, "site", None), int) else None
@@ -507,7 +512,7 @@ def sync_assetexplorer():
                         upd["location"] = lid
                         need = True
                 except Exception:
-                    pass
+                    failures += 1
             if need:
                 batch.append(upd)
         for i in range(0, len(batch), 50):
@@ -521,6 +526,7 @@ def sync_assetexplorer():
                         api.dcim.devices.update([item])
                         backfilled += 1
                     except Exception as exc:
+                        failures += 1
                         log("DEBUG", f"  backfill tenant/location failed for device {item['id']}: {exc}")
         if backfilled:
             log("INFO", f"  backfilled native Tenant/Location on {backfilled} existing device(s)")
@@ -544,6 +550,10 @@ def sync_assetexplorer():
     for line in failure_lines:
         log("WARN", f"    failed: {line}")
     log("INFO", "AssetExplorer sync complete")
+    return {"failed": failures, "completed": (
+        created + updated + backfilled + matched_skipped + inv_items_created +
+        inv_items_updated + inv_items_skipped
+    )}
 
 
 def _ensure_inventory_item(api, rec, existing_devices, by_name):

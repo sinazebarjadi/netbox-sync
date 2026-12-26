@@ -454,24 +454,35 @@ def sweep_stale_parents():
                 log("WARN", f"  could not delete parent prefix {p.prefix}: {exc}")
 
 
-def _containing_prefix(ip):
-    """Longest-prefix match for a bare IP across all IPAM prefixes
-    (client-side; works on any NetBox version)."""
-    api = netbox.get_netbox()
-    try:
-        addr = ipaddress.ip_address(str(ip))
-    except ValueError:
-        return None
-    best = None
-    best_len = -1
-    for p in api.ipam.prefixes.filter():
+class PrefixLookup:
+    """Lazy longest-prefix index for a single reconciliation pass."""
+
+    def __init__(self):
+        self.networks = None
+
+    def __call__(self, ip):
         try:
-            net = ipaddress.ip_network(p.prefix, strict=False)
-        except (ValueError, TypeError):
-            continue
-        if addr in net and net.prefixlen > best_len:
-            best, best_len = p, net.prefixlen
-    return best
+            addr = ipaddress.ip_address(str(ip))
+        except ValueError:
+            return None
+        if self.networks is None:
+            networks = {}
+            for record in netbox.get_netbox().ipam.prefixes.filter():
+                try:
+                    net = ipaddress.ip_network(record.prefix, strict=False)
+                except (ValueError, TypeError):
+                    continue
+                networks.setdefault(net, record)
+            self.networks = networks
+        for length in range(addr.max_prefixlen, -1, -1):
+            network = ipaddress.ip_network((addr, length), strict=False)
+            if network in self.networks:
+                return self.networks[network]
+        return None
+
+
+def _containing_prefix(ip):
+    return PrefixLookup()(ip)
 
 
 def _ip_device_id(ip_rec):
@@ -524,21 +535,32 @@ def ensure_host_ip(dev_id, address, iface_name, hostname, iface_label):
 
 
 def sweep_stale_prefixes(site_id, seen_prefixes):
-    """Delete marker-owned prefixes at the site that were not seen this
-    run. Manual prefixes are never touched. Site matching is client-side
-    (scope_id on 4.x, site FK on 3.x)."""
-    api = netbox.get_netbox()
-    for p in list(api.ipam.prefixes.filter()):
-        if _prefix_site_id(p) != site_id:
+    """Sweep a complete, explicitly supplied single-site snapshot."""
+    sweep_collected_prefixes({site_id: seen_prefixes}, {site_id: None})
+
+
+def sweep_collected_prefixes(seen_by_site, owners_by_site):
+    """Read once, deleting only prefixes from successfully reconciled sources."""
+    sites = {site for site in owners_by_site if seen_by_site.get(site)}
+    if not sites:
+        return
+    # Materialize before deletion so pagination cannot skip rows.
+    for p in list(netbox.get_netbox().ipam.prefixes.filter()):
+        site_id = _prefix_site_id(p)
+        if site_id not in sites or p.prefix in seen_by_site[site_id]:
             continue
-        if not (getattr(p, "description", None) or "").startswith("netbox-sync:"):
+        description = getattr(p, "description", None) or ""
+        if not description.startswith(IPAM_PREFIX_MARKER):
             continue
-        if p.prefix not in seen_prefixes:
-            try:
-                p.delete()
-                log("INFO", f"  prefix {p.prefix} (site {site_id}) deleted — no longer seen")
-            except Exception as exc:
-                log("WARN", f"  could not delete prefix {p.prefix}: {exc}")
+        owner = description[len(IPAM_PREFIX_MARKER):].partition(" ")[0]
+        owners = owners_by_site[site_id]
+        if not owner or owner == "parent" or (owners is not None and owner not in owners):
+            continue
+        try:
+            p.delete()
+            log("INFO", f"  prefix {p.prefix} (site {site_id}) deleted — no longer seen")
+        except Exception as exc:
+            log("WARN", f"  could not delete prefix {p.prefix}: {exc}")
 
 
 def sweep_stale_host_ips(dev_id, seen_addresses):

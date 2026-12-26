@@ -200,6 +200,25 @@ def _starts_numeric(version_str):
     return bool(tokens) and tokens[0][0] == 0
 
 
+class FingerprintIndex:
+    """Narrow candidates using the same vendor aliases as the product matcher."""
+
+    def __init__(self, fingerprints):
+        self.by_vendor = {}
+        for position, fp in enumerate(fingerprints):
+            for alias in {fp.vendor, *VENDOR_ALIASES.get(fp.vendor, ())}:
+                self.by_vendor.setdefault(alias, {})[position] = fp
+
+    def candidates(self, ranges):
+        matches = {}
+        for entry in ranges:
+            if isinstance(entry, dict):
+                vendor = str(entry.get("vendor") or "").strip().lower()
+                matches.update(self.by_vendor.get(vendor, {}))
+        for position in sorted(matches):
+            yield matches[position]
+
+
 def _match_vendor_product(affected, fp):
     adv_vendor = str(affected.get("vendor") or "").strip().lower()
     adv_product = str(affected.get("product") or "").strip().lower()

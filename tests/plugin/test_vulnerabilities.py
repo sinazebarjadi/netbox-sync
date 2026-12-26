@@ -281,6 +281,16 @@ def test_vulnerability_service_execute_correlates_and_automitigates(enc_env, mon
     assert finding.status == "open"
     assert finding.detected_version == "7.2.6"
 
+    # A failed feed cannot confirm remediation even if inventory changed.
+    state_version["fw"] = "7.2.8"
+    with monkeypatch.context() as patch:
+        def unavailable(*args):
+            raise RuntimeError("offline")
+        patch.setattr(svc, "_fetch_source", unavailable)
+        svc.execute(VulnerabilityScanRun.objects.create(trigger="manual"), use_lock=False)
+    finding.refresh_from_db()
+    assert finding.status == "open"
+
     # Second scan with upgraded 7.2.8 automatically marks finding mitigated
     state_version["fw"] = "7.2.8"
     scan2 = VulnerabilityScanRun.objects.create(trigger="scheduled")
@@ -344,7 +354,7 @@ def test_independent_schedule_reconcile():
     assert len(fake_jobs) == 0
 
 
-def test_permissions_views_triage_and_template_extension(db, django_user_model, admin_client, content_type_table):
+def test_permissions_views_triage_and_template_extension(monkeypatch, db, django_user_model, admin_client, content_type_table):
     from netbox_sync_plugin.models import SyncRun
 
     adv = VulnerabilityAdvisory.objects.create(
@@ -380,21 +390,37 @@ def test_permissions_views_triage_and_template_extension(db, django_user_model, 
         codename="triage_devicevulnerability", content_type=devvuln_ct, defaults={"name": "Can triage device vulnerabilities"}
     )
 
-    # Read-only operator with view_syncrun can view dashboard, status, API, and Device badge
+    # Run history alone cannot grant access to vulnerability intelligence.
     viewer = django_user_model.objects.create_user(username="ro-viewer", password="pw")
     viewer.user_permissions.add(perm_view_sync)
     ro = Client(enforce_csrf_checks=True)
     ro.force_login(viewer)
 
+    from netbox_sync_plugin.ui_context import control_center_context
+    tabs = control_center_context(SimpleNamespace(user=viewer), active_tab="operations")["cc_tabs"]
+    assert not any(tab["key"] == "vulnerabilities" for tab in tabs)
+    assert ro.get(_url("vulnerabilities")).status_code == 403
+    assert ro.get(_url("vulnerabilities_api")).status_code == 403
+    viewer.user_permissions.add(perm_view_vuln)
+    viewer = django_user_model.objects.get(pk=viewer.pk)
+    monkeypatch.setattr("netbox_sync_plugin.vuln_access.visible_asset_ids",
+                        lambda user, kind: [42] if kind == "device" else [43])
+    hidden = DeviceVulnerability.objects.create(
+        advisory=adv, object_kind="vm", netbox_object_id=42, device_name="private-vm")
     assert ro.get(_url("vulnerabilities")).status_code == 200
     ro_html = ro.get(_url("vulnerabilities")).content.decode("utf-8")
+    tabs = control_center_context(SimpleNamespace(user=viewer), active_tab="operations")["cc_tabs"]
+    assert next(t["badge"] for t in tabs if t["key"] == "vulnerabilities") == 1
+    assert "private-vm" not in ro_html
     assert "CVE-2025-1111" in ro_html
+    assert ro.get(_url("vulnerabilities_api")).json()["summary"]["open_total"] == 1
     assert 'data-vtab="findings"' in ro_html
     assert 'data-vtab="history"' in ro_html
     assert 'data-vtab="feeds"' not in ro_html
     assert 'vuln-drawer-backdrop' in ro_html
     status_json = ro.get(_url("vulnerabilities_status")).json()
     assert "has_active" in status_json
+    assert status_json["open_total"] == 1
 
     admin_html = admin_client.get(_url("vulnerabilities")).content.decode("utf-8")
     assert 'data-vtab="feeds"' in admin_html
@@ -430,6 +456,8 @@ def test_permissions_views_triage_and_template_extension(db, django_user_model, 
     tc = Client(enforce_csrf_checks=True)
     tc.force_login(triager)
     t_tok = _csrf_token(tc, _url("vulnerabilities"))
+    assert tc.post(_url("vulnerability_triage", hidden.uuid),
+                   {"status": "acknowledged", "confirm": "yes", "csrfmiddlewaretoken": t_tok}).status_code == 404
     # Missing confirm=yes keeps finding open
     tc.post(_url("vulnerability_triage", finding.uuid), {"status": "acknowledged", "csrfmiddlewaretoken": t_tok})
     finding.refresh_from_db()
@@ -1409,3 +1437,16 @@ def test_cve_2024_48884_fortiweb_per_branch_override_excludes_7213(monkeypatch):
 
 
 
+
+
+def test_advisory_candidates_preserve_vendor_aliases_without_duplicate_work():
+    from netbox_sync.vuln import matcher
+    hp = SimpleNamespace(vendor="hpe", product="ilo")
+    other = SimpleNamespace(vendor="cisco", product="ios")
+    index = matcher.FingerprintIndex([hp, other])
+    assert list(index.candidates([{"vendor": "hp"}, {"vendor": "HPE"}])) == [hp]
+
+
+def test_feed_url_defaults_to_https():
+    from netbox_sync_plugin.vuln_forms import VulnerabilitySourceForm
+    assert VulnerabilitySourceForm().fields["url"].clean("example.test/feed") == "https://example.test/feed"

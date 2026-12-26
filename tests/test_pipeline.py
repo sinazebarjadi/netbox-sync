@@ -145,3 +145,64 @@ def test_vcenter_only_mode_runs_vcenter_sync(monkeypatch):
     assert result.families["vcenter"]["counters"]["discovered"] == 5
     assert result.families["vcenter"]["counters"]["created"] == 2
     assert result.families["vcenter"]["counters"]["updated"] == 3
+
+
+def test_vcenter_write_failure_propagates_and_blocks_cleanup(monkeypatch):
+    from netbox_sync import vcenter_sync as vs
+    from netbox_sync.collectors import vcenter
+    monkeypatch.setenv("NETBOX_SYNC_VCENTERS_JSON", "[{}]")
+    monkeypatch.setattr(vs, "VCENTER_SYNC_ENABLED", True)
+    monkeypatch.setattr(vs, "ensure_custom_fields", lambda: None)
+    monkeypatch.setattr(vcenter, "collect_all", lambda: {"vc": [{"name": "bad"}]})
+    def write(vm):
+        if vm["name"] == "bad":
+            raise RuntimeError("failed")
+        return {"created": True}
+    monkeypatch.setattr(vs, "sync_vm", write)
+    swept = []
+    monkeypatch.setattr(vs, "_sweep_deleted_vms",
+                        lambda data, failed_vcenters: swept.extend(set(data) - set(failed_vcenters)) or {})
+    result = pipeline.run_pipeline(mode="vcenter")
+    assert not result.succeeded and not result.partial and result.failures
+    assert not swept
+    monkeypatch.setattr(vcenter, "collect_all", lambda: {"vc": [{"name": "bad"}, {"name": "ok"}]})
+    assert pipeline.run_pipeline(mode="vcenter").partial
+    monkeypatch.setattr(vcenter, "LAST_COLLECT_ERRORS", {"vc"})
+    monkeypatch.setattr(vcenter, "collect_all", lambda: {"vc": []})
+    assert not pipeline.run_pipeline(mode="vcenter").succeeded
+
+
+def test_partial_stage_results_reach_pipeline(monkeypatch):
+    monkeypatch.setenv("AE_URL", "https://ae.test")
+    monkeypatch.setenv("AE_API_KEY", "dummy")
+    monkeypatch.setattr(pipeline, "sync_assetexplorer", lambda: {"failed": 1, "completed": 1})
+    monkeypatch.setattr(pipeline, "run_sync", lambda: {"vc": {"failed": 1}})
+    for mode in ("assetexplorer", "discovery", "pipeline"):
+        result = pipeline.run_pipeline(mode=mode)
+        assert not result.succeeded and result.partial and result.failures
+    monkeypatch.setattr(pipeline, "sync_assetexplorer", lambda: {"failed": 1, "completed": 0})
+    assert not pipeline.run_pipeline(mode="assetexplorer").partial
+
+
+def test_vcenter_missing_inventory_and_failed_counts(monkeypatch):
+    from netbox_sync import vcenter_sync as vs
+    from netbox_sync.report import RunReporter
+    monkeypatch.setenv("NETBOX_SYNC_VCENTERS_JSON", "[{}]")
+    monkeypatch.setattr(vs, "sync_vcenter_all", lambda: {})
+    assert not pipeline.run_pipeline(mode="vcenter").succeeded
+    monkeypatch.setattr(vs, "sync_vcenter_all", lambda: {"vc": {"vms": 4, "failed": 3, "created": 1}})
+    result = pipeline.run_pipeline(mode="vcenter", reporter=RunReporter())
+    assert result.partial
+    assert result.families["vcenter"]["counters"]["failed"] == 3
+
+
+def test_discovery_processing_failures_surface_in_run(monkeypatch):
+    from netbox_sync.report import RunReporter
+    reporter = RunReporter()
+    def discovery():
+        reporter.start_family("servers")
+        reporter.record_processing_failure("servers", "192.0.2.1", "write failed")
+        reporter.finish_family("servers")
+    monkeypatch.setattr(pipeline, "run_sync", discovery)
+    result = pipeline.run_pipeline(mode="discovery", reporter=reporter)
+    assert not result.succeeded and result.failures

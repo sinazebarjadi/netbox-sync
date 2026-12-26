@@ -21,6 +21,45 @@ class PipelineResult:
     summary: str = ""
 
 
+def _record_vcenter(result, summary, reporter):
+    completed = failed = 0
+    for name, stats in (summary or {}).items():
+        errors = int(stats.get("failed", 0))
+        failed += errors
+        completed += int(stats.get("created", 0)) + int(stats.get("updated", 0))
+        if errors:
+            result.failures.append({"stage": "vcenter", "message": f"{name}: {errors} failure(s)"})
+            if reporter is not None:
+                reporter.record_processing_failure("vcenter", name, "Collection or VM reconciliation failed")
+                if errors > 1:
+                    reporter.record_device_outcome("failed", family="vcenter", count=errors - 1)
+        if reporter is not None:
+            for outcome, key in (("discovered", "vms"), ("created", "created"), ("updated", "updated")):
+                reporter.record_device_outcome(outcome, family="vcenter", count=int(stats.get(key, 0)))
+    if reporter is not None:
+        reporter.finish_family("vcenter")
+    return bool(completed), failed
+
+
+def _run_assets(result, reporter):
+    if reporter is not None:
+        reporter.start_family("assetexplorer", "AssetExplorer")
+    stats = sync_assetexplorer() or {}
+    errors = stats.get("failed", 0)
+    if errors:
+        message = f"{errors} AssetExplorer operation(s) failed"
+        result.failures.append({"stage": "assetexplorer", "message": message})
+        if reporter is not None:
+            reporter.record_processing_failure("assetexplorer", "AssetExplorer", message)
+            if errors > 1:
+                reporter.record_device_outcome("failed", family="assetexplorer", count=errors - 1)
+    if reporter is not None:
+        reporter.finish_family("assetexplorer", "partial" if errors and stats.get("completed") else None)
+    result.assetexplorer_succeeded = not errors
+    result.assetexplorer_state = "failed" if errors else "succeeded"
+    return bool(stats.get("completed"))
+
+
 def run_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
                  mode="pipeline", target_ip="", target_family=""):
     result = PipelineResult()
@@ -60,16 +99,14 @@ def run_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
         try:
             if reporter is not None:
                 reporter.start_family("vcenter", "vCenter")
-            summary = sync_vcenter_all() or {}
-            if reporter is not None:
-                for stats in summary.values():
-                    reporter.record_device_outcome("discovered", family="vcenter", count=int(stats.get("vms", 0)))
-                    reporter.record_device_outcome("created", family="vcenter", count=int(stats.get("created", 0)))
-                    reporter.record_device_outcome("updated", family="vcenter", count=int(stats.get("updated", 0)))
-                reporter.finish_family("vcenter")
-            result.main_succeeded = True
-            result.succeeded = True
-            result.summary = "vCenter synchronization completed successfully"
+            summary = sync_vcenter_all()
+            if not summary:
+                raise RuntimeError("No vCenter sources were synchronized")
+            completed, failed = _record_vcenter(result, summary, reporter)
+            result.main_succeeded = result.succeeded = not failed
+            result.partial = completed and bool(failed)
+            result.summary = (f"vCenter synchronization had {failed} failure(s)" if failed
+                              else "vCenter synchronization completed successfully")
         except KeyboardInterrupt:
             raise
         except Exception as exc:
@@ -93,16 +130,11 @@ def run_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
             result.summary = sanitize_text(f"Synchronization failed: assetexplorer: {message}")
             return result
         try:
-            if reporter is not None:
-                reporter.start_family("assetexplorer", "AssetExplorer")
-            sync_assetexplorer()
-            if reporter is not None:
-                reporter.finish_family("assetexplorer")
-            result.main_succeeded = True
-            result.assetexplorer_state = "succeeded"
-            result.assetexplorer_succeeded = True
-            result.succeeded = True
-            result.summary = "AssetExplorer synchronization completed successfully"
+            completed = _run_assets(result, reporter)
+            result.main_succeeded = result.succeeded = result.assetexplorer_succeeded
+            result.partial = completed and not result.succeeded
+            result.summary = ("AssetExplorer synchronization completed successfully"
+                              if result.succeeded else result.failures[0]["message"])
         except KeyboardInterrupt:
             raise
         except Exception as exc:
@@ -119,7 +151,16 @@ def run_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
         return result
 
     try:
-        run_sync()
+        vcenters = run_sync()
+        if reporter is not None:
+            processing_errors = reporter.snapshot().get("processing_failures", 0)
+            if processing_errors:
+                result.failures.append({"stage": "discovery",
+                                        "message": f"{processing_errors} processing failure(s)"})
+        if vcenters:
+            if reporter is not None:
+                reporter.start_family("vcenter", "vCenter")
+            _record_vcenter(result, vcenters, reporter)
         result.main_succeeded = True
     except KeyboardInterrupt:
         raise
@@ -130,9 +171,7 @@ def run_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
     configured = bool(os.getenv("AE_URL") and os.getenv("AE_API_KEY"))
     if result.main_succeeded and include_assetexplorer and configured:
         try:
-            sync_assetexplorer()
-            result.assetexplorer_state = "succeeded"
-            result.assetexplorer_succeeded = True
+            _run_assets(result, reporter)
         except KeyboardInterrupt:
             raise
         except Exception as exc:
@@ -141,7 +180,7 @@ def run_pipeline(*, include_assetexplorer=True, reporter=None, logger=None,
             result.failures.append({"stage": "assetexplorer", "message": str(exc)})
             logger("ERROR", f"AssetExplorer sync failed: {exc}")
 
-    result.succeeded = result.main_succeeded and (
+    result.succeeded = result.main_succeeded and not result.failures and (
         not include_assetexplorer
         or not configured
         or result.assetexplorer_succeeded is True

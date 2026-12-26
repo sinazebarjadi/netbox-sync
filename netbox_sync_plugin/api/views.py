@@ -8,6 +8,7 @@ except ImportError:
     from django.views import View as APIView
     IsAuthenticated = None
 
+from ..vuln_access import can_view_findings
 from ..vuln_views import serialize_vulnerability_query
 
 
@@ -20,17 +21,7 @@ class VulnerabilityFindingsApiView(APIView):
 
     def get(self, request):
         user = getattr(request, "user", None)
-        allowed = bool(
-            user
-            and user.is_authenticated
-            and (
-                user.is_superuser
-                or user.has_perm("netbox_sync_plugin.view_devicevulnerability")
-                or user.has_perm("netbox_sync_plugin.view_syncrun")
-            )
-        )
+        allowed = can_view_findings(user)
         if not allowed:
-            if IsAuthenticated is not None:
-                return Response({"detail": "Permission denied."}, status=403)
             return Response({"detail": "Permission denied."}, status=403)
         return Response(serialize_vulnerability_query(request))

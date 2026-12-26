@@ -339,3 +339,37 @@ def test_sync_vm_links_interfaces_to_vlans(monkeypatch):
     assert ifaces["Network adapter 4"].mode == "tagged"
     assert ifaces["Network adapter 4"].tagged_vlans == [v60_sw1.id, v107_sw1.id]
 
+
+
+def test_ip_ownership_requires_type_and_attachment():
+    api = FakeNB()
+    addr = api.ipam.ip_addresses.create(dict(address="192.0.2.1/24",
+        assigned_object_id=7, assigned_object_type="dcim.interface"))
+    assert vs._ensure_vm_ip(api, 7, "192.0.2.1") is None
+    addr.assigned_object_id = addr.assigned_object_type = None
+    assert vs._ensure_vm_ip(api, 7, "192.0.2.1") == addr.id
+    assert (addr.assigned_object_type, addr.assigned_object_id) == ("virtualization.vminterface", 7)
+
+
+def test_vm_rejects_reused_name_and_duplicate_uuid(monkeypatch):
+    import pytest
+    api = FakeNB()
+    monkeypatch.setattr(vs, "get_netbox", lambda: api)
+    vs.sync_vm(_vm())
+    with pytest.raises(ValueError, match="UUID"):
+        vs.sync_vm(_vm(uuid="replacement"))
+    vms = api.virtualization.virtual_machines
+    assert vms.all()[0].custom_fields["vc_uuid"] == "u-1"
+    vms.create(dict(name="copy", custom_fields={"vc_uuid": "u-1"}))
+    with pytest.raises(ValueError, match="UUID"):
+        vs.sync_vm(_vm())
+
+
+def test_failed_vm_ip_create_propagates(monkeypatch):
+    import pytest
+    api = FakeNB()
+    def reject(payload):
+        raise RuntimeError("rejected IP")
+    monkeypatch.setattr(api.ipam.ip_addresses, "create", reject)
+    with pytest.raises(RuntimeError, match="rejected IP"):
+        vs._ensure_vm_ip(api, 7, "192.0.2.1")

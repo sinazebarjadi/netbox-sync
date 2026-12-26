@@ -427,3 +427,39 @@ def test_scanner_excludes_overlapping_ips_across_all_families(monkeypatch):
     found = scanner.scan_all()
     assert probed == [("fortiweb", "192.0.2.1")]
     assert len(found["fortiwebs"]) == 1
+
+
+def test_offline_misses_only_for_actual_targets():
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    import netbox_sync.sync as sync
+    import netbox_sync.netbox as nb
+    api = Mock()
+    api.dcim.devices.filter.return_value = [
+        SimpleNamespace(id=i, name=str(i), status="active",
+                        custom_fields={"cisco_ip": ip, "scan_misses": nb.OFFLINE_THRESHOLD - 1})
+        for i, ip in enumerate(["192.0.2.1", "198.51.100.1"])]
+    marked = []
+    sync._offline_sweep(api, {"192.0.2.1"}, "cf_cisco_enabled", "cisco_ip", set(),
+                        lambda pk, name: marked.append(pk), "Cisco switches")
+    assert marked == [0]
+
+
+def test_ruckus_offline_requires_full_cluster_scope():
+    cluster = {"192.0.2.1": {"primary": "192.0.2.2", "secondary": "192.0.2.3"}}
+    fields = {"wlc_vip": "192.0.2.1"}
+    targets = {"192.0.2.1", "192.0.2.2", "192.0.2.3"}
+    assert not sync_mod._ruckus_missing(fields, cluster, {"192.0.2.1"}, set())
+    assert not sync_mod._ruckus_missing(fields, cluster, targets, {"192.0.2.2"})
+    assert sync_mod._ruckus_missing(fields, cluster, targets, set())
+    assert not sync_mod._ruckus_missing({"wlc_ip": "198.51.100.1"}, cluster, targets, set())
+
+
+def test_overlapping_ranges_only_count_submitted_probes(monkeypatch, no_families):
+    monkeypatch.setattr(scanner, "BMC_RANGES", ["192.0.2.0/30"])
+    monkeypatch.setattr(scanner, "CISCO_RANGES", ["192.0.2.0/30"])
+    monkeypatch.setattr(scanner, "probe_redfish", lambda ip: (
+        dict(ip=ip, model="test", serial="123") if ip == "192.0.2.1" else None))
+    monkeypatch.setattr(scanner, "probe_cisco_switch", lambda ip: None)
+    found = scanner.scan_all()
+    assert found.attempted["cisco_switches"] == {"192.0.2.2"}

@@ -1848,12 +1848,13 @@ def ensure_device_interface(dev_id, iface_name=DEVICE_IFACE_NAME,
 
 
 def ensure_custom_fields_if_set():
-    """Normalize every custom field's UI visibility to 'if-set' (hidden until
-    the field carries a value, keeping device pages clean). Runs at the end of
-    each sync so custom fields added later are normalized automatically."""
+    """Normalize visibility only for fields registered by this plugin."""
     api = get_netbox()
     updates = []
+    owned = {name for name, _, _ in CUSTOM_FIELDS + RACK_CUSTOM_FIELDS}
     for cf in api.extras.custom_fields.all():
+        if getattr(cf, "name", None) not in owned:
+            continue
         vis = getattr(cf, "ui_visible", None)
         value = vis.get("value") if isinstance(vis, dict) else vis
         # pynetbox returns choice fields as label strings ("If set") — normalize

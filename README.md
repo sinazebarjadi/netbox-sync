@@ -51,6 +51,8 @@ See **[docs/netbox-sync-plugin.md](docs/netbox-sync-plugin.md)** for full instal
 
 ---
 
+The main wheel installs the synchronization engine, operations plugin and MCP service. Install [NetBox Chat](netbox_chat/README.md) separately if you use chat or its change history. Extract release archives outside the checkout.
+
 ## ✅ Tests
 
 ```bash

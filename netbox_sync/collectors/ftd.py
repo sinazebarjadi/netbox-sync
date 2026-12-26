@@ -182,20 +182,25 @@ def ftd_collect(ip):
         fmc_info = _collect_fmc_info(sess, ip)
         base = f"/api/fmc_config/v1/domain/{sess.domain_uuid}/devices/devicerecords"
         ftds = []
+        complete = True
         for rec in sess.get_items(base):
             did = rec.get("id")
             if not did:
+                complete = False
                 continue
             try:
                 detail = sess.get(f"{base}/{did}")
                 ftd = _parse_device_detail(detail)
                 if ftd["name"] or ftd["serial"]:
                     ftds.append(ftd)
+                else:
+                    complete = False
             except Exception as e:
+                complete = False
                 log("WARN", f"  ftd {ip}: device {did} detail failed: {e}")
         log("INFO", f"  ftd {ip}: {len(ftds)} FTDs via FMC ({sess.domain_name})")
         tunnels = _collect_ftd_s2s_tunnels(sess, ip)
-        return {"ftds": ftds, "fmc_domain": sess.domain_name, "fmc_ip": ip, "fmc": fmc_info, "tunnels": tunnels}
+        return {"ftds": ftds, "inventory_complete": complete, "fmc_domain": sess.domain_name, "fmc_ip": ip, "fmc": fmc_info, "tunnels": tunnels}
     finally:
         sess.close()
 

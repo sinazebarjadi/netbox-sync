@@ -179,9 +179,14 @@ def sync_vm(v):
     existing = None
     if v["uuid"]:
         matches = list(api.virtualization.virtual_machines.filter(cf_vc_uuid=v["uuid"]))
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous VM UUID for {v['name']}")
         existing = matches[0] if matches else None
     if existing is None:
         existing = api.virtualization.virtual_machines.get(name=v["name"], cluster_id=cluster_id)
+        fields = getattr(existing, "custom_fields", None) or {}
+        if fields.get("vc_uuid") and fields["vc_uuid"] != v["uuid"]:
+            raise ValueError(f"Conflicting VM UUID for {v['name']}")
     payload = {
         "name": v["name"], "status": _status(v["power"]), "cluster": cluster_id,
         "site": site_id, "vcpus": v["vcpus"], "memory": v["memory_mb"],
@@ -407,10 +412,11 @@ def _sync_interfaces(api, vm_id, v, site_id=None):
         for ip in nic["ips"]:
             if _is_ipv4(ip):
                 # only an IP actually linked to THIS iface can become primary
-                if _ensure_vm_ip(api, iface_id, ip) and first_ipv4 is None:
-                    first_ipv4 = ip
+                address_id = _ensure_vm_ip(api, iface_id, ip)
+                if address_id and first_ipv4 is None:
+                    first_ipv4 = address_id
     if first_ipv4:
-        _set_primary_ip(api, vm_id, first_ipv4)
+        api.virtualization.virtual_machines.update([{"id": vm_id, "primary_ip4": first_ipv4}])
 
 
 def _is_ipv4(ip):
@@ -425,27 +431,23 @@ def _ensure_vm_ip(api, iface_id, ip):
     existing = api.ipam.ip_addresses.get(address=ip)
     if existing:
         owner = getattr(existing, "assigned_object_id", None)
-        if owner not in (None, iface_id):
+        kind = getattr(existing, "assigned_object_type", None)
+        if owner is None and not kind:
+            api.ipam.ip_addresses.update([{
+                "id": existing.id, "assigned_object_type": "virtualization.vminterface",
+                "assigned_object_id": iface_id,
+            }])
+        elif owner != iface_id or str(kind) != "virtualization.vminterface":
             log("WARN", f"  IP {ip} already assigned to another object "
                         f"({getattr(existing, 'assigned_object_type', '?')} "
                         f"id={owner}) — left unchanged")
             return None  # not owned by this iface -> can't be this VM's primary
         return existing.id
-    try:
-        return api.ipam.ip_addresses.create({
-            "address": f"{ip}/32", "status": "active",
-            "description": "netbox-sync: vCenter VM",
-            "assigned_object_type": "virtualization.vminterface",
-            "assigned_object_id": iface_id}).id
-    except Exception as e:
-        log("WARN", f"  create IP {ip} for iface {iface_id} failed: {e}")
-        return None
-
-
-def _set_primary_ip(api, vm_id, ip):
-    rec = api.ipam.ip_addresses.get(address=ip)
-    if rec:
-        api.virtualization.virtual_machines.update([{"id": vm_id, "primary_ip4": rec.id}])
+    return api.ipam.ip_addresses.create({
+        "address": f"{ip}/32", "status": "active",
+        "description": "netbox-sync: vCenter VM",
+        "assigned_object_type": "virtualization.vminterface",
+        "assigned_object_id": iface_id}).id
 
 
 def _sync_disks(api, vm_id, disks):
@@ -576,14 +578,17 @@ def sync_vcenter_all():
     summary = {}
     for vc, vms in data.items():
         created = updated = 0
+        errors = int(vc in failed)
         for v in vms:
             try:
                 out = sync_vm(v)
                 created += 1 if out["created"] else 0
                 updated += 0 if out["created"] else 1
             except Exception as e:
+                errors += 1
+                failed.add(vc)
                 log("WARN", f"  vCenter {vc}: VM {v.get('name')} sync failed: {e}")
-        summary[vc] = {"vms": len(vms), "created": created, "updated": updated, "deleted": 0}
+        summary[vc] = {"vms": len(vms), "created": created, "updated": updated, "deleted": 0, "failed": errors}
         log("INFO", f"  vCenter {vc}: {len(vms)} VMs (created={created}, updated={updated})")
 
     deleted_by_vc = _sweep_deleted_vms(data, failed_vcenters=failed)

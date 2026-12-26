@@ -26,7 +26,8 @@ netbox-sync-mcp = "netbox_sync_mcp.server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["netbox_sync*", "netbox_sync_mcp*", "netbox_sync_plugin*"]
+include = ["netbox_sync", "netbox_sync.*", "netbox_sync_mcp", "netbox_sync_mcp.*",
+           "netbox_sync_plugin", "netbox_sync_plugin.*"]
 exclude = ["tests*", "netbox-mcp*"]
 
 [tool.setuptools.package-data]

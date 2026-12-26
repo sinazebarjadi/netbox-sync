@@ -19,6 +19,7 @@ from netbox_sync.vuln import (
     extract_fingerprints,
     normalize_advisory_ranges,
 )
+from netbox_sync.vuln.matcher import FingerprintIndex
 from netbox_sync.vuln.feeds import (
     DEFAULT_FEED_URLS, fetch_broadcom_vmsa, fetch_cisco_psirt, fetch_cisa_kev,
     fetch_debian_tracker, fetch_fortinet_psirt, fetch_hikvision_psirt,
@@ -539,7 +540,11 @@ class VulnerabilityService:
                     src.save(update_fields=("last_synced_at", "last_status", "last_message"))
                     logger.warning("Vulnerability source %s failed: %s", src.name, src.last_message)
 
-            # Correlate cached advisories with affected ranges against every fingerprint.
+            index = FingerprintIndex(fingerprints)
+            findings_by_key = {
+                (item.advisory_id, item.object_kind, item.netbox_object_id): item
+                for item in DeviceVulnerability.objects.all().iterator()
+            }
             all_advisories = list(VulnerabilityAdvisory.objects.exclude(affected_ranges=[]))
             matched_keys = set()
             findings_new = 0
@@ -553,7 +558,7 @@ class VulnerabilityService:
                 if ranges != raw_ranges:
                     adv.affected_ranges = ranges
                     adv.save(update_fields=("affected_ranges",))
-                for fp in fingerprints:
+                for fp in index.candidates(ranges):
                     matched, conf = correlate_advisory(
                         ranges, fp, min_confidence=min_confidence
                     )
@@ -563,12 +568,10 @@ class VulnerabilityService:
                     key = (adv.pk, kind, fp.object_id)
                     matched_keys.add(key)
                     meta = meta_by_obj.get((kind, fp.object_id), {})
-                    existing = DeviceVulnerability.objects.filter(
-                        advisory=adv, object_kind=kind, netbox_object_id=fp.object_id
-                    ).first()
+                    existing = findings_by_key.get(key)
                     src = advisory_source_map.get(adv.pk)
                     if existing is None:
-                        DeviceVulnerability.objects.create(
+                        findings_by_key[key] = DeviceVulnerability.objects.create(
                             advisory=adv,
                             source=src,
                             last_scan=scan,
@@ -619,7 +622,7 @@ class VulnerabilityService:
                 ("vm", int(getattr(vm, "id", 0) or 0)) for vm in vms if getattr(vm, "id", None)
             }
             findings_mitigated = 0
-            if scanned_objects or existing_asset_refs:
+            if not feeds_failed and (scanned_objects or existing_asset_refs):
                 active = DeviceVulnerability.objects.filter(status__in=_ACTIVE_FINDING_STATUSES)
                 for finding in active:
                     obj_ref = (finding.object_kind, finding.netbox_object_id)

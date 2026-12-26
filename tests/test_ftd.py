@@ -203,3 +203,16 @@ def test_ensure_ftd_reconciles_existing_by_name_when_serial_changes(monkeypatch)
     assert dev_id == 77
     assert len(devices_ep.created) == 0
     assert devices_ep.updated[-1]["serial"] == "NEW-HA-SERIAL"
+
+
+def test_incomplete_fmc_inventory_cannot_offline_children(monkeypatch):
+    from netbox_sync.collectors import ftd
+    from unittest.mock import Mock
+    session = Mock(domain_uuid="abc")
+    session.get_items.return_value = [{"id": "a"}, {"id": "b"}]
+    session.get.side_effect = [{}, RuntimeError("unavailable")]
+    monkeypatch.setattr(ftd, "FMCSession", lambda ip: session)
+    monkeypatch.setattr(ftd, "_collect_fmc_info", lambda *args: {})
+    monkeypatch.setattr(ftd, "_parse_device_detail", lambda data: {"name": "a", "mgmt_ip": "192.0.2.1"})
+    monkeypatch.setattr(ftd, "_collect_ftd_s2s_tunnels", lambda *args: [])
+    assert not ftd.ftd_collect("192.0.2.2")["inventory_complete"]

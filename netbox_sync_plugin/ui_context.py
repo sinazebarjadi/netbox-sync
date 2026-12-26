@@ -26,9 +26,10 @@ def control_center_context(request, *, active_tab, audit_subtab="probes"):
     worker_status = "idle"
     worker_label = "Idle"
 
+    from .vuln_access import can_view_findings, visible_findings
+    can_view_vulns = can_view_findings(user)
     try:
-        from .models import DeviceVulnerability
-        count = DeviceVulnerability.objects.filter(status="open").count()
+        count = visible_findings(user).filter(status="open").count() if can_view_vulns else 0
         vuln_open_count = count if count > 0 else None
     except Exception:
         pass
@@ -72,6 +73,7 @@ def control_center_context(request, *, active_tab, audit_subtab="probes"):
             "active": active_tab == "operations",
             "badge": None,
         })
+    if can_view_vulns:
         tabs.append({
             "key": "vulnerabilities",
             "label": "Vulnerabilities",

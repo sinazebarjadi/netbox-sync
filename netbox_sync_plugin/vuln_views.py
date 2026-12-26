@@ -16,8 +16,9 @@ from netbox_sync.report import sanitize_text
 from netbox_sync.vuln.feeds import DEFAULT_FEED_URLS
 from .configuration_views import SuperuserRequiredMixin
 from .constants import QUEUE_NAME
+from .vuln_access import can_view_findings, visible_findings
 from .models import (
-    DeviceVulnerability, VulnerabilityAdvisory, VulnerabilityScanRun,
+    VulnerabilityAdvisory, VulnerabilityScanRun,
     VulnerabilitySource,
 )
 from .ui_context import control_center_context
@@ -54,20 +55,11 @@ def _safe_redirect_target(request, fallback):
 
 
 class VulnerabilityViewerMixin(ContentTypePermissionRequiredMixin):
-    """Allow read-only operators (view_syncrun or view_devicevulnerability) and superusers."""
-
     def get_required_permission(self):
         return "netbox_sync_plugin.view_devicevulnerability"
 
     def has_permission(self):
-        user = self.request.user
-        if not user.is_authenticated:
-            return False
-        return bool(
-            user.is_superuser
-            or user.has_perm("netbox_sync_plugin.view_devicevulnerability")
-            or user.has_perm("netbox_sync_plugin.view_syncrun")
-        )
+        return can_view_findings(self.request.user)
 
 
 @method_decorator(ensure_csrf_cookie, name="dispatch")
@@ -89,7 +81,8 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
         kev_only = str(self.request.GET.get("kev") or "").strip() == "1"
         query = str(self.request.GET.get("q") or "").strip()
 
-        findings_qs = DeviceVulnerability.objects.select_related("advisory", "source")
+        request = self.request
+        findings_qs = visible_findings(request.user).select_related("advisory", "source")
         if status and status != "all":
             findings_qs = findings_qs.filter(status=status)
         if sev in ("critical", "high", "medium", "low"):
@@ -115,7 +108,7 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
         page_obj = paginator.get_page(self.request.GET.get("page") or 1)
         findings = list(page_obj.object_list)
 
-        open_qs = DeviceVulnerability.objects.filter(status="open")
+        open_qs = visible_findings(request.user).filter(status="open")
         open_total = open_qs.count()
         critical_count = open_qs.filter(advisory__severity="critical").count()
         high_count = open_qs.filter(advisory__severity="high").count()
@@ -141,6 +134,11 @@ class VulnerabilitiesView(VulnerabilityViewerMixin, TemplateView):
         )
         user = self.request.user
         is_superuser = bool(getattr(user, "is_superuser", False))
+        if not is_superuser:
+            # Scan summaries and history contain global counts.
+            recent_scans = []
+            if active_scan:
+                active_scan.summary = ""
         can_run_scan = is_superuser or user.has_perm("netbox_sync_plugin.run_vulnerabilityscan")
         can_triage = is_superuser or user.has_perm("netbox_sync_plugin.triage_devicevulnerability")
 
@@ -208,7 +206,7 @@ class VulnerabilitiesStatusView(VulnerabilityViewerMixin, View):
     def get(self, request):
         active = VulnerabilityService().has_active_scan()
         latest = VulnerabilityScanRun.objects.order_by("-queued_at", "-pk").first()
-        open_qs = DeviceVulnerability.objects.filter(status="open")
+        open_qs = visible_findings(request.user).filter(status="open")
         return JsonResponse({
             "has_active": active is not None,
             "active_scan": (
@@ -216,7 +214,7 @@ class VulnerabilitiesStatusView(VulnerabilityViewerMixin, View):
                     "id": active.pk,
                     "status": active.status,
                     "trigger": active.trigger,
-                    "summary": sanitize_text(active.summary or ""),
+                    "summary": sanitize_text(active.summary or "") if request.user.is_superuser else "",
                 }
                 if active
                 else None
@@ -225,7 +223,7 @@ class VulnerabilitiesStatusView(VulnerabilityViewerMixin, View):
                 {
                     "id": latest.pk,
                     "status": latest.status,
-                    "summary": sanitize_text(latest.summary or ""),
+                    "summary": sanitize_text(latest.summary or "") if request.user.is_superuser else "",
                     "finished_at": latest.finished_at.isoformat() if latest.finished_at else None,
                 }
                 if latest
@@ -342,7 +340,7 @@ class TriageFindingView(ContentTypePermissionRequiredMixin, View):
         if request.POST.get("confirm") != "yes":
             _notify(request, messages.ERROR, "Confirmation is required to update finding status.")
             return HttpResponseRedirect(_safe_redirect_target(request, _vuln_url("vulnerabilities")))
-        finding = get_object_or_404(DeviceVulnerability.objects.select_related("advisory"), uuid=finding_uuid)
+        finding = get_object_or_404(visible_findings(request.user).select_related("advisory"), uuid=finding_uuid)
         new_status = str(request.POST.get("status") or "").strip().lower()
         valid_statuses = {choice[0] for choice in VULN_FINDING_STATUS_CHOICES}
         if new_status not in valid_statuses:
@@ -473,7 +471,7 @@ class VulnerabilityFeedToggleView(SuperuserRequiredMixin, View):
 
 def serialize_vulnerability_query(request):
     """Shared read-only vulnerability serialization for JSON & DRF API endpoints."""
-    qs = DeviceVulnerability.objects.select_related("advisory", "source")
+    qs = visible_findings(request.user).select_related("advisory", "source")
     device = str(request.GET.get("device") or "").strip()
     device_id = str(request.GET.get("device_id") or "").strip()
     object_kind = str(request.GET.get("object_kind") or "").strip().lower()
@@ -505,7 +503,7 @@ def serialize_vulnerability_query(request):
         qs.annotate(_sev_rank=_severity_order_expr())
         .order_by("_sev_rank", "-advisory__cvss_score", "device_name", "advisory__cve_id")[:limit]
     )
-    open_qs = DeviceVulnerability.objects.filter(status="open")
+    open_qs = visible_findings(request.user).filter(status="open")
     return {
         "summary": {
             "open_total": open_qs.count(),

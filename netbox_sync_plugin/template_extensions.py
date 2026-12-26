@@ -14,26 +14,17 @@ except ImportError:
             return render_to_string(template_name, ctx)
 
 
-def _authorized_viewer(request):
-    user = getattr(request, "user", None)
-    if not user or not user.is_authenticated:
-        return False
-    return bool(
-        user.is_superuser
-        or user.has_perm("netbox_sync_plugin.view_devicevulnerability")
-        or user.has_perm("netbox_sync_plugin.view_syncrun")
-    )
+from .vuln_access import can_view_findings, visible_findings
 
 
 def _render_panel(extension, object_kind):
     request = extension.context.get("request")
     obj = extension.context.get("object")
-    if obj is None or not getattr(obj, "pk", None) or not _authorized_viewer(request):
+    if obj is None or not getattr(obj, "pk", None) or not can_view_findings(getattr(request, "user", None)):
         return ""
     try:
-        from .models import DeviceVulnerability
         findings = list(
-            DeviceVulnerability.objects.select_related("advisory")
+            visible_findings(request.user).select_related("advisory")
             .filter(
                 object_kind=object_kind,
                 netbox_object_id=obj.pk,

@@ -2752,9 +2752,10 @@ class _FakeCFEndpoint:
 
 def test_custom_fields_normalized_to_if_set(monkeypatch):
     recs = [
-        FakeRecord(1, ui_visible={"value": "always", "label": "Always"}),
+        FakeRecord(1, name="bmc_ip", ui_visible={"value": "always", "label": "Always"}),
         FakeRecord(2, ui_visible={"value": "if-set", "label": "If set"}),
-        FakeRecord(3, ui_visible="hidden"),
+        FakeRecord(3, name="scan_misses", ui_visible="hidden"),
+        FakeRecord(4, name="manual", ui_visible="hidden"),
     ]
     ep = _FakeCFEndpoint(recs)
     api = SimpleNamespace(extras=SimpleNamespace(custom_fields=ep))
@@ -2827,3 +2828,42 @@ def test_custom_fields_registry_sanity():
     assert all(t in ("text", "integer", "boolean")
                for _, t, _ in nbx.CUSTOM_FIELDS)
     assert all(label for _, _, label in nbx.CUSTOM_FIELDS)
+
+
+def test_prefix_cleanup_requires_verified_sources_and_reads_once(monkeypatch):
+    import netbox_sync.ipam as ipam
+    from unittest.mock import Mock
+    api = _prefix_api([
+        FakeRecord(i, prefix=f"10.{i}.0.0/16", scope_id=site,
+                   description=f"netbox-sync: last seen {owner} port1")
+        for i, site, owner in [(1, 3, "fw1"), (2, 3, "failed"), (3, 4, "fw2"),
+                               (4, 5, "fw3"), (5, 3, "parent")]])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    ep = api.ipam.prefixes
+    ep.filter = Mock(wraps=ep.filter)
+    ipam.sweep_collected_prefixes({3: {"10.99.0.0/16"}, 4: {"10.98.0.0/16"}, 5: set()},
+                                  {3: {"fw1"}, 4: {"fw2"}, 5: {"fw3"}})
+    assert sorted(ep.deleted_ids) == [1, 3]
+    assert ep.filter.call_count == 1
+
+
+def test_empty_prefix_snapshot_preserves_existing(monkeypatch):
+    import netbox_sync.ipam as ipam
+    api = _prefix_api([FakeRecord(1, prefix="192.0.2.0/24", scope_id=3,
+                                  description="netbox-sync: last seen fw1 port1")])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    ipam.sweep_stale_prefixes(3, set())
+    assert not api.ipam.prefixes.deleted_ids
+
+
+def test_svi_lookup_reuses_a_run_local_prefix_index(monkeypatch):
+    from netbox_sync import ipam
+    from unittest.mock import Mock
+    api = _prefix_api([FakeRecord(1, prefix="192.0.2.0/24"), FakeRecord(2, prefix="192.0.2.0/25")])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    ep = api.ipam.prefixes
+    ep.filter = Mock(wraps=ep.filter)
+    lookup = ipam.PrefixLookup()
+    assert lookup("192.0.2.42").id == 2
+    assert lookup("192.0.2.200").id == 1
+    assert ep.filter.call_count == 1

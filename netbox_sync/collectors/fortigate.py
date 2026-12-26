@@ -648,6 +648,9 @@ def fortigate_collect(ip):
     fhrp_groups = _fg_fhrp_groups(
         ha, cmdb, ports, ip, hostname=summary["hostname"] or (ha or {}).get("primary_hostname"))
     config_payload = config_text if config_text is not None else {
+        "prefix_inventory_complete": bool(cmdb.get("results") and mon.get("results"))
+            and all(not response.get("limit_reached") and response.get("status", "success") == "success"
+                    for response in (cmdb, mon)),
         "ports": ports, "vlans": vlans, "firewall": firewall,
         "tunnels": tunnels, "fhrp": fhrp_groups,
     }
