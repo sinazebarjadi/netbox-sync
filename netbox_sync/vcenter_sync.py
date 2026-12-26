@@ -11,7 +11,7 @@ when VCENTER_SYNC_ENABLED and VMs were collected.
 import ipaddress
 import re
 
-from netbox_sync.config import VCENTER_SYNC_ENABLED, log
+from netbox_sync.config import SITE_UNKNOWN, VCENTER_SYNC_ENABLED, log
 from netbox_sync.netbox import _get_or_create, _safe_slug, get_netbox
 from netbox_sync.utils import resolve_site
 
@@ -98,7 +98,13 @@ def dc_to_site(dc_name):
     base = (dc_name or "").strip()
     if base.lower().endswith("-dc"):
         base = base[:-3]
-    return _DC_SITE_MAP.get(base.lower(), base or "Unknown")
+    if base.lower() in _DC_SITE_MAP:
+        return _DC_SITE_MAP[base.lower()]
+    if base:
+        resolved = resolve_site(base, "")
+        if resolved and resolved != SITE_UNKNOWN:
+            return resolved
+    return base or "Unknown"
 
 
 # ── lookups ──────────────────────────────────────────────────────────────────

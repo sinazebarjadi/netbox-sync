@@ -275,13 +275,23 @@ def resolve_device_platform(family, firmware=None, manufacturer=None, model=None
     NetBox Platform name."""
     fam = (family or "").strip().lower()
     fw = str(firmware or "").strip()
+    fw_l = fw.lower()
     mfr = _MANUFACTURER_ALIASES.get((manufacturer or "").strip().lower(),
                                     (manufacturer or "").strip())
     mod = str(model or "").strip()
+    mod_l = mod.lower()
     if fam == "cisco":
-        if "nx-os" in fw.lower() or "nexus" in mod.lower():
+        if "nx-os" in fw_l or any(tok in mod_l for tok in ("nexus", "n9k", "n7k", "n5k", "n3k")):
             return "Cisco NX-OS"
-        if re.search(r"(?:^|[^0-9])1[67]\.", fw) or "ios-xe" in fw.lower() or "iosxe" in fw.lower():
+        if "management center" in mod_l or re.search(r"\bfmc\b", mod_l):
+            return "Cisco FMC"
+        if "firepower" in mod_l or "secure firewall" in mod_l or re.search(r"\bftd\b", mod_l):
+            return "Cisco FTD"
+        if re.search(r"\basa\b", mod_l):
+            return "Cisco ASA"
+        if (re.search(r"(?:^|[^0-9])1[67]\.", fw)
+                or "ios-xe" in fw_l or "iosxe" in fw_l
+                or any(tok in mod_l for tok in ("c9", "cat9", "9200", "9300", "9400", "9500", "3850", "3650", "isr4", "asr1"))):
             return "Cisco IOS-XE"
         return "Cisco IOS"
     if fam == "ftd":
@@ -297,8 +307,13 @@ def resolve_device_platform(family, firmware=None, manufacturer=None, model=None
     if fam == "san":
         return "Brocade Fabric OS"
     if fam == "storage":
-        if "msa" in mod.lower() or mfr.lower() in ("hpe", "hp", "hewlett packard enterprise"):
-            return "HPE MSA"
+        if any(tok in mod_l for tok in ("d3610", "d2700", "encl", "chassis", "876133")):
+            return "HPE Storage Enclosure"
+        if "msa" in mod_l or any(tok in mod_l for tok in ("2040", "2050", "2060", "1060")) or not mod_l:
+            if not mfr or mfr.lower() in ("hpe", "hp", "hewlett packard enterprise"):
+                return "HPE MSA"
+        if mfr.lower() in ("hpe", "hp", "hewlett packard enterprise"):
+            return "HPE Storage"
         return f"{mfr or 'Storage'} Storage"
     if fam == "server":
         m = re.search(r"\bilo\s*([456])\b", fw, re.IGNORECASE)
@@ -319,6 +334,87 @@ def resolve_device_platform(family, firmware=None, manufacturer=None, model=None
         return f"{mfr or 'Generic'} NVR"
     if fam == "camera":
         return f"{mfr or 'Generic'} Camera"
+    return None
+
+
+def infer_device_platform(role=None, manufacturer=None, model=None, custom_fields=None):
+    """Infer a canonical NetBox Platform name for network/infra devices from
+    stored role, manufacturer, model, and firmware custom fields."""
+    role_l = str(role or "").strip().lower()
+    if not role_l:
+        return None
+    cf = custom_fields or {}
+    raw_mfr = str(manufacturer or "").strip()
+    mfr = "" if raw_mfr in ("", "-", "Unknown") else _MANUFACTURER_ALIASES.get(raw_mfr.lower(), raw_mfr)
+    mfr_l = mfr.lower()
+    mod = str(model or "").strip()
+    mod_l = mod.lower()
+
+    if role_l == "switch":
+        if cf.get("san_switch_firmware") or "brocade" in mfr_l:
+            return resolve_device_platform("san", firmware=cf.get("san_switch_firmware"), manufacturer=mfr or "Brocade", model=mod)
+        if "cisco" in mfr_l or cf.get("cisco_firmware"):
+            return resolve_device_platform("cisco", firmware=cf.get("cisco_firmware"), manufacturer="Cisco", model=mod)
+        if "mikrotik" in mfr_l or "mikrotik" in mod_l:
+            return resolve_device_platform("mikrotik", manufacturer="MikroTik", model=mod)
+        if "hikvision" in mfr_l or "hikvision" in mod_l or mod_l.startswith("ds-3e"):
+            return "Hikvision Switch"
+        if "uniview" in mfr_l or "unv-" in mod_l:
+            return "Uniview Switch"
+        if "aruba" in mfr_l or "aruba" in mod_l:
+            return "ArubaOS"
+        if mfr_l in ("hpe", "hp", "hewlett packard enterprise"):
+            return "HPE Switch"
+        if "linksys" in mod_l or "linksys" in mfr_l:
+            return "Linksys Switch"
+        if "utepo" in mod_l or "utepo" in mfr_l:
+            return "Utepo Switch"
+        return f"{mfr} Switch" if mfr else None
+    if role_l == "san switch":
+        return resolve_device_platform("san", firmware=cf.get("san_switch_firmware"), manufacturer=mfr or "Brocade", model=mod)
+    if role_l == "firewall":
+        if "fortinet" in mfr_l or cf.get("fortigate_firmware") or "fortigate" in mod_l or mod_l.startswith("fg-"):
+            return resolve_device_platform("fortigate", manufacturer="Fortinet", model=mod)
+        if "cisco" in mfr_l or cf.get("ftd_firmware") or cf.get("fmc_firmware"):
+            if cf.get("fmc_firmware") or "management center" in mod_l or re.search(r"\bfmc\b", mod_l):
+                return resolve_device_platform("fmc", manufacturer="Cisco", model=mod)
+            if cf.get("ftd_firmware"):
+                return resolve_device_platform("ftd", manufacturer="Cisco", model=mod)
+            return resolve_device_platform("cisco", manufacturer="Cisco", model=mod)
+        if "palo alto" in mfr_l:
+            return "PAN-OS"
+        if "mikrotik" in mfr_l:
+            return resolve_device_platform("mikrotik", manufacturer="MikroTik", model=mod)
+        return None
+    if role_l == "waf":
+        if "fortinet" in mfr_l or "fortiweb" in mod_l or cf.get("fortiweb_firmware"):
+            return resolve_device_platform("fortiweb", manufacturer="Fortinet", model=mod)
+        return None
+    if role_l == "router":
+        if "mikrotik" in mfr_l or "mikrotik" in mod_l or "ccr" in mod_l:
+            return resolve_device_platform("mikrotik", manufacturer="MikroTik", model=mod)
+        if "cisco" in mfr_l or cf.get("cisco_firmware"):
+            return resolve_device_platform("cisco", firmware=cf.get("cisco_firmware"), manufacturer="Cisco", model=mod)
+        return None
+    if role_l == "wireless controller":
+        if "ruckus" in mfr_l or cf.get("wlc_firmware") or "zd" in mod_l:
+            return resolve_device_platform("ruckus", firmware=cf.get("wlc_firmware"), manufacturer="Ruckus", model=mod)
+        if "ubiquiti" in mfr_l or "unifi" in mfr_l or cf.get("unifi_version"):
+            return resolve_device_platform("unifi", manufacturer="Ubiquiti", model=mod)
+        return None
+    if role_l == "access point":
+        return resolve_device_platform("ap", firmware=cf.get("wap_firmware"), manufacturer=mfr or "Wireless", model=mod)
+    if role_l == "nvr":
+        return resolve_device_platform("nvr", firmware=cf.get("nvr_firmware"), manufacturer=mfr or "Generic", model=mod)
+    if role_l == "storage":
+        return resolve_device_platform("storage", firmware=cf.get("storage_firmware"), manufacturer=mfr or "HPE", model=mod)
+    if role_l == "server":
+        return resolve_device_platform(
+            "server",
+            firmware=cf.get("redfish_ilo_firmware") or cf.get("redfish_bios_version"),
+            manufacturer=mfr or "HPE",
+            model=mod,
+        )
     return None
 
 def get_or_create_role(name, color="9e9e9e"):

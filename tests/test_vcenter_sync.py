@@ -140,6 +140,13 @@ def test_dc_to_site_defaults_to_hq_only(monkeypatch):
     assert vs.dc_to_site("SomeDC-DC") == "SomeDC"
 
 
+def test_dc_to_site_falls_back_to_resolve_site_keyword(monkeypatch):
+    monkeypatch.setattr(vs, "_DC_SITE_MAP", dict(vs._DEFAULT_DC_SITE_MAP))
+    monkeypatch.setattr(vs, "resolve_site", lambda host, ip: "CanonicalSite" if host == "TypoSite" else vs.SITE_UNKNOWN)
+    assert vs.dc_to_site("TypoSite-DC") == "CanonicalSite"
+    assert vs.dc_to_site("UnmatchedDC") == "UnmatchedDC"
+
+
 def test_dc_site_map_env_override(monkeypatch):
     import netbox_sync.config as cfg
     monkeypatch.setattr(cfg, "VCENTER_DC_SITE_MAP", "dc1:Alpha,dc2:Beta")

@@ -18,6 +18,7 @@ from netbox_sync.netbox import (get_netbox, get_or_create_device_type,
                                 get_or_create_manufacturer, get_or_create_role,
                                 get_or_create_site, ensure_custom_fields,
                                 get_or_create_inventory_role,
+                                get_or_create_platform, infer_device_platform,
                                 get_or_create_tenant, get_or_create_location,
                                 ensure_device_contact, reset_tenancy_caches)
 from netbox_sync.utils import _invalid_serial
@@ -32,6 +33,25 @@ _VENTURE_VALUE = "Central"
 # Venture is read-only input from ME. No Asset Tag prefix or static Venture
 # assignment rules belong in this sync; value comes from the ME asset itself.
 
+
+
+def _ae_platform_id(api, role, manufacturer, model, custom_fields=None):
+    """Resolve/create a NetBox Platform when the endpoint is available."""
+    if getattr(getattr(api, "dcim", None), "platforms", None) is None:
+        return None
+    pname = infer_device_platform(
+        role=role,
+        manufacturer=manufacturer,
+        model=model,
+        custom_fields=custom_fields,
+    )
+    if not pname:
+        return None
+    mfr_name = str(manufacturer or "").strip()
+    mfr_id = None
+    if mfr_name and mfr_name not in ("-", "Unknown"):
+        mfr_id = get_or_create_manufacturer(mfr_name)
+    return get_or_create_platform(pname, manufacturer_id=mfr_id)
 
 
 def _serial_suffix(s):
@@ -402,6 +422,22 @@ def sync_assetexplorer():
                     failures += 1
                     log("WARN", f"  contact sync failed for {cur.name}: {e}")
 
+            if not getattr(cur, "platform", None):
+                try:
+                    cur_role = getattr(getattr(cur, "role", None), "name", None) or rec.get("role")
+                    cur_dt = getattr(cur, "device_type", None)
+                    cur_mfr = getattr(getattr(cur_dt, "manufacturer", None), "name", None) or rec.get("manufacturer")
+                    cur_mod = getattr(cur_dt, "model", None) or rec.get("part_number") or rec.get("model")
+                    pid = _ae_platform_id(
+                        api, cur_role, cur_mfr, cur_mod,
+                        custom_fields=getattr(cur, "custom_fields", None),
+                    )
+                    if pid:
+                        update_payload["platform"] = pid
+                        changed = True
+                except Exception as e:
+                    log("WARN", f"  platform sync failed for {cur.name}: {e}")
+
             # Serial fallback: fill NetBox serial from ME ONLY when empty.
             # The discovery automation (Redfish/iLO) is the primary source —
             # if it later provides a serial, it will overwrite this value
@@ -478,11 +514,11 @@ def sync_assetexplorer():
             failure_lines.append(f"{serial}: create failed: {e}")
             log("ERROR", f"  AE create failed for {serial} ({rec['name']}): {e}")
 
-    # Backfill native Tenant/Location on existing devices that already carry
-    # ae_department / ae_location custom fields when tenancy/locations are available.
+    # Backfill native Tenant/Location/Platform on existing devices when empty.
     has_tenancy = getattr(getattr(api, "tenancy", None), "tenants", None) is not None
     has_locations = getattr(getattr(api, "dcim", None), "locations", None) is not None
-    if has_tenancy or has_locations:
+    has_platforms = getattr(getattr(api, "dcim", None), "platforms", None) is not None
+    if has_tenancy or has_locations or has_platforms:
         batch = []
         for d in all_devices:
             cf = getattr(d, "custom_fields", None) or {}
@@ -510,6 +546,18 @@ def sync_assetexplorer():
                     lid = get_or_create_location(site_id, loc_name, tenant_id=tid, api=api)
                     if lid:
                         upd["location"] = lid
+                        need = True
+                except Exception:
+                    failures += 1
+            if has_platforms and not getattr(d, "platform", None):
+                try:
+                    d_role = getattr(getattr(d, "role", None), "name", None)
+                    d_dt = getattr(d, "device_type", None)
+                    d_mfr = getattr(getattr(d_dt, "manufacturer", None), "name", None)
+                    d_mod = getattr(d_dt, "model", None)
+                    pid = _ae_platform_id(api, d_role, d_mfr, d_mod, custom_fields=cf)
+                    if pid:
+                        upd["platform"] = pid
                         need = True
                 except Exception:
                     failures += 1
@@ -718,6 +766,7 @@ def _payload(rec):
             location_id = get_or_create_location(site_id, rec["location"], tenant_id=tenant_id)
         except Exception:
             location_id = None
+    plat_id = _ae_platform_id(get_netbox(), rec["role"], rec.get("manufacturer"), device_type_model)
     out = {
         "name": rec["name"][:64],
         "serial": rec["serial"],
@@ -730,6 +779,8 @@ def _payload(rec):
         "site": site_id,
         "custom_fields": cf,
     }
+    if plat_id:
+        out["platform"] = plat_id
     if tenant_id:
         out["tenant"] = tenant_id
     if location_id:

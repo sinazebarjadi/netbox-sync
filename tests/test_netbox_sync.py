@@ -2867,3 +2867,25 @@ def test_svi_lookup_reuses_a_run_local_prefix_index(monkeypatch):
     assert lookup("192.0.2.42").id == 2
     assert lookup("192.0.2.200").id == 1
     assert ep.filter.call_count == 1
+
+
+def test_infer_device_platform_across_network_roles():
+    assert nbx.infer_device_platform("Switch", "Cisco", "C9200L-48P-4X-E V02") == "Cisco IOS-XE"
+    assert nbx.infer_device_platform("Switch", "Cisco", "WS-C2960X-48TS-L") == "Cisco IOS"
+    assert nbx.infer_device_platform("Switch", "Hikvision", "HIKVISION-SWH") == "Hikvision Switch"
+    assert nbx.infer_device_platform("Switch", "Uniview", "UNV-SWH") == "Uniview Switch"
+    assert nbx.infer_device_platform("Switch", "-", "LINKSYS") == "Linksys Switch"
+    assert nbx.infer_device_platform("Firewall", "Fortinet", "FortiGate 60F") == "FortiOS"
+    assert nbx.infer_device_platform("Firewall", "Cisco", "Cisco Secure Firewall 3110") == "Cisco FTD"
+    assert nbx.infer_device_platform("WAF", "Fortinet", "FortiWeb 1000F") == "FortiWeb"
+    assert nbx.infer_device_platform("Router", "MIKROTIK", "MIKROTIK CCR-1016") == "MikroTik RouterOS"
+    assert nbx.infer_device_platform("Wireless Controller", "Ruckus", "ZD1200") == "Ruckus ZoneDirector"
+    assert nbx.infer_device_platform("Access Point", "Ruckus", "r550") == "Ruckus AP"
+    assert nbx.infer_device_platform("Access Point", "Ubiquiti", "U7PG2") == "UniFi AP"
+    assert nbx.infer_device_platform("NVR", "Dahua", "NVR6XX-4KS2") == "Dahua NVR"
+    assert nbx.infer_device_platform("Storage", "HPE", "MSA 2060 FC") == "HPE MSA"
+    assert nbx.infer_device_platform("Storage", "HP", "HPE D3610") == "HPE Storage Enclosure"
+    assert nbx.infer_device_platform("Server", "HPE", "HPE DL380 G10", {"redfish_ilo_firmware": "iLO 5 v3.21"}) == "HPE iLO 5"
+    assert nbx.infer_device_platform("Server", "HPE", "HPE DL380 G8") == "HPE iLO"
+    assert nbx.infer_device_platform("Patch Panel", "-", "Copper Patch Panel") is None
+    assert nbx.infer_device_platform("Cable Management", "-", "Cable-MGMT") is None
