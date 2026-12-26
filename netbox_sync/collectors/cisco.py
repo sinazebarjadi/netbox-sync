@@ -457,8 +457,7 @@ def probe_cisco_switch(ip, retries=2, retry_delay=3):
     for attempt in range(1, retries + 1):
         # One quick port check is enough for dead IPs (a dead host fails
         # fast and definitively); OFFLINE_THRESHOLD covers transient drops.
-        if not is_port_open(ip, port, timeout=3, retries=1):
-            if attempt < retries: time.sleep(retry_delay); continue
+        if not is_port_open(ip, port, timeout=2.5, retries=1):
             record_probe_failure("Cisco switch", ip, "unreachable",
                                  f"port {port} closed or timed out")
             return None

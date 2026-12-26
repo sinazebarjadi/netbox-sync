@@ -442,9 +442,13 @@ def expand_ranges(ranges):
 def is_port_open(ip, port, timeout=5, retries=3, retry_delay=2):
     for attempt in range(1, retries + 1):
         try:
-            with socket.create_connection((ip, port), timeout=timeout): return True
+            with socket.create_connection((ip, port), timeout=timeout):
+                return True
+        except ConnectionRefusedError:
+            return False
         except Exception:
-            if attempt < retries: time.sleep(retry_delay)
+            if attempt < retries:
+                time.sleep(retry_delay)
     return False
 
 

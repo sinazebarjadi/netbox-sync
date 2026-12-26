@@ -201,10 +201,11 @@ def _starts_numeric(version_str):
 
 
 class FingerprintIndex:
-    """Narrow candidates using the same vendor aliases as the product matcher."""
+    """Narrow candidates using vendor aliases plus cached (vendor, product) buckets."""
 
     def __init__(self, fingerprints):
         self.by_vendor = {}
+        self._vp_cache = {}
         for position, fp in enumerate(fingerprints):
             for alias in {fp.vendor, *VENDOR_ALIASES.get(fp.vendor, ())}:
                 self.by_vendor.setdefault(alias, {})[position] = fp
@@ -212,9 +213,26 @@ class FingerprintIndex:
     def candidates(self, ranges):
         matches = {}
         for entry in ranges:
-            if isinstance(entry, dict):
-                vendor = str(entry.get("vendor") or "").strip().lower()
+            if not isinstance(entry, dict):
+                continue
+            vendor = str(entry.get("vendor") or "").strip().lower()
+            if not vendor:
+                continue
+            product = str(entry.get("product") or "").strip().lower()
+            if not product:
                 matches.update(self.by_vendor.get(vendor, {}))
+                continue
+            cache_key = (vendor, product)
+            bucket = self._vp_cache.get(cache_key)
+            if bucket is None:
+                probe = {"vendor": vendor, "product": product}
+                bucket = {
+                    pos: fp
+                    for pos, fp in self.by_vendor.get(vendor, {}).items()
+                    if _match_vendor_product(probe, fp)
+                }
+                self._vp_cache[cache_key] = bucket
+            matches.update(bucket)
         for position in sorted(matches):
             yield matches[position]
 

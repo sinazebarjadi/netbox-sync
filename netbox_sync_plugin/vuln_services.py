@@ -1,4 +1,5 @@
 """Worker-side vulnerability feed ingestion, correlation, scheduling, and triage."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time as dt_time, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -394,14 +395,17 @@ class VulnerabilityService:
         return status_val == "succeeded", clean_msg
 
     @staticmethod
-    def _upsert_advisory(record):
+    def _upsert_advisory(record, advisory_by_cve=None):
         score = None
         if record.cvss_score is not None:
             try:
                 score = Decimal(str(round(float(record.cvss_score), 1)))
             except Exception:
                 score = None
-        existing = VulnerabilityAdvisory.objects.filter(cve_id=record.cve_id).first()
+        if advisory_by_cve is not None:
+            existing = advisory_by_cve.get(record.cve_id)
+        else:
+            existing = VulnerabilityAdvisory.objects.filter(cve_id=record.cve_id).first()
         pub_dt = _parse_advisory_timestamp(record.published_at)
         mod_dt = _parse_advisory_timestamp(record.modified_at)
         defaults = {
@@ -417,7 +421,10 @@ class VulnerabilityService:
             "affected_ranges": normalize_advisory_ranges(record.cve_id, record.affected_ranges),
         }
         if existing is None:
-            return VulnerabilityAdvisory.objects.create(cve_id=record.cve_id, **defaults)
+            created = VulnerabilityAdvisory.objects.create(cve_id=record.cve_id, **defaults)
+            if advisory_by_cve is not None:
+                advisory_by_cve[record.cve_id] = created
+            return created
         changed = False
         if defaults["is_kev"] and not existing.is_kev:
             existing.is_kev = True
@@ -518,27 +525,132 @@ class VulnerabilityService:
             feeds_failed = 0
             advisories_ingested = 0
             advisory_source_map = {}
+            advisory_by_cve = {a.cve_id: a for a in VulnerabilityAdvisory.objects.all()}
 
-            for src in sources:
-                try:
-                    records, cursor = self._fetch_source(src, fingerprints)
-                    for rec in records:
-                        adv = self._upsert_advisory(rec)
-                        advisories_ingested += 1
-                        advisory_source_map.setdefault(adv.pk, src)
-                    src.last_cursor = str(cursor or "")[:120]
-                    src.last_synced_at = timezone.now()
-                    src.last_status = "ok"
-                    src.last_message = f"Synced {len(records)} advisory record(s)."
-                    src.save(update_fields=("last_cursor", "last_synced_at", "last_status", "last_message"))
-                    feeds_synced += 1
-                except Exception as exc:
+            def _fetch_job_spec(src):
+                secrets = self._decrypt_source_secret(src)
+                provider = src.provider
+                url = src.url or DEFAULT_FEED_URLS.get(provider, "")
+                verify_tls = src.verify_tls
+                proxy_url = self._resolve_proxy(src)
+                api_key = (
+                    secrets.get("value", "")
+                    if provider in ("nvd_api", "vendor_feed")
+                    else self._resolve_nvd_api_key(src, secrets)
+                )
+                return {
+                    "src": src,
+                    "provider": provider,
+                    "url": url,
+                    "verify_tls": verify_tls,
+                    "proxy_url": proxy_url,
+                    "secrets": secrets,
+                    "api_key": api_key,
+                    "last_cursor": src.last_cursor,
+                }
+
+            def _run_fetch_job(spec):
+                provider = spec["provider"]
+                url = spec["url"]
+                kwargs = {"verify_tls": spec["verify_tls"], "proxy_url": spec["proxy_url"]}
+                secrets = spec["secrets"]
+                if provider == "cisa_kev":
+                    return fetch_cisa_kev(url, **kwargs)
+                if provider == "nvd_api":
+                    return fetch_nvd_api(
+                        url, api_key=spec["api_key"], fingerprints=fingerprints,
+                        last_cursor=spec["last_cursor"], **kwargs,
+                    )
+                if provider == "cisco_psirt":
+                    return fetch_cisco_psirt(
+                        url, client_id=secrets.get("username", ""),
+                        client_secret=secrets.get("password", ""), **kwargs,
+                    )
+                if provider == "vendor_feed":
+                    return fetch_vendor_feed(url, api_token=spec["api_key"], **kwargs)
+                if provider == "osv_api":
+                    return fetch_osv_api(url, fingerprints=fingerprints, **kwargs)
+                nvd_cna_fetchers = {
+                    "fortinet_psirt": fetch_fortinet_psirt,
+                    "broadcom_vmsa": fetch_broadcom_vmsa,
+                    "hpe_bulletin": fetch_hpe_bulletin,
+                    "hikvision_psirt": fetch_hikvision_psirt,
+                    "ubiquiti_sec": fetch_ubiquiti_sec,
+                }
+                if provider in nvd_cna_fetchers:
+                    return nvd_cna_fetchers[provider](url, api_key=spec["api_key"], **kwargs)
+                simple_fetchers = {
+                    "paloalto_api": fetch_paloalto_api,
+                    "mikrotik_rss": fetch_mikrotik_rss,
+                    "microsoft_msrc": fetch_microsoft_msrc,
+                    "redhat_sec": fetch_redhat_sec,
+                    "ubuntu_usn": fetch_ubuntu_usn,
+                    "debian_tracker": fetch_debian_tracker,
+                }
+                fn = simple_fetchers.get(provider)
+                if fn is not None:
+                    return fn(url, **kwargs)
+                raise ValueError(f"Unsupported vulnerability feed provider '{provider}'")
+
+            def _apply_fetch_result(src, records, cursor, exc):
+                nonlocal feeds_synced, feeds_failed, advisories_ingested
+                if exc is not None:
                     feeds_failed += 1
                     src.last_synced_at = timezone.now()
                     src.last_status = "error"
                     src.last_message = _scrub_proxy_secrets(f"{type(exc).__name__}: {exc}")[:500]
                     src.save(update_fields=("last_synced_at", "last_status", "last_message"))
                     logger.warning("Vulnerability source %s failed: %s", src.name, src.last_message)
+                    return
+                for rec in records:
+                    adv = self._upsert_advisory(rec, advisory_by_cve=advisory_by_cve)
+                    advisories_ingested += 1
+                    advisory_source_map.setdefault(adv.pk, src)
+                src.last_cursor = str(cursor or "")[:120]
+                src.last_synced_at = timezone.now()
+                src.last_status = "ok"
+                src.last_message = f"Synced {len(records)} advisory record(s)."
+                src.save(update_fields=("last_cursor", "last_synced_at", "last_status", "last_message"))
+                feeds_synced += 1
+
+            custom_fetch = type(self)._fetch_source is not VulnerabilityService._fetch_source
+            if custom_fetch or len(sources) <= 1:
+                for src in sources:
+                    try:
+                        records, cursor = self._fetch_source(src, fingerprints)
+                        _apply_fetch_result(src, records, cursor, None)
+                    except Exception as exc:
+                        _apply_fetch_result(src, None, None, exc)
+            else:
+                specs = [_fetch_job_spec(src) for src in sources]
+                nvd_specs = [
+                    sp for sp in specs
+                    if sp["provider"] == "nvd_api" or "services.nvd.nist.gov" in (sp["url"] or "").lower()
+                ]
+                parallel_specs = [sp for sp in specs if sp not in nvd_specs]
+                parallel_results = {}
+                ex = ThreadPoolExecutor(max_workers=min(4, len(parallel_specs))) if parallel_specs else None
+                try:
+                    fut_map = {ex.submit(_run_fetch_job, sp): sp for sp in parallel_specs} if ex else {}
+                    for sp in nvd_specs:
+                        try:
+                            recs, cur = _run_fetch_job(sp)
+                            _apply_fetch_result(sp["src"], recs, cur, None)
+                        except Exception as exc:
+                            _apply_fetch_result(sp["src"], None, None, exc)
+                    for fut in as_completed(fut_map):
+                        sp = fut_map[fut]
+                        try:
+                            recs, cur = fut.result()
+                            parallel_results[sp["src"].pk] = (recs, cur, None)
+                        except Exception as exc:
+                            parallel_results[sp["src"].pk] = (None, None, exc)
+                finally:
+                    if ex is not None:
+                        ex.shutdown(wait=True)
+                for sp in parallel_specs:
+                    recs, cur, exc = parallel_results[sp["src"].pk]
+                    _apply_fetch_result(sp["src"], recs, cur, exc)
 
             index = FingerprintIndex(fingerprints)
             findings_by_key = {
@@ -549,6 +661,9 @@ class VulnerabilityService:
             matched_keys = set()
             findings_new = 0
             scan_ts = timezone.now()
+            adv_to_update = []
+            to_create = []
+            to_update_map = {}
 
             for adv in all_advisories:
                 raw_ranges = adv.affected_ranges or []
@@ -557,7 +672,7 @@ class VulnerabilityService:
                 ranges = normalize_advisory_ranges(adv.cve_id, raw_ranges)
                 if ranges != raw_ranges:
                     adv.affected_ranges = ranges
-                    adv.save(update_fields=("affected_ranges",))
+                    adv_to_update.append(adv)
                 for fp in index.candidates(ranges):
                     matched, conf = correlate_advisory(
                         ranges, fp, min_confidence=min_confidence
@@ -566,12 +681,14 @@ class VulnerabilityService:
                         continue
                     kind = "device" if fp.object_type == "device" else "vm"
                     key = (adv.pk, kind, fp.object_id)
+                    if key in matched_keys:
+                        continue
                     matched_keys.add(key)
                     meta = meta_by_obj.get((kind, fp.object_id), {})
                     existing = findings_by_key.get(key)
                     src = advisory_source_map.get(adv.pk)
                     if existing is None:
-                        findings_by_key[key] = DeviceVulnerability.objects.create(
+                        new_finding = DeviceVulnerability(
                             advisory=adv,
                             source=src,
                             last_scan=scan,
@@ -588,13 +705,10 @@ class VulnerabilityService:
                             first_seen_at=scan_ts,
                             last_seen_at=scan_ts,
                         )
+                        findings_by_key[key] = new_finding
+                        to_create.append(new_finding)
                         findings_new += 1
                     else:
-                        update_fields = [
-                            "last_scan", "last_seen_at", "device_name", "site_name",
-                            "role_name", "vendor", "model_name", "detected_version",
-                            "match_confidence",
-                        ]
                         existing.last_scan = scan
                         existing.last_seen_at = scan_ts
                         existing.device_name = fp.device_name[:200]
@@ -606,14 +720,13 @@ class VulnerabilityService:
                         existing.match_confidence = conf
                         if src is not None:
                             existing.source = src
-                            update_fields.append("source")
                         # Reopen a previously auto-mitigated finding if firmware regressed.
                         if existing.status == "mitigated" and existing.triage_note.startswith("Auto-mitigated"):
                             existing.status = "open"
                             existing.triage_note = ""
                             existing.triaged_at = None
-                            update_fields.extend(["status", "triage_note", "triaged_at"])
-                        existing.save(update_fields=tuple(update_fields))
+                        if existing.pk is not None:
+                            to_update_map[existing.pk] = existing
 
             # Auto-mitigate findings whose device was scanned cleanly or removed from NetBox.
             existing_asset_refs = {
@@ -622,15 +735,17 @@ class VulnerabilityService:
                 ("vm", int(getattr(vm, "id", 0) or 0)) for vm in vms if getattr(vm, "id", None)
             }
             findings_mitigated = 0
+            to_mitigate = []
             if not feeds_failed and (scanned_objects or existing_asset_refs):
-                active = DeviceVulnerability.objects.filter(status__in=_ACTIVE_FINDING_STATUSES)
-                for finding in active:
+                for finding in findings_by_key.values():
+                    if finding.status not in _ACTIVE_FINDING_STATUSES or finding.pk is None:
+                        continue
                     obj_ref = (finding.object_kind, finding.netbox_object_id)
                     if existing_asset_refs and obj_ref not in existing_asset_refs:
                         finding.status = "mitigated"
                         finding.triaged_at = scan_ts
                         finding.triage_note = "Auto-mitigated: asset was removed from NetBox."
-                        finding.save(update_fields=("status", "triaged_at", "triage_note"))
+                        to_mitigate.append(finding)
                         findings_mitigated += 1
                         continue
                     if obj_ref not in scanned_objects:
@@ -638,7 +753,7 @@ class VulnerabilityService:
                             finding.status = "mitigated"
                             finding.triaged_at = scan_ts
                             finding.triage_note = "Auto-mitigated: unverified VM OS configuration fingerprint retired."
-                            finding.save(update_fields=("status", "triaged_at", "triage_note"))
+                            to_mitigate.append(finding)
                             findings_mitigated += 1
                         continue
                     key = (finding.advisory_id, finding.object_kind, finding.netbox_object_id)
@@ -646,8 +761,33 @@ class VulnerabilityService:
                         finding.status = "mitigated"
                         finding.triaged_at = scan_ts
                         finding.triage_note = "Auto-mitigated: detected firmware/OS no longer matches advisory."
-                        finding.save(update_fields=("status", "triaged_at", "triage_note"))
+                        to_mitigate.append(finding)
                         findings_mitigated += 1
+
+            with transaction.atomic():
+                if adv_to_update:
+                    VulnerabilityAdvisory.objects.bulk_update(
+                        adv_to_update, ["affected_ranges"], batch_size=200
+                    )
+                if to_create:
+                    DeviceVulnerability.objects.bulk_create(to_create, batch_size=500)
+                if to_update_map:
+                    DeviceVulnerability.objects.bulk_update(
+                        list(to_update_map.values()),
+                        fields=[
+                            "last_scan", "last_seen_at", "device_name", "site_name",
+                            "role_name", "vendor", "model_name", "detected_version",
+                            "match_confidence", "source", "status", "triage_note",
+                            "triaged_at",
+                        ],
+                        batch_size=500,
+                    )
+                if to_mitigate:
+                    DeviceVulnerability.objects.bulk_update(
+                        to_mitigate,
+                        fields=["status", "triaged_at", "triage_note"],
+                        batch_size=500,
+                    )
 
             open_total = DeviceVulnerability.objects.filter(status="open").count()
             scan.feeds_synced = feeds_synced

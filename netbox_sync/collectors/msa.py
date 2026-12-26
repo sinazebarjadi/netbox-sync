@@ -233,12 +233,11 @@ def _extract_chassis_serial(storage, system_row=None):
     return None
 
 
-def probe_storage(ip, retries=2, retry_delay=3):
+def probe_storage(ip, retries=2, retry_delay=2):
     _, port, _, _ = resolve_collector_profile(
         "storage", ip, (STORAGE_USER, STORAGE_PASS), STORAGE_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, port):
-            if attempt < retries: time.sleep(retry_delay); continue
+        if not is_port_open(ip, port, timeout=2.5, retries=1):
             record_probe_failure("Storage", ip, "unreachable",
                                  f"port {port} closed or timed out")
             return None

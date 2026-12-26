@@ -1,5 +1,6 @@
 """run_sync: the main reconciliation job — scan, ensure devices, collect and
 sync inventory, sync SAN interfaces, then mark unreachable devices offline."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 
 from netbox_sync.collectors.brocade import san_collect_inventory, sync_san_interfaces
@@ -46,7 +47,7 @@ from netbox_sync.collectors.mikrotik import mikrotik_collect
 from netbox_sync.config import (log, RUCKUS_HA_MAP, POWER_SYNC_ENABLED,
                                  VCENTER_SYNC_ENABLED, HOST_CABLING_ENABLED,
                                  HOST_ETHERNET_ENABLED, HOST_ILO_ENABLED,
-                                 power_watts_for_model)
+                                 SCAN_WORKERS, power_watts_for_model)
 from netbox_sync.vcenter_sync import sync_vcenter_all
 from netbox_sync.collectors.vcenter import collect_host_adapters, collect_host_port_map
 from netbox_sync.host_cabling import (sync_host_cabling, sync_host_ethernet,
@@ -196,6 +197,47 @@ def _unique_nvr_name(raw_name, hostname, ip, family):
     return raw
 
 
+def _collect_parallel(probes, collect_fn, *, key_fn=lambda p: p["ip"],
+                      max_workers=None, retries=1, retry_delay=0):
+    """Collect hardware telemetry concurrently while preserving probe order."""
+    items = list(probes)
+    if not items:
+        return {}
+
+    def _run_one(item):
+        target = key_fn(item)
+        for attempt in range(1, retries + 1):
+            try:
+                return collect_fn(target), None
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if attempt < retries:
+                    if retry_delay:
+                        time.sleep(retry_delay)
+                    continue
+                return None, exc
+
+    if len(items) == 1:
+        return {0: _run_one(items[0])}
+
+    workers = max_workers or min(max(SCAN_WORKERS // 2, 4), 10)
+    workers = max(1, min(workers, len(items)))
+    results = {}
+    ex = ThreadPoolExecutor(max_workers=workers)
+    futures = {ex.submit(_run_one, p): idx for idx, p in enumerate(items)}
+    try:
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            results[idx] = fut.result()
+    except KeyboardInterrupt:
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        ex.shutdown(wait=True)
+    return results
+
+
 def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
                  switch_by_ip, api):
     """Process one NVR family end to end (Hikvision / Dahua / Uniview):
@@ -205,29 +247,17 @@ def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
     live_ips = set()
     reporter = get_reporter()
     reporter.start_family(f"{family}_nvrs", f"{family} NVRs")
-    for probe in probes:
+    nvr_collected = _collect_parallel(probes, collect_fn, retries=2, retry_delay=5)
+    for idx, probe in enumerate(probes):
         ip = probe["ip"]
         live_ips.add(ip)
         log("INFO", f"Processing {family} NVR {ip}  "
                     f"({probe.get('model')} / {probe.get('serial')})")
-        data = None
         nvr_name = _unique_nvr_name(None, probe.get("hostname"), ip, family)
-        for collect_attempt in (1, 2):
-            try:
-                data = collect_fn(ip)
-                break
-            except KeyboardInterrupt: raise
-            except Exception as e:
-                if collect_attempt == 1:
-                    # flaky WAN links: probe succeeded but collect timed out -
-                    # one retry before giving up on the NVR for this run
-                    log("WARN", f"  {family} collection failed for {ip} "
-                                f"({e}) - retrying in 5s")
-                    time.sleep(5)
-                else:
-                    log("ERROR", f"  {family} collection failed for {ip}: {e}")
-                    record_processing_failure(f"{family} NVR", ip,
-                                              classify_error(e))
+        data, collect_exc = nvr_collected[idx]
+        if collect_exc is not None:
+            log("ERROR", f"  {family} collection failed for {ip}: {collect_exc}")
+            record_processing_failure(f"{family} NVR", ip, classify_error(collect_exc))
         if data is None:
             # collection failed (restricted account, flaky link, ...), but the
             # probe succeeded — still ensure the NVR device itself so it shows
@@ -424,7 +454,10 @@ def run_sync():
     def _all_live_ids():
         return live_server_dev_ids | live_storage_dev_ids
 
-    for probe in found["servers"]:
+    server_collected = _collect_parallel(
+        found["servers"], rf_collect_inventory, key_fn=lambda p: p["host"]
+    )
+    for idx, probe in enumerate(found["servers"]):
         ip = probe["ip"]
         host = probe["host"]
         log("INFO", f"Processing SERVER {ip}  ({probe.get('model')} / {probe.get('serial')})")
@@ -443,12 +476,10 @@ def run_sync():
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
 
-        try:
-            data = rf_collect_inventory(host)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  inventory collection failed for {ip}: {e}")
-            record_processing_failure("servers", ip, classify_error(e))
+        data, exc = server_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  inventory collection failed for {ip}: {exc}")
+            record_processing_failure("servers", ip, classify_error(exc))
             continue
 
         s   = data["summary"]
@@ -503,7 +534,8 @@ def run_sync():
     reporter.finish_family("servers")
     # ── Process storage ──────────────────────────────────────────────────────
     reporter.start_family("storage", "Storage")
-    for probe in found["storage"]:
+    storage_collected = _collect_parallel(found["storage"], storage_collect_inventory)
+    for idx, probe in enumerate(found["storage"]):
         ip = probe["ip"]
         log("INFO", f"Processing STORAGE {ip}  ({probe.get('model')} / {probe.get('serial')})")
 
@@ -525,12 +557,10 @@ def run_sync():
         except Exception as e:
             log("WARN", f"  Storage {ip} service sync failed: {e}")
 
-        try:
-            data = storage_collect_inventory(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  inventory collection failed for {ip}: {e}")
-            record_processing_failure("storage", ip, classify_error(e))
+        data, exc = storage_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  inventory collection failed for {ip}: {exc}")
+            record_processing_failure("storage", ip, classify_error(exc))
             continue
 
         summary = data["summary"]
@@ -567,7 +597,8 @@ def run_sync():
     # ── Process SAN switches ──────────────────────────────────────────────────
     reporter.start_family("san_switches", "SAN switches")
     live_san_ips = {h["ip"] for h in found["san_switches"]}
-    for probe in found["san_switches"]:
+    san_collected = _collect_parallel(found["san_switches"], san_collect_inventory)
+    for idx, probe in enumerate(found["san_switches"]):
         ip = probe["ip"]
         log("INFO", f"Processing SAN SWITCH {ip}  ({probe.get('model')} / wwn={probe.get('wwn')})")
 
@@ -588,11 +619,9 @@ def run_sync():
         except Exception as e:
             log("WARN", f"  SAN {ip} service sync failed: {e}")
 
-        try:
-            data = san_collect_inventory(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  SAN inventory collection failed for {ip}: {e}")
+        data, exc = san_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  SAN inventory collection failed for {ip}: {exc}")
             record_processing_failure("san_switches", ip, classify_error(e))
             continue
 
@@ -650,16 +679,15 @@ def run_sync():
     # derived from the CDP topology (needs every switch's data first), and the
     # stack membership comes from the collection (show switch / show inventory).
     collected = []
-    for probe in found["cisco_switches"]:
+    cisco_collected = _collect_parallel(found["cisco_switches"], cisco_collect_inventory)
+    for idx, probe in enumerate(found["cisco_switches"]):
         ip = probe["ip"]
         log("INFO", f"Processing CISCO {ip}  ({probe.get('model')} / {probe.get('serial')})")
 
-        try:
-            data = cisco_collect_inventory(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  Cisco inventory collection failed for {ip}: {e}")
-            record_processing_failure("cisco_switches", ip, classify_error(e))
+        data, exc = cisco_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  Cisco inventory collection failed for {ip}: {exc}")
+            record_processing_failure("cisco_switches", ip, classify_error(exc))
             continue
 
         try:
@@ -875,16 +903,15 @@ def run_sync():
     reporter.start_family("fortigates", "FortiGates")
     live_fortigate_ips = {h["ip"] for h in found["fortigates"]}
     nat_seen = set()
-    for probe in found["fortigates"]:
+    fortigate_collected = _collect_parallel(found["fortigates"], fortigate_collect)
+    for idx, probe in enumerate(found["fortigates"]):
         ip = probe["ip"]
         log("INFO", f"Processing FORTIGATE {ip}  ({probe.get('model')} / {probe.get('serial')})")
 
-        try:
-            data = fortigate_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  FortiGate inventory collection failed for {ip}: {e}")
-            record_processing_failure("fortigates", ip, classify_error(e))
+        data, exc = fortigate_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  FortiGate inventory collection failed for {ip}: {exc}")
+            record_processing_failure("fortigates", ip, classify_error(exc))
             continue
 
         ha = data.get("ha") or {}
@@ -1143,15 +1170,14 @@ def run_sync():
     # Device-level inventory only (identity/model/firmware/mode/HA/ports).
     # Serial is the identity; a factory box may have no hostname -> fallback.
     live_fortiweb_ips = {h["ip"] for h in found["fortiwebs"]}
-    for probe in found["fortiwebs"]:
+    fortiweb_collected = _collect_parallel(found["fortiwebs"], fortiweb_collect)
+    for idx, probe in enumerate(found["fortiwebs"]):
         ip = probe["ip"]
         log("INFO", f"Processing FORTIWEB {ip}  ({probe.get('model')} / {probe.get('serial')})")
-        try:
-            data = fortiweb_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  FortiWeb collection failed for {ip}: {e}")
-            record_processing_failure("fortiwebs", ip, classify_error(e))
+        data, exc = fortiweb_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  FortiWeb collection failed for {ip}: {exc}")
+            record_processing_failure("fortiwebs", ip, classify_error(exc))
             continue
 
         summary = data["summary"]
@@ -1226,15 +1252,14 @@ def run_sync():
     # Each FTD is its own device with its own distinct mgmt IP (no shared-IP).
     live_ftd_ips = set()
     enumerated_fmcs = set()
-    for probe in found["ftds"]:
+    ftd_collected = _collect_parallel(found["ftds"], ftd_collect)
+    for idx, probe in enumerate(found["ftds"]):
         fmc_ip = probe["ip"]
         log("INFO", f"Processing FMC {fmc_ip}  (FTD enumeration)")
-        try:
-            data = ftd_collect(fmc_ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  FTD collection failed for FMC {fmc_ip}: {e}")
-            record_processing_failure("ftds", fmc_ip, classify_error(e))
+        data, exc = ftd_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  FTD collection failed for FMC {fmc_ip}: {exc}")
+            record_processing_failure("ftds", fmc_ip, classify_error(exc))
             continue
 
         try:
@@ -1274,10 +1299,13 @@ def run_sync():
     mt_found = found.get("mikrotiks") or []
     if mt_found:
         reporter.start_family("mikrotiks", "MikroTik RouterOS")
-        for probe in mt_found:
+        mt_collected = _collect_parallel(mt_found, mikrotik_collect)
+        for idx, probe in enumerate(mt_found):
             ip = probe["ip"]
             try:
-                data = mikrotik_collect(ip)
+                data, exc = mt_collected[idx]
+                if exc is not None:
+                    raise exc
                 eff_probe = data.get("summary") or probe
                 dev_id = ensure_mikrotik_device(eff_probe)
                 if dev_id:
@@ -1302,16 +1330,15 @@ def run_sync():
     reporter.start_family("ruckus", "Ruckus")
     live_ruckus_ips = {h["ip"] for h in found["ruckus"]}
     ruckus_ha_map = _parse_ha_map(RUCKUS_HA_MAP)
-    for probe in found["ruckus"]:
+    ruckus_collected = _collect_parallel(found["ruckus"], ruckus_collect)
+    for idx, probe in enumerate(found["ruckus"]):
         ip = probe["ip"]
         log("INFO", f"Processing RUCKUS {ip}  ({probe.get('model')} / {probe.get('serial')})")
         role, vip = _ruckus_role_and_cluster(ip, ruckus_ha_map)
-        try:
-            data = ruckus_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  Ruckus collection failed for {ip}: {e}")
-            record_processing_failure("ruckus", ip, classify_error(e))
+        data, exc = ruckus_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  Ruckus collection failed for {ip}: {exc}")
+            record_processing_failure("ruckus", ip, classify_error(exc))
             continue
 
         # cluster identity comes only from vip/primary probes
@@ -1464,15 +1491,14 @@ def run_sync():
     # WLANs are aggregated console-globally (unique SSIDs, first site wins);
     # VLAN bindings are resolved per site, first unique match wins.
     live_unifi_ips = {h["ip"] for h in found["unifi"]}
-    for probe in found["unifi"]:
+    unifi_collected = _collect_parallel(found["unifi"], unifi_collect)
+    for idx, probe in enumerate(found["unifi"]):
         ip = probe["ip"]
         log("INFO", f"Processing UNIFI {ip}  ({probe.get('model')} / {probe.get('serial')})")
-        try:
-            data = unifi_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  UniFi collection failed for {ip}: {e}")
-            record_processing_failure("unifi", ip, classify_error(e))
+        data, exc = unifi_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  UniFi collection failed for {ip}: {exc}")
+            record_processing_failure("unifi", ip, classify_error(exc))
             continue
 
         try:

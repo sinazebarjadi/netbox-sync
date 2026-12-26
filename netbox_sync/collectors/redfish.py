@@ -220,12 +220,11 @@ def _read_bmc_firmware(rf):
         return None
 
 
-def probe_redfish(ip, retries=3, retry_delay=5):
+def probe_redfish(ip, retries=2, retry_delay=2):
     _, port, _, _ = resolve_collector_profile(
         "redfish", ip, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, port):
-            if attempt < retries: time.sleep(retry_delay); continue
+        if not is_port_open(ip, port, timeout=2.5, retries=1):
             record_probe_failure("Server", ip, "unreachable",
                                  f"port {port} closed or timed out")
             return None

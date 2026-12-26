@@ -1450,3 +1450,69 @@ def test_advisory_candidates_preserve_vendor_aliases_without_duplicate_work():
 def test_feed_url_defaults_to_https():
     from netbox_sync_plugin.vuln_forms import VulnerabilitySourceForm
     assert VulnerabilitySourceForm().fields["url"].clean("example.test/feed") == "https://example.test/feed"
+
+
+def test_fingerprint_index_filters_product_buckets_and_runs_concurrent_non_nvd_feeds(monkeypatch):
+    from netbox_sync.vuln import matcher
+    from netbox_sync.vuln.feeds import AdvisoryRecord
+    from netbox_sync_plugin.vuln_models import (
+        DeviceVulnerability,
+        VulnerabilityAdvisory,
+        VulnerabilityScanRun,
+        VulnerabilitySource,
+    )
+
+    f_ios = SimpleNamespace(vendor="fortinet", product="fortios", model_name="FortiGate 60F")
+    f_web = SimpleNamespace(vendor="fortinet", product="fortiweb", model_name="FortiWeb 1000F")
+    h_cam = SimpleNamespace(vendor="hikvision", product="ip_camera_firmware", model_name="DS-2CD2046G2-IU/SL")
+    idx = matcher.FingerprintIndex([f_ios, f_web, h_cam])
+    assert list(idx.candidates([{"vendor": "fortinet", "product": "fortiweb"}])) == [f_web]
+    assert list(idx.candidates([{"vendor": "hikvision", "product": "ds-2cd2046g2-iu\\/sl_firmware"}])) == [h_cam]
+
+    VulnerabilitySource.objects.all().delete()
+    VulnerabilityAdvisory.objects.all().delete()
+    DeviceVulnerability.objects.all().delete()
+    VulnerabilitySource.objects.create(name="nvd-conc", provider="nvd_api", enabled=True)
+    VulnerabilitySource.objects.create(name="kev-conc", provider="cisa_kev", enabled=True)
+    VulnerabilitySource.objects.create(name="mtk-conc", provider="mikrotik_rss", enabled=True)
+
+    dev = _fake_device(701, "gw-01", "Fortinet", "FortiGate 60F", {"fortigate_firmware": "7.2.0"})
+    calls = []
+    monkeypatch.setattr(
+        "netbox_sync_plugin.vuln_services.fetch_nvd_api",
+        lambda url, **kw: (calls.append("nvd_api") or [
+            AdvisoryRecord(
+                cve_id="CVE-2026-10001",
+                severity="high",
+                cvss_score=8.1,
+                affected_ranges=[{"vendor": "fortinet", "product": "fortios", "version_start_including": "7.2.0", "version_end_excluding": "7.2.5"}],
+                provider="nvd_api",
+            )
+        ], "cur-nvd"),
+    )
+    monkeypatch.setattr(
+        "netbox_sync_plugin.vuln_services.fetch_cisa_kev",
+        lambda url, **kw: (calls.append("cisa_kev") or [
+            AdvisoryRecord(
+                cve_id="CVE-2026-10001",
+                is_kev=True,
+                severity="critical",
+                affected_ranges=[{"vendor": "fortinet", "product": "fortios"}],
+                provider="cisa_kev",
+            )
+        ], "cur-kev"),
+    )
+    monkeypatch.setattr(
+        "netbox_sync_plugin.vuln_services.fetch_mikrotik_rss",
+        lambda url, **kw: (calls.append("mikrotik_rss") or [], "cur-mtk"),
+    )
+
+    svc = VulnerabilityService(inventory_fetcher=lambda: ([dev], []))
+    scan = VulnerabilityScanRun.objects.create(trigger="manual", status="queued")
+    svc.execute(scan, use_lock=False)
+    scan.refresh_from_db()
+    assert scan.status == "succeeded"
+    assert set(calls) == {"nvd_api", "cisa_kev", "mikrotik_rss"}
+    finding = DeviceVulnerability.objects.get(netbox_object_id=701, advisory__cve_id="CVE-2026-10001")
+    assert finding.status == "open"
+    assert finding.advisory.is_kev is True

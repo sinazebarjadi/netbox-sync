@@ -2889,3 +2889,19 @@ def test_infer_device_platform_across_network_roles():
     assert nbx.infer_device_platform("Server", "HPE", "HPE DL380 G8") == "HPE iLO"
     assert nbx.infer_device_platform("Patch Panel", "-", "Copper Patch Panel") is None
     assert nbx.infer_device_platform("Cable Management", "-", "Cable-MGMT") is None
+
+
+def test_sync_collect_parallel_preserves_order_and_isolates_failures():
+    from netbox_sync import sync
+
+    probes = [{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}, {"ip": "10.0.0.3"}]
+
+    def fake_collect(ip):
+        if ip == "10.0.0.2":
+            raise RuntimeError("ssh timeout")
+        return {"ok": ip}
+
+    res = sync._collect_parallel(probes, fake_collect, max_workers=3)
+    assert res[0] == ({"ok": "10.0.0.1"}, None)
+    assert res[1][0] is None and isinstance(res[1][1], RuntimeError)
+    assert res[2] == ({"ok": "10.0.0.3"}, None)
