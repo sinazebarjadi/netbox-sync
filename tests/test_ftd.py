@@ -162,3 +162,57 @@ def test_mark_ftd_offline(monkeypatch):
     nbx.mark_ftd_offline(9, "HQ-FW-01")
     assert devices_ep.updated[0]["status"] == "offline"
     assert devices_ep.updated[0]["custom_fields"]["ftd_enabled"] is False
+
+
+def test_ensure_fmc_record_updates_existing_vm(monkeypatch):
+    from tests.test_netbox_sync import FakeEndpoint, FakeRecord
+
+    vm = FakeRecord(354, name="Cisco-FMC", custom_fields={})
+    vms_ep = FakeEndpoint([vm])
+    vminterface = SimpleNamespace(virtual_machine=SimpleNamespace(id=354))
+    ip_rec = FakeRecord(9333, address="192.168.16.143/32",
+                        assigned_object_type="virtualization.vminterface",
+                        assigned_object=vminterface)
+    ips_ep = FakeEndpoint([ip_rec])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: SimpleNamespace(
+        ipam=SimpleNamespace(ip_addresses=ips_ep),
+        virtualization=SimpleNamespace(virtual_machines=vms_ep),
+        dcim=SimpleNamespace(devices=FakeEndpoint()),
+    ))
+    kind, obj_id = nbx.ensure_fmc_record("192.168.16.143", {"version": "7.6.0 (build 1749)"})
+    assert (kind, obj_id) == ("vm", 354)
+    assert vms_ep.updated[0]["custom_fields"]["fmc_firmware"] == "7.6.0 (build 1749)"
+
+
+def test_ensure_ftd_reconciles_existing_by_name_when_serial_changes(monkeypatch):
+    from tests.test_netbox_sync import FakeRecord
+
+    devices_ep = _ftd_setup(monkeypatch)
+    existing = FakeRecord(77, name="Afra-FTD-01", serial="OLD-HA-SERIAL",
+                          site_id=13, role_id=12,
+                          role=SimpleNamespace(id=12, name="FTD"),
+                          custom_fields={"ftd_ip": "192.168.19.2"})
+    devices_ep.items.append(existing)
+    existing._endpoint = devices_ep
+
+    ftd_rec = {"name": "Afra-FTD-01", "model": "Cisco Secure Firewall 3110 Threat Defense",
+               "serial": "NEW-HA-SERIAL", "mgmt_ip": "192.168.19.2",
+               "sw_version": "7.6.6", "health": "green", "mode": "ROUTED",
+               "group": "Afra", "connected": True}
+    dev_id = nbx.ensure_ftd_device(ftd_rec, fmc_ip="192.168.16.143")
+    assert dev_id == 77
+    assert len(devices_ep.created) == 0
+    assert devices_ep.updated[-1]["serial"] == "NEW-HA-SERIAL"
+
+
+def test_incomplete_fmc_inventory_cannot_offline_children(monkeypatch):
+    from netbox_sync.collectors import ftd
+    from unittest.mock import Mock
+    session = Mock(domain_uuid="abc")
+    session.get_items.return_value = [{"id": "a"}, {"id": "b"}]
+    session.get.side_effect = [{}, RuntimeError("unavailable")]
+    monkeypatch.setattr(ftd, "FMCSession", lambda ip: session)
+    monkeypatch.setattr(ftd, "_collect_fmc_info", lambda *args: {})
+    monkeypatch.setattr(ftd, "_parse_device_detail", lambda data: {"name": "a", "mgmt_ip": "192.0.2.1"})
+    monkeypatch.setattr(ftd, "_collect_ftd_s2s_tunnels", lambda *args: [])
+    assert not ftd.ftd_collect("192.0.2.2")["inventory_complete"]

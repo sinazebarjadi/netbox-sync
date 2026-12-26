@@ -146,7 +146,9 @@ def test_template_uses_local_assets_accessible_chart_and_confirmed_csrf_post():
     assert "operations.js" in template and "operations.css" in template
     assert "https://" not in template and "fetch(" not in script
     assert "createElementNS" in script
-    assert "#dce4de" in stylesheet and "prefers-reduced-motion" in stylesheet
+    base_css = Path("netbox_sync_plugin/static/netbox_sync_plugin/control-center.css").read_text(encoding="utf-8")
+    assert "var(--nbx-" in stylesheet and "prefers-reduced-motion" in stylesheet
+    assert '[data-bs-theme="dark"]' in base_css
 
 
 def test_navigation_exposes_operations_only_with_history_permission():
@@ -178,13 +180,14 @@ def test_run_supports_discovery_and_assetexplorer_modes(monkeypatch):
             pk=9, status="queued", newly_enqueued=True)),
     )
     view = views.RunSyncView()
-    for mode in ("discovery", "assetexplorer"):
+    for mode in ("discovery", "assetexplorer", "vcenter"):
         view.request = RequestFactory().post("/plugins/netbox-sync/run/", {"confirm": "yes", "mode": mode})
         view.request.user = User("netbox_sync_plugin.run_syncrun")
         response = view.post(view.request)
         assert response.status_code == 302
     assert calls[0]["stage"] == "discovery" and calls[0]["include_assetexplorer"] is False
     assert calls[1]["stage"] == "assetexplorer" and calls[1]["include_assetexplorer"] is True
+    assert calls[2]["stage"] == "vcenter" and calls[2]["include_assetexplorer"] is False
 
 
 def test_single_device_view_requires_permission_post_and_valid_ipv4(monkeypatch):
@@ -228,5 +231,25 @@ def test_operations_template_includes_mode_selector_and_single_device_panel():
     assert 'name="mode"' in template
     assert 'value="assetexplorer"' in template
     assert 'value="discovery"' in template
+    assert 'value="vcenter"' in template
     assert 'name="ip"' in template
     assert 'name="family"' in template
+    assert 'sync-logs' in template
+
+
+def test_operations_view_sanitizes_and_bounds_selected_run_logs(monkeypatch):
+    counters = dict(created=0, updated=0, adopted=0, unchanged=0, discovered=0)
+    run = SimpleNamespace(
+        pk=9, status="succeeded", finished_at="now",
+        job=SimpleNamespace(log_entries=[
+            {"message": "Authorization: Token secret-log-token"},
+            {"message": "Scan completed"},
+        ]),
+        **counters,
+    )
+    view, request = setup_view(monkeypatch, User("netbox_sync_plugin.view_syncrun"), [run])
+    context = view.get_context_data(request=request)
+    assert len(context["run_logs"]) == 2
+    assert "secret-log-token" not in context["run_logs"][0]
+    assert "[redacted]" in context["run_logs"][0]
+    assert context["run_logs"][1] == "Scan completed"

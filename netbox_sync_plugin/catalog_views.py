@@ -1,4 +1,7 @@
 """Superuser-only reusable configuration-object management."""
+import json
+import re
+
 from django.contrib import messages
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, transaction
@@ -7,12 +10,13 @@ from django.http import Http404, HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.views.generic import FormView, TemplateView, View
-import re
 
 from .catalog import CatalogService, COLLECTOR_SECRET_NAMES
 from .catalog_forms import (
     AddressFormSet, CollectorForm, CredentialForm, GeneralCredentialsForm, MappingForm,
+    collector_family_schemas,
 )
+from .catalog_models import COLLECTOR_FAMILY_CHOICES
 from .configuration import ConfigurationValidationError, queue_activation
 from .configuration_views import (
     CollectorsView, ConfigurationFormView, CredentialsView, MappingsView,
@@ -21,9 +25,10 @@ from .configuration_views import (
 from .forms import CollectorsForm, CredentialsForm, MappingsForm
 from .credentials import CredentialError, CredentialStore
 from .models import (
-    SyncCollectorProfile, SyncConfigurationRevision, SyncConfigurationState, SyncCredential,
-    SyncMapping,
+    SyncCollectorProfile, SyncConfigurationRevision, SyncConfigurationState,
+    SyncConnectionTest, SyncCredential, SyncMapping,
 )
+from .ui_context import control_center_context
 
 
 def catalog_url(name, uuid=None):
@@ -61,22 +66,67 @@ class CatalogListView(SuperuserRequiredMixin, TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
+        tab_map = {"collectors": "sources", "credentials": "credentials", "mappings": "mappings"}
+        context.update(control_center_context(self.request, active_tab=tab_map.get(self.resource, "sources")))
         if self.resource == "credentials":
             objects = SyncCredential.objects.prefetch_related("collector_profiles", "current_version")
-            columns = ("Name", "Type", "Used by")
-            rows = [{"object": obj, "values": (obj.name, obj.get_kind_display(), self.used_by(obj)),
-                     "editable": obj.name not in ("NETBOX_TOKEN", "AE_API_KEY")}
-                    for obj in objects]
+            columns = ("Name", "Type", "Used by", "Status")
+            rows = []
+            for obj in objects:
+                editable = obj.name not in ("NETBOX_TOKEN", "AE_API_KEY")
+                rows.append({
+                    "object": obj,
+                    "values": (obj.name, obj.get_kind_display(), self.used_by(obj),
+                               "Stored (write-only)" if obj.current_version_id else "Empty"),
+                    "kind": obj.kind,
+                    "kind_label": obj.get_kind_display(),
+                    "used_by": self.used_by(obj),
+                    "editable": editable,
+                    "edit_url": catalog_url("credential_edit", obj.uuid) if editable else catalog_url("credential_rotate", obj.uuid),
+                    "rotate_url": catalog_url("credential_rotate", obj.uuid),
+                    "delete_url": catalog_url("credential_delete", obj.uuid),
+                })
             add_url = catalog_url("credential_add")
             settings_url = catalog_url("general_credentials")
+            context.update(
+                general_credentials_form=GeneralCredentialsForm(),
+                general_credentials_url=settings_url,
+            )
         elif self.resource == "collectors":
             objects = CatalogService.ordered_profiles()
-            columns = ("Name", "Type", "Credential", "Addresses", "Status")
-            rows = [{"object": obj, "values": (obj.name, obj.get_family_display(), obj.credential.name,
-                                              len(obj.addresses), "Enabled" if obj.enabled else "Disabled"),
-                     "editable": True} for obj in objects]
+            latest_tests = {}
+            for check in SyncConnectionTest.objects.order_by("-created_at", "-pk")[:50]:
+                latest_tests.setdefault(check.target, check)
+            columns = ("Name", "Family", "Credential", "Targets", "Status")
+            rows = []
+            for obj in objects:
+                ports = [f"{obj.primary_port}"]
+                for port_name, port_val in sorted((obj.additional_ports or {}).items()):
+                    label = "SSH" if port_name == "FORTIGATE_SSH_PORT" else port_name
+                    ports.append(f"{label}:{port_val}")
+                last_probe = latest_tests.get(obj.family)
+                rows.append({
+                    "object": obj,
+                    "values": (obj.name, obj.get_family_display(), obj.credential.name,
+                               len(obj.addresses), "Enabled" if obj.enabled else "Disabled"),
+                    "family_label": obj.get_family_display(),
+                    "ports_summary": " / ".join(ports),
+                    "last_probe": last_probe,
+                    "editable": True,
+                    "edit_url": catalog_url("collector_edit", obj.uuid),
+                    "delete_url": catalog_url("collector_delete", obj.uuid),
+                    "run_url": catalog_url("collector_run", obj.uuid),
+                    "test_url": configuration_url("connection_tests") + f"?target={obj.family}" + (
+                        f"&address={obj.addresses[0]}" if obj.addresses and obj.family == "vcenter" else ""
+                    ),
+                })
             add_url = catalog_url("collector_add")
             settings_url = None
+            context.update(
+                family_choices=COLLECTOR_FAMILY_CHOICES,
+                selected_family=self.request.GET.get("family", "all"),
+                family_schemas=collector_family_schemas(),
+            )
         else:
             kinds = dict(SyncMapping._meta.get_field("kind").choices)
             selected = self.request.GET.get("kind", "site_keyword")
@@ -84,9 +134,14 @@ class CatalogListView(SuperuserRequiredMixin, TemplateView):
                 raise Http404
             objects = SyncMapping.objects.filter(kind=selected)
             columns = ("Name", "Key", "Value", "Order", "Status")
-            rows = [{"object": obj, "values": (obj.name, obj.key, obj.value, obj.position,
-                                              "Enabled" if obj.enabled else "Disabled"), "editable": True}
-                    for obj in objects]
+            rows = [{
+                "object": obj,
+                "values": (obj.name, obj.key, obj.value, obj.position,
+                           "Enabled" if obj.enabled else "Disabled"),
+                "editable": True,
+                "edit_url": catalog_url("mapping_edit", obj.uuid),
+                "delete_url": catalog_url("mapping_delete", obj.uuid),
+            } for obj in objects]
             add_url = catalog_url("mapping_add") + "?kind=" + selected
             settings_url = None
             context.update(mapping_kinds=kinds, selected_kind=selected)
@@ -147,6 +202,9 @@ class CatalogFormView(SuperuserRequiredMixin, FormView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
+        tab_map = {"collector profile": "sources", "credential": "credentials",
+                   "general API credentials": "credentials", "mapping": "mappings"}
+        context.update(control_center_context(self.request, active_tab=tab_map.get(self.resource, "sources")))
         context.update(title=self.page_title(), resource=self.resource,
                        rotating=getattr(self, "rotating", False), base_revision=self.base_revision())
         return context
@@ -300,17 +358,29 @@ class CollectorObjectView(CatalogFormView):
         return get_object_or_404(SyncCollectorProfile.objects.select_related("credential"),
                                  uuid=self.kwargs["object_uuid"])
 
+    def _current_family(self):
+        return (
+            self.request.POST.get("family")
+            or self.request.GET.get("family")
+            or (self.object.family if self.object else "redfish")
+        )
+
     def get_initial(self):
         if self.object:
             return {name: getattr(self.object, name) for name in (
                 "name", "family", "enabled", "credential", "primary_port", "position")}
-        return {}
+        family = self.request.GET.get("family")
+        return {"family": family} if family else {}
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
+        family = self._current_family()
         if "address_formset" not in context:
             initial = [{"address": address} for address in self.object.addresses] if self.object else [{}]
-            context["address_formset"] = AddressFormSet(initial=initial, prefix="addresses")
+            context["address_formset"] = AddressFormSet(
+                initial=initial, prefix="addresses", form_kwargs={"family": family})
+        context["family_schemas"] = collector_family_schemas()
+        context["current_family"] = family
         return context
 
     def post(self, request, *args, **kwargs):
@@ -318,7 +388,8 @@ class CollectorObjectView(CatalogFormView):
         if rejected is not None:
             return rejected
         form = self.get_form()
-        addresses = AddressFormSet(request.POST, prefix="addresses")
+        family = request.POST.get("family") or (self.object.family if self.object else "redfish")
+        addresses = AddressFormSet(request.POST, prefix="addresses", form_kwargs={"family": family})
         if "add_address" in request.POST:
             data = request.POST.copy()
             try:
@@ -329,12 +400,15 @@ class CollectorObjectView(CatalogFormView):
                 form.add_error(None, "The address rows could not be read. Reload the form and try again.")
                 return self.render_to_response(self.get_context_data(form=form, address_formset=addresses))
             data["addresses-TOTAL_FORMS"] = str(total_forms + 1)
-            addresses = AddressFormSet(data, prefix="addresses")
+            addresses = AddressFormSet(data, prefix="addresses", form_kwargs={"family": family})
             return self.render_to_response(self.get_context_data(form=form, address_formset=addresses))
         if form.is_valid() and addresses.is_valid():
             rows = [row.cleaned_data["address"] for row in addresses if row.cleaned_data.get("address")]
             if not rows and form.cleaned_data["enabled"]:
-                form.add_error(None, "Add at least one IPv4 address or range, or disable the collector.")
+                msg = ("Add a vCenter hostname or IPv4 address, or disable this source."
+                       if family == "vcenter"
+                       else "Add at least one IPv4 address or range, or disable the collector.")
+                form.add_error(None, msg)
                 return self.render_to_response(self.get_context_data(form=form, address_formset=addresses))
             form.cleaned_data["addresses"] = rows
             return self.form_valid(form)
@@ -345,7 +419,8 @@ class CollectorObjectView(CatalogFormView):
             raise ValidationError("Configuration changes require explicit confirmation.")
         values = form.cleaned_data.copy()
         self.object = self.object or SyncCollectorProfile()
-        for name in ("name", "family", "enabled", "credential", "addresses", "primary_port", "additional_ports"):
+        for name in ("name", "family", "enabled", "credential", "addresses",
+                     "primary_port", "additional_ports", "options"):
             setattr(self.object, name, values[name])
         self.object.full_clean()
         self.object.save()

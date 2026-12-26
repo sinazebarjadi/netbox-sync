@@ -6,7 +6,10 @@ manual single-device runs leave devices with empty cpu/ram/disk/port fields
 that only a nightly run would fill. Centralising the builders keeps the two
 paths identical.
 """
-from netbox_sync.netbox import get_netbox
+from netbox_sync.netbox import (
+    get_netbox, get_or_create_manufacturer, get_or_create_platform,
+    resolve_device_platform,
+)
 from netbox_sync.config import log
 
 
@@ -19,6 +22,7 @@ def server_summary_cf(probe, summary):
         "redfish_model":          summary.get("model"),
         "redfish_power_state":    summary.get("power_state"),
         "redfish_bios_version":   summary.get("bios_version"),
+        "redfish_ilo_firmware":   summary.get("ilo_firmware"),
         "redfish_cpu_model":      summary.get("cpu_model"),
         "redfish_cpu_sockets":    summary.get("cpu_sockets"),
         "redfish_cpu_cores":      summary.get("cpu_cores"),
@@ -83,13 +87,28 @@ def apply_summary_cf(family, dev_id, probe, data):
     builder = SUMMARY_CF_BUILDERS.get(family)
     if builder is None:
         return False
+    api = get_netbox()
     summary = (data or {}).get("summary") or {}
     payload = {"id": dev_id, "status": "active",
                "custom_fields": builder(probe, summary)}
+    if family in ("server", "cisco") and getattr(getattr(api, "dcim", None), "platforms", None) is not None:
+        fw = summary.get("ilo_firmware") if family == "server" else (
+            summary.get("firmware") or probe.get("firmware"))
+        mfr = probe.get("manufacturer") or ("HPE" if family == "server" else "Cisco")
+        mfr_id = (get_or_create_manufacturer(mfr)
+                  if getattr(getattr(api, "dcim", None), "manufacturers", None) is not None
+                  else None)
+        plat_id = get_or_create_platform(
+            resolve_device_platform(
+                family, firmware=fw, manufacturer=mfr,
+                model=summary.get("model") or probe.get("model")),
+            manufacturer_id=mfr_id)
+        if plat_id is not None:
+            payload["platform"] = plat_id
     if summary.get("serial"):
         payload["serial"] = summary["serial"]
     try:
-        get_netbox().dcim.devices.update([payload])
+        api.dcim.devices.update([payload])
         return True
     except Exception as e:
         log("ERROR", f"  {family} summary update failed: {e}")

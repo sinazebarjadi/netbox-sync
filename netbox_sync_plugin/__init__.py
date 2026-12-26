@@ -14,6 +14,7 @@ class NetBoxSyncConfig(PluginConfig):
     min_version = "4.5.1"
     max_version = "4.5.1"
     queues = ["sync"]
+    template_extensions = "template_extensions.template_extensions"
     default_settings = {
         "schedule_enabled": False,
         "interval_minutes": 1440,
@@ -37,6 +38,8 @@ class NetBoxSyncConfig(PluginConfig):
             try:
                 from .services import SyncService
                 SyncService.get_state()
+                from .vuln_services import VulnerabilityService
+                VulnerabilityService.get_state()
             except (OperationalError, ProgrammingError):
                 # Apps can load before migrations; scheduling also initializes.
                 pass

@@ -1,4 +1,6 @@
 """Immutable revision saves, runtime selection and worker-confirmed activation."""
+import json
+
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import transaction
@@ -176,6 +178,60 @@ class ConfigurationService:
         environment, _ = to_environment(revision.payload, secrets)
         environment["_NETBOX_SYNC_MANAGED_KEYS"] = "\0" + "\0".join(SETTING_SPECS)
         secret_values = list(secrets.values())
+
+        from .catalog import CatalogService, family_ports, primary_port_name
+        collectors_snap = (revision.catalog_payload or {}).get("collectors") or []
+        vcenter_entries, vc_secrets = CatalogService.vcenter_runtime_entries(revision, store)
+        if getattr(run, "stage", "") == "vcenter" and getattr(run, "target_ip", ""):
+            target_host = str(run.target_ip).strip().lower()
+            filtered_vc = [item for item in vcenter_entries if str(item.get("host", "")).lower() == target_host]
+            if filtered_vc:
+                vcenter_entries = filtered_vc
+                environment["VCENTERS"] = ",".join(f"{item['name']}={item['host']}" for item in filtered_vc)
+                environment["VCENTER_USER"] = filtered_vc[0]["username"]
+                environment["VCENTER_PASS"] = filtered_vc[0]["password"]
+        if vcenter_entries:
+            environment["NETBOX_SYNC_VCENTERS_JSON"] = json.dumps(vcenter_entries, separators=(",", ":"))
+            secret_values.extend(vc_secrets)
+        collector_entries, col_secrets = CatalogService.collector_runtime_entries(revision, store)
+        if collector_entries:
+            environment["NETBOX_SYNC_COLLECTOR_PROFILES_JSON"] = json.dumps(
+                collector_entries, separators=(",", ":"))
+            secret_values.extend(col_secrets)
+
+        # Support targeted single-source runs in discovery stage and multi-credential CIDR profiles.
+        if (getattr(run, "stage", "") == "discovery"
+                and getattr(run, "target_family", "") in FAMILY_SPECS
+                and getattr(run, "target_ip", "")):
+            selected_col = next(
+                (item for item in collectors_snap
+                 if str(item.get("uuid")) == str(run.target_ip)
+                 and item.get("family") == run.target_family),
+                None,
+            )
+            if selected_col is not None:
+                for fam, specs in FAMILY_SPECS.items():
+                    environment[specs["range"].name] = (
+                        ",".join(selected_col.get("addresses") or [])
+                        if fam == selected_col["family"] else ""
+                    )
+                environment["VCENTER_SYNC_ENABLED"] = "false"
+                fam = selected_col["family"]
+                environment[primary_port_name(fam)] = str(selected_col.get("primary_port") or 443)
+                for pname, spec in family_ports(fam).items():
+                    if pname != primary_port_name(fam):
+                        val = (selected_col.get("additional_ports") or {}).get(pname, spec.default)
+                        environment[pname] = str(val)
+                ver_uuid = selected_col.get("credential_version_uuid")
+                if ver_uuid:
+                    ver = SyncCredentialVersion.objects.filter(uuid=ver_uuid).first()
+                    if ver is not None and ver.structured:
+                        parts = store.decrypt_parts(ver)
+                        for spec in FAMILY_SPECS[fam]["credentials"]:
+                            key = "password" if spec.name.endswith("_PASS") else "username"
+                            if parts.get(key):
+                                environment[spec.name] = parts[key]
+                                secret_values.append(parts[key])
 
         def redact(text):
             return sanitize_text(text, secrets=secret_values)

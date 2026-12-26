@@ -1,5 +1,6 @@
 """run_sync: the main reconciliation job — scan, ensure devices, collect and
 sync inventory, sync SAN interfaces, then mark unreachable devices offline."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 
 from netbox_sync.collectors.brocade import san_collect_inventory, sync_san_interfaces
@@ -18,15 +19,18 @@ from netbox_sync.collectors.cisco import (cisco_collect_inventory,
                                           build_host_mac_map,
                                           build_attachment_mac_map,
                                           _site_vlan_index,
+                                          _site_switch_group_ids,
                                           _mac_to_cisco,
                                           _cisco_mac_lookup,
                                           _norm_sw_name,
                                           _broadcast_components,
                                           _component_key,
+                                          _assign_component_keys,
                                           _sweep_stale_groups)
 from netbox_sync.collectors.fortigate import (fortigate_collect,
                                               sync_fortigate_interfaces,
                                               resolve_fortigate_vlans,
+                                              resolve_fortigate_port_vlans,
                                               _fortigate_iface_mac)
 from netbox_sync.collectors.fortiweb import fortiweb_collect
 from netbox_sync.collectors.ftd import ftd_collect
@@ -39,14 +43,11 @@ from netbox_sync.collectors.ruckus import (ruckus_collect, probe_ruckus,
                                            _ruckus_role_and_cluster,
                                            _parse_ha_map)
 from netbox_sync.collectors.unifi import unifi_collect
-from netbox_sync.config import (log, BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
-                                 CISCO_RANGES, FORTIGATE_RANGES, RUCKUS_RANGES,
-                                 RUCKUS_HA_MAP, HIKVISION_RANGES, UNIFI_RANGES,
-                                 DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
-                                 FMC_RANGES, POWER_SYNC_ENABLED,
+from netbox_sync.collectors.mikrotik import mikrotik_collect
+from netbox_sync.config import (log, RUCKUS_HA_MAP, POWER_SYNC_ENABLED,
                                  VCENTER_SYNC_ENABLED, HOST_CABLING_ENABLED,
                                  HOST_ETHERNET_ENABLED, HOST_ILO_ENABLED,
-                                 power_watts_for_model)
+                                 SCAN_WORKERS, power_watts_for_model)
 from netbox_sync.vcenter_sync import sync_vcenter_all
 from netbox_sync.collectors.vcenter import collect_host_adapters, collect_host_port_map
 from netbox_sync.host_cabling import (sync_host_cabling, sync_host_ethernet,
@@ -55,15 +56,23 @@ from netbox_sync.report import (classify_error, clear as clear_scan_report,
                                 get_reporter, print_summary, record_processing_failure)
 from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
                               ensure_prefix, ensure_host_ip,
-                              _containing_prefix, _prefix_masklen,
-                              sweep_stale_prefixes, sweep_stale_host_ips,
+                              PrefixLookup, _prefix_masklen,
+                              sweep_collected_prefixes, sweep_stale_host_ips,
                               sync_nat_ips, sweep_nat_ips,
                               sync_nat_services, sweep_nat_services,
-                              sync_parent_prefixes, sweep_stale_parents)
+                              sync_device_services,
+                              sync_appliance_management_services,
+                              sync_parent_prefixes, sweep_stale_parents,
+                              sync_rir_aggregates)
+from netbox_sync.vpn_sync import reset_vpn_caches, sync_vpn_tunnels
+from netbox_sync.fhrp_sync import reset_fhrp_caches, sync_fhrp_groups
+from netbox_sync.ops_tracking import record_device_ops, reset_ops_caches
 from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 ensure_storage_device, ensure_san_switch_device,
                                 ensure_cisco_device, ensure_fortigate_device,
                                 ensure_fortiweb_device, ensure_ftd_device,
+                                ensure_fmc_record,
+                                ensure_mikrotik_device,
                                 ensure_ruckus_device, ensure_ap_device,
                                 ensure_hikvision_device, ensure_camera_device,
                                 ensure_dahua_device, ensure_unv_device,
@@ -73,7 +82,7 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                 mark_server_offline, mark_storage_offline,
                                 mark_san_offline, mark_cisco_offline,
                                 mark_fortigate_offline, mark_fortiweb_offline,
-                                mark_ftd_offline, mark_ap_offline,
+                                mark_ftd_offline, mark_mikrotik_offline, mark_ap_offline,
                                 mark_ruckus_offline, mark_hikvision_offline,
                                 mark_dahua_offline, mark_unv_offline,
                                 mark_camera_offline, check_device_missing,
@@ -86,7 +95,9 @@ from netbox_sync.netbox import (get_netbox, ensure_server_device,
                                  sync_inventory,
                                  sync_device_power, sync_rack_power,
                                  get_or_create_manufacturer,
-                                 get_or_create_inventory_role)
+                                 get_or_create_inventory_role,
+                                 get_or_create_platform,
+                                 resolve_device_platform)
 from netbox_sync.scanner import scan_all
 from netbox_sync.utils import resolve_site, identity_mac
 from netbox_sync.netbox import get_netbox, ensure_device_interface
@@ -94,7 +105,7 @@ from netbox_sync import change_log
 
 
 def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
-                     group_vlan_seen, legacy_sites):
+                     group_vlan_seen, legacy_sites, *, fg_hosts=()):
     """Aggregate a UniFi console's WLANs console-globally (unique SSIDs,
     first site wins) and resolve VLAN bindings per site (first unique match
     wins; missing VLANs are created in the majority-AP site)."""
@@ -103,6 +114,7 @@ def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
     desc_site = {d: max(v, key=v.get)
                  for d, v in desc_site_votes.items()}
     site_id_by_name = {}
+    switch_gids_by_site = {}
     wlan_by_ssid = {}
     for sname, wlist in (data["wlans"] or {}).items():
         for w in wlist:
@@ -128,6 +140,17 @@ def sync_unifi_wlans(data, console_name, desc_site_votes, site_indexes,
                 site_index = _site_vlan_index(site_id)
                 site_indexes[site_id] = site_index
             matches = site_index.get(vid, [])
+            if len(matches) > 1:
+                if site_id not in switch_gids_by_site:
+                    try:
+                        switch_gids_by_site[site_id] = _site_switch_group_ids(
+                            site_id, exclude_hosts=fg_hosts)
+                    except Exception:
+                        switch_gids_by_site[site_id] = set()
+                sw_gids = switch_gids_by_site[site_id]
+                pref = [m for m in matches if m[0] in sw_gids]
+                if pref:
+                    matches = pref
             if len(matches) == 1:
                 entry["vlan_id"] = vid
                 vid_map[vid] = matches[0][1]
@@ -174,6 +197,47 @@ def _unique_nvr_name(raw_name, hostname, ip, family):
     return raw
 
 
+def _collect_parallel(probes, collect_fn, *, key_fn=lambda p: p["ip"],
+                      max_workers=None, retries=1, retry_delay=0):
+    """Collect hardware telemetry concurrently while preserving probe order."""
+    items = list(probes)
+    if not items:
+        return {}
+
+    def _run_one(item):
+        target = key_fn(item)
+        for attempt in range(1, retries + 1):
+            try:
+                return collect_fn(target), None
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if attempt < retries:
+                    if retry_delay:
+                        time.sleep(retry_delay)
+                    continue
+                return None, exc
+
+    if len(items) == 1:
+        return {0: _run_one(items[0])}
+
+    workers = max_workers or min(max(SCAN_WORKERS // 2, 4), 10)
+    workers = max(1, min(workers, len(items)))
+    results = {}
+    ex = ThreadPoolExecutor(max_workers=workers)
+    futures = {ex.submit(_run_one, p): idx for idx, p in enumerate(items)}
+    try:
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            results[idx] = fut.result()
+    except KeyboardInterrupt:
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        ex.shutdown(wait=True)
+    return results
+
+
 def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
                  switch_by_ip, api):
     """Process one NVR family end to end (Hikvision / Dahua / Uniview):
@@ -183,29 +247,17 @@ def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
     live_ips = set()
     reporter = get_reporter()
     reporter.start_family(f"{family}_nvrs", f"{family} NVRs")
-    for probe in probes:
+    nvr_collected = _collect_parallel(probes, collect_fn, retries=2, retry_delay=5)
+    for idx, probe in enumerate(probes):
         ip = probe["ip"]
         live_ips.add(ip)
         log("INFO", f"Processing {family} NVR {ip}  "
                     f"({probe.get('model')} / {probe.get('serial')})")
-        data = None
         nvr_name = _unique_nvr_name(None, probe.get("hostname"), ip, family)
-        for collect_attempt in (1, 2):
-            try:
-                data = collect_fn(ip)
-                break
-            except KeyboardInterrupt: raise
-            except Exception as e:
-                if collect_attempt == 1:
-                    # flaky WAN links: probe succeeded but collect timed out -
-                    # one retry before giving up on the NVR for this run
-                    log("WARN", f"  {family} collection failed for {ip} "
-                                f"({e}) - retrying in 5s")
-                    time.sleep(5)
-                else:
-                    log("ERROR", f"  {family} collection failed for {ip}: {e}")
-                    record_processing_failure(f"{family} NVR", ip,
-                                              classify_error(e))
+        data, collect_exc = nvr_collected[idx]
+        if collect_exc is not None:
+            log("ERROR", f"  {family} collection failed for {ip}: {collect_exc}")
+            record_processing_failure(f"{family} NVR", ip, classify_error(collect_exc))
         if data is None:
             # collection failed (restricted account, flaky link, ...), but the
             # probe succeeded — still ensure the NVR device itself so it shows
@@ -275,14 +327,15 @@ def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
                 if mac_map:
                     try:
                         cam_iface = ensure_camera_interface(
-                            cam_dev, bool(cam.get("online")))
+                            cam_dev, bool(cam.get("online")), mac=cam.get("mac"))
                     except Exception as e:
                         log("WARN", f"  camera {cam.get('name')} interface sync failed: {e}")
                 if cam.get("ip"):
                     try:
                         ensure_primary_ip(
                             cam_dev, cam["ip"], cam.get("name"),
-                            iface_name=CAMERA_IFACE_NAME if cam_iface else None)
+                            iface_name=CAMERA_IFACE_NAME if cam_iface else None,
+                            mac=cam.get("mac"))
                     except Exception as e:
                         log("WARN", f"  camera {cam.get('name')} primary IP failed: {e}")
                 if cam_iface and cam.get("mac") and mac_map:
@@ -351,8 +404,20 @@ def _live_device_ids(api, live_ips, cf_ip_field, cf_enabled_field):
     return ids
 
 
+def _ruckus_missing(fields, clusters, attempted, live):
+    vip = fields.get("wlc_vip")
+    units = clusters.get(vip, {}) if vip else {}
+    addresses = {vip or fields.get("wlc_ip"), units.get("primary"), units.get("secondary")}
+    addresses.discard(None)
+    addresses.discard("")
+    return bool(addresses) and addresses <= attempted and addresses.isdisjoint(live)
+
+
 def run_sync():
     change_log.start_run()
+    reset_vpn_caches()
+    reset_fhrp_caches()
+    reset_ops_caches()
     log("INFO", "=" * 60)
     log("INFO", "Unified sync started (servers + storage + SAN + Cisco switches)")
     log("INFO", "=" * 60)
@@ -371,6 +436,7 @@ def run_sync():
         record_processing_failure("bootstrap", "custom fields", classify_error(e))
 
     found = scan_all()
+    attempted = getattr(found, "attempted", {})
     for family, probes in found.items():
         reporter.start_family(family)
         reporter.record_device_outcome("discovered", family=family, count=len(probes))
@@ -388,7 +454,10 @@ def run_sync():
     def _all_live_ids():
         return live_server_dev_ids | live_storage_dev_ids
 
-    for probe in found["servers"]:
+    server_collected = _collect_parallel(
+        found["servers"], rf_collect_inventory, key_fn=lambda p: p["host"]
+    )
+    for idx, probe in enumerate(found["servers"]):
         ip = probe["ip"]
         host = probe["host"]
         log("INFO", f"Processing SERVER {ip}  ({probe.get('model')} / {probe.get('serial')})")
@@ -402,31 +471,38 @@ def run_sync():
         live_server_dev_ids.add(dev_id)
 
         try:
-            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
+            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"),
+                              mac=probe.get("ilo_mac"))
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
 
-        try:
-            data = rf_collect_inventory(host)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  inventory collection failed for {ip}: {e}")
-            record_processing_failure("servers", ip, classify_error(e))
+        data, exc = server_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  inventory collection failed for {ip}: {exc}")
+            record_processing_failure("servers", ip, classify_error(exc))
             continue
 
         s   = data["summary"]
         inv = data["inventory"]
 
         try:
+            plat_id = get_or_create_platform(
+                resolve_device_platform(
+                    "server", firmware=s.get("ilo_firmware"),
+                    manufacturer=probe.get("manufacturer") or "HPE",
+                    model=s.get("model") or probe.get("model")),
+                manufacturer_id=get_or_create_manufacturer(probe.get("manufacturer") or "HPE"))
             payload = {
                 "id": dev_id,
                 "status": "active",
+                **({"platform": plat_id} if plat_id is not None else {}),
                 "custom_fields": {
                     "bmc_ip":                 ip,
                     "redfish_enabled":        True,
                     "redfish_model":          s.get("model"),
                     "redfish_power_state":    s.get("power_state"),
                     "redfish_bios_version":   s.get("bios_version"),
+                    "redfish_ilo_firmware":   s.get("ilo_firmware"),
                     "redfish_cpu_model":      s.get("cpu_model"),
                     "redfish_cpu_sockets":    s.get("cpu_sockets"),
                     "redfish_cpu_cores":      s.get("cpu_cores"),
@@ -449,11 +525,17 @@ def run_sync():
         except Exception as e:
             log("ERROR", f"  inventory sync failed for {ip}: {e}")
             record_processing_failure("servers", ip, classify_error(e))
+        try:
+            sync_appliance_management_services(dev_id, "server", ip)
+            record_device_ops(dev_id, family="server")
+        except Exception as e:
+            log("WARN", f"  Server {ip} service/ops sync failed: {e}")
 
     reporter.finish_family("servers")
     # ── Process storage ──────────────────────────────────────────────────────
     reporter.start_family("storage", "Storage")
-    for probe in found["storage"]:
+    storage_collected = _collect_parallel(found["storage"], storage_collect_inventory)
+    for idx, probe in enumerate(found["storage"]):
         ip = probe["ip"]
         log("INFO", f"Processing STORAGE {ip}  ({probe.get('model')} / {probe.get('serial')})")
 
@@ -466,16 +548,19 @@ def run_sync():
         live_storage_dev_ids.add(dev_id)
 
         try:
-            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
+            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"),
+                              mac=probe.get("ilo_mac"))
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
-
         try:
-            data = storage_collect_inventory(ip)
-        except KeyboardInterrupt: raise
+            sync_appliance_management_services(dev_id, "storage", ip)
         except Exception as e:
-            log("ERROR", f"  inventory collection failed for {ip}: {e}")
-            record_processing_failure("storage", ip, classify_error(e))
+            log("WARN", f"  Storage {ip} service sync failed: {e}")
+
+        data, exc = storage_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  inventory collection failed for {ip}: {exc}")
+            record_processing_failure("storage", ip, classify_error(exc))
             continue
 
         summary = data["summary"]
@@ -512,7 +597,8 @@ def run_sync():
     # ── Process SAN switches ──────────────────────────────────────────────────
     reporter.start_family("san_switches", "SAN switches")
     live_san_ips = {h["ip"] for h in found["san_switches"]}
-    for probe in found["san_switches"]:
+    san_collected = _collect_parallel(found["san_switches"], san_collect_inventory)
+    for idx, probe in enumerate(found["san_switches"]):
         ip = probe["ip"]
         log("INFO", f"Processing SAN SWITCH {ip}  ({probe.get('model')} / wwn={probe.get('wwn')})")
 
@@ -524,15 +610,18 @@ def run_sync():
             continue
 
         try:
-            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"))
+            ensure_primary_ip(dev_id, probe["ip"], probe.get("hostname"),
+                              mac=probe.get("ilo_mac"))
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
-
         try:
-            data = san_collect_inventory(ip)
-        except KeyboardInterrupt: raise
+            sync_appliance_management_services(dev_id, "san", ip)
         except Exception as e:
-            log("ERROR", f"  SAN inventory collection failed for {ip}: {e}")
+            log("WARN", f"  SAN {ip} service sync failed: {e}")
+
+        data, exc = san_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  SAN inventory collection failed for {ip}: {exc}")
             record_processing_failure("san_switches", ip, classify_error(e))
             continue
 
@@ -581,23 +670,24 @@ def run_sync():
     group_vlan_seen = {}
     switch_group_ips = {}
     site_indexes = {}
+    containing_prefix = PrefixLookup()
     site_prefix_seen = {}
+    prefix_owners = {}
     legacy_sites = set()
 
     # Pass 1: collect everything, then ensure devices — broadcast domains are
     # derived from the CDP topology (needs every switch's data first), and the
     # stack membership comes from the collection (show switch / show inventory).
     collected = []
-    for probe in found["cisco_switches"]:
+    cisco_collected = _collect_parallel(found["cisco_switches"], cisco_collect_inventory)
+    for idx, probe in enumerate(found["cisco_switches"]):
         ip = probe["ip"]
         log("INFO", f"Processing CISCO {ip}  ({probe.get('model')} / {probe.get('serial')})")
 
-        try:
-            data = cisco_collect_inventory(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  Cisco inventory collection failed for {ip}: {e}")
-            record_processing_failure("cisco_switches", ip, classify_error(e))
+        data, exc = cisco_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  Cisco inventory collection failed for {ip}: {exc}")
+            record_processing_failure("cisco_switches", ip, classify_error(exc))
             continue
 
         try:
@@ -630,13 +720,12 @@ def run_sync():
             if b and b in name_to_ip \
                     and site_of_ip.get(a_ip) == site_of_ip.get(name_to_ip[b]):
                 edges.append((a, b))
-    key_by_name = {}
-    for members in _broadcast_components(set(norm_of_ip.values()), edges):
-        vtp_by_name = {norm_of_ip[p["ip"]]: (d["vtp"].get("domain") or "")
-                       for p, _, d in collected if norm_of_ip[p["ip"]] in members}
-        key = _component_key(members, vtp_by_name)
-        for m in members:
-            key_by_name[m] = key
+    components = _broadcast_components(set(norm_of_ip.values()), edges)
+    vtp_by_name = {norm_of_ip[p["ip"]]: (d["vtp"].get("domain") or "")
+                   for p, _, d in collected if norm_of_ip.get(p["ip"])}
+    site_by_name = {norm_of_ip[p["ip"]]: site_of_ip.get(p["ip"])
+                    for p, _, _ in collected if norm_of_ip.get(p["ip"])}
+    key_by_name = _assign_component_keys(components, vtp_by_name, site_by_name)
     if key_by_name:
         log("INFO", f"  Broadcast domains from CDP topology: "
                     f"{sorted(set(key_by_name.values()))}")
@@ -654,9 +743,18 @@ def run_sync():
         inv = data["inventory"]
 
         try:
+            fw_str = summary.get("firmware") or probe.get("firmware")
+            mod_str = summary.get("model") or probe.get("model")
+            plat_id = get_or_create_platform(
+                resolve_device_platform(
+                    "cisco", firmware=fw_str,
+                    manufacturer=probe.get("manufacturer") or "Cisco",
+                    model=mod_str),
+                manufacturer_id=get_or_create_manufacturer(probe.get("manufacturer") or "Cisco"))
             payload = {
                 "id": dev_id,
                 "status": "active",
+                **({"platform": plat_id} if plat_id is not None else {}),
                 "custom_fields": {
                     "cisco_ip":         ip,
                     "cisco_enabled":    True,
@@ -720,7 +818,7 @@ def run_sync():
         seen_host_ips = set()
         try:
             for iface_name, addr in ip_brief.items():
-                pfx_rec = _containing_prefix(addr)
+                pfx_rec = containing_prefix(addr)
                 if not pfx_rec:
                     log("DEBUG", f"  SVI {iface_name} {addr}: no containing prefix — skipped")
                     continue
@@ -743,6 +841,25 @@ def run_sync():
         except Exception as e:
             log("ERROR", f"  host IP sweep failed for {ip}: {e}")
             record_processing_failure("cisco_switches", ip, classify_error(e))
+
+        if data.get("fhrp_groups"):
+            try:
+                fhrp_res = sync_fhrp_groups([
+                    dict(g, assignments=[dict(a, device_id=dev_id) for a in g.get("assignments", [])])
+                    for g in data["fhrp_groups"]
+                ])
+                log("INFO", f"  [OK] Cisco {ip} — {fhrp_res['groups']} FHRP groups synced")
+            except Exception as e:
+                log("WARN", f"  Cisco FHRP sync failed for {ip}: {e}")
+        try:
+            sync_appliance_management_services(dev_id, "cisco", ip)
+            record_device_ops(
+                dev_id, family="cisco",
+                stacked=len(data.get("stack") or []) > 1,
+                config_payload=data.get("config_payload"),
+            )
+        except Exception as e:
+            log("WARN", f"  Cisco {ip} service/ops sync failed: {e}")
 
         try:
             sync_inventory(dev_id, inv)
@@ -786,16 +903,15 @@ def run_sync():
     reporter.start_family("fortigates", "FortiGates")
     live_fortigate_ips = {h["ip"] for h in found["fortigates"]}
     nat_seen = set()
-    for probe in found["fortigates"]:
+    fortigate_collected = _collect_parallel(found["fortigates"], fortigate_collect)
+    for idx, probe in enumerate(found["fortigates"]):
         ip = probe["ip"]
         log("INFO", f"Processing FORTIGATE {ip}  ({probe.get('model')} / {probe.get('serial')})")
 
-        try:
-            data = fortigate_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  FortiGate inventory collection failed for {ip}: {e}")
-            record_processing_failure("fortigates", ip, classify_error(e))
+        data, exc = fortigate_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  FortiGate inventory collection failed for {ip}: {exc}")
+            record_processing_failure("fortigates", ip, classify_error(exc))
             continue
 
         ha = data.get("ha") or {}
@@ -841,20 +957,21 @@ def run_sync():
         except Exception:
             site_id = None
 
+        iface_vid_map = {}
         vid_map = {}
         if site_id:
+            legacy_sites.add(site_id)
             try:
                 site_index = site_indexes.get(site_id)
                 if site_index is None:
                     site_index = _site_vlan_index(site_id)
                     site_indexes[site_id] = site_index
 
-                def _get_mac(vid):
-                    name = next((v["name"] for v in vlans if v["vid"] == vid),
-                                None)
-                    if not name: return None
+                def _get_mac(iface_name):
+                    if not iface_name:
+                        return None
                     try:
-                        return _fortigate_iface_mac(ip, name)
+                        return _fortigate_iface_mac(ip, iface_name)
                     except Exception:
                         return None
 
@@ -871,24 +988,57 @@ def run_sync():
                                 continue
                     return None
 
-                vid_map, missing = resolve_fortigate_vlans(
-                    site_index, vlans, _get_mac, _mac_lookup)
+                fg_host = (summary.get("hostname") or probe.get("hostname") or ip).strip()
+                fg_hosts_seen = {
+                    (p.get("hostname") or p.get("ip") or "").strip()
+                    for p in found.get("fortigates", ())
+                } | {fg_host}
+                secondary_gids = _site_switch_group_ids(site_id, exclude_hosts=fg_hosts_seen)
+                iface_vid_map, missing = resolve_fortigate_port_vlans(
+                    site_index, vlans, _get_mac, _mac_lookup,
+                    preferred_group_ids=set(switch_group_ips.keys()) or None,
+                    secondary_group_ids=secondary_gids or None)
                 if missing:
-                    group_id = ensure_vlan_group(site_id, probe.get("hostname") or ip)
-                    created = sync_cisco_vlans(group_id, probe.get("hostname") or "", missing)
-                    vid_map.update(created)
-                    group_vlan_seen.setdefault(group_id, set()).update(created.keys())
-                    legacy_sites.add(site_id)
-                    log("INFO", f"  [OK] FortiGate {ip} — {len(vid_map) - len(created)} VLANs reused, {len(created)} created")
+                    fg_host = probe.get("hostname") or ip
+                    parent_by_name = {
+                        p["name"]: p.get("parent") or ""
+                        for p in ports if p.get("type") == "vlan"
+                    }
+                    buckets = {}
+                    for v in missing:
+                        vid = v["vid"]
+                        if vid not in buckets.get(fg_host, {}):
+                            gkey = fg_host
+                        else:
+                            vname = v.get("name") or ""
+                            parent_tag = (v.get("parent") or parent_by_name.get(vname) or vname or "extra").strip()
+                            gkey = f"{fg_host}:{parent_tag}"
+                            if vid in buckets.get(gkey, {}):
+                                gkey = f"{fg_host}:{vname or vid}"
+                        buckets.setdefault(gkey, {})[vid] = v
+                    created_count = 0
+                    for gkey, vid_dict in buckets.items():
+                        grp_vlans = list(vid_dict.values())
+                        group_id = ensure_vlan_group(site_id, gkey)
+                        created = sync_cisco_vlans(group_id, probe.get("hostname") or "", grp_vlans)
+                        for gv in grp_vlans:
+                            if gv["vid"] in created:
+                                iface_vid_map[gv["name"]] = created[gv["vid"]]
+                        created_count += len(created)
+                        group_vlan_seen.setdefault(group_id, set()).update(created.keys())
+                    log("INFO", f"  [OK] FortiGate {ip} — {len(iface_vid_map) - created_count} VLANs reused, {created_count} created")
                 else:
-                    log("INFO", f"  [OK] FortiGate {ip} — all {len(vid_map)} VLANs reused from switches")
+                    log("INFO", f"  [OK] FortiGate {ip} — all {len(iface_vid_map)} VLANs reused from switches")
+                for v in vlans:
+                    if v.get("name") in iface_vid_map and v["vid"] not in vid_map:
+                        vid_map[v["vid"]] = iface_vid_map[v["name"]]
             except Exception as e:
                 log("WARN", f"  FortiGate VLAN resolution failed for {ip}: {e}")
         else:
             log("WARN", f"  no site on device for {ip} — skipping VLAN sync")
 
         try:
-            sync_fortigate_interfaces(dev_id, ports, vid_map)
+            sync_fortigate_interfaces(dev_id, ports, vid_map, port_vid_map=iface_vid_map)
             log("INFO", f"  [OK] FortiGate {ip} — {len(ports)} interfaces synced")
         except Exception as e:
             log("ERROR", f"  FortiGate interface sync failed for {ip}: {e}")
@@ -898,14 +1048,19 @@ def run_sync():
         if site_id:
             seen_pfx = site_prefix_seen.setdefault(site_id, set())
             hostname = probe.get("hostname") or ip
+            observed = set()
             try:
                 for p in ports:
                     pfx = _prefix_from_ip(p.get("ip"))
                     if not pfx:
                         continue
-                    ensure_prefix(pfx, site_id, vid_map.get(p.get("vlanid")),
+                    target_vlan = iface_vid_map.get(p["name"]) or vid_map.get(p.get("vlanid"))
+                    ensure_prefix(pfx, site_id, target_vlan,
                                   hostname, p["name"])
-                    seen_pfx.add(pfx)
+                    observed.add(pfx)
+                seen_pfx.update(observed)
+                if observed and data.get("prefix_inventory_complete"):
+                    prefix_owners.setdefault(site_id, set()).add(hostname)
                 log("INFO", f"  [OK] FortiGate {ip} — {len(seen_pfx)} prefixes synced")
             except Exception as e:
                 log("WARN", f"  IPAM prefix sync failed for {ip}: {e}")
@@ -969,6 +1124,32 @@ def run_sync():
             log("ERROR", f"  NAT IPAM sync failed for {ip}: {e}")
             record_processing_failure("fortigates", ip, classify_error(e))
 
+        if _is_primary_probe and data.get("tunnels"):
+            try:
+                vpn_res = sync_vpn_tunnels(data["tunnels"], default_device_id=dev_id)
+                log("INFO", f"  [OK] FortiGate {ip} — {vpn_res['tunnels']} VPN tunnels synced "
+                            f"({vpn_res['terminations']} terminations)")
+            except Exception as e:
+                log("WARN", f"  FortiGate VPN tunnel sync failed for {ip}: {e}")
+
+        if _is_primary_probe and data.get("fhrp_groups"):
+            try:
+                fhrp_res = sync_fhrp_groups(data["fhrp_groups"])
+                log("INFO", f"  [OK] FortiGate {ip} — {fhrp_res['groups']} FHRP groups synced "
+                            f"({fhrp_res['assignments']} assignments)")
+            except Exception as e:
+                log("WARN", f"  FortiGate FHRP sync failed for {ip}: {e}")
+        try:
+            sync_appliance_management_services(dev_id, "fortigate", ip)
+            if _is_primary_probe:
+                record_device_ops(
+                    dev_id, family="fortigate",
+                    ha_clustered=bool(ha.get("clustered")),
+                    config_payload=data.get("config_payload"),
+                )
+        except Exception as e:
+            log("WARN", f"  FortiGate {ip} service/ops sync failed: {e}")
+
         try:
             sync_cdp_cables(dev_id, neighbors, protocol="lldp")
             log("INFO", f"  [OK] FortiGate {ip} — {len(neighbors)} neighbors processed")
@@ -989,15 +1170,14 @@ def run_sync():
     # Device-level inventory only (identity/model/firmware/mode/HA/ports).
     # Serial is the identity; a factory box may have no hostname -> fallback.
     live_fortiweb_ips = {h["ip"] for h in found["fortiwebs"]}
-    for probe in found["fortiwebs"]:
+    fortiweb_collected = _collect_parallel(found["fortiwebs"], fortiweb_collect)
+    for idx, probe in enumerate(found["fortiwebs"]):
         ip = probe["ip"]
         log("INFO", f"Processing FORTIWEB {ip}  ({probe.get('model')} / {probe.get('serial')})")
-        try:
-            data = fortiweb_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  FortiWeb collection failed for {ip}: {e}")
-            record_processing_failure("fortiwebs", ip, classify_error(e))
+        data, exc = fortiweb_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  FortiWeb collection failed for {ip}: {exc}")
+            record_processing_failure("fortiwebs", ip, classify_error(exc))
             continue
 
         summary = data["summary"]
@@ -1029,6 +1209,37 @@ def run_sync():
                 ensure_primary_ip(dev_id, ip, eff_probe.get("hostname"))
             except Exception as e:
                 log("WARN", f"  FortiWeb primary IPv4 sync failed for {ip}: {e}")
+        elif len(ha_members) >= 2:
+            try:
+                sync_fhrp_groups([{
+                    "name": f"HA: FortiWeb {data.get('ha_group') or eff_probe.get('hostname') or ip}",
+                    "protocol": "other",
+                    "group_id": 0,
+                    "description": f"FortiWeb HA ({summary.get('ha_status') or 'clustered'}) VIP {ip}",
+                    "vips": [ip],
+                    "assignments": [
+                        {
+                            "serial": m.get("serial"),
+                            "device_name": m.get("hostname"),
+                            "priority": 200 if m.get("role") == "primary" else 100,
+                        }
+                        for m in ha_members
+                    ],
+                    "prune_missing": True,
+                }])
+            except Exception as e:
+                log("WARN", f"  FortiWeb FHRP HA sync failed for {ip}: {e}")
+        if dev_id:
+            try:
+                sync_appliance_management_services(
+                    dev_id, "fortiweb", ip, extra_services=data.get("services"))
+                record_device_ops(
+                    dev_id, family="fortiweb",
+                    ha_clustered=len(ha_members) >= 2,
+                    config_payload={"summary": summary, "services": data.get("services"), "ports": data.get("interfaces")},
+                )
+            except Exception as e:
+                log("WARN", f"  FortiWeb {ip} service/ops sync failed: {e}")
         n = len(ha_members) if len(ha_members) >= 2 else 1
         log("INFO", f"  [OK] FortiWeb {ip} — {summary.get('model')} "
                     f"({summary.get('op_mode')}, HA {summary.get('ha_status')}"
@@ -1040,47 +1251,94 @@ def run_sync():
     # Each found entry is an FMC appliance; its managed FTDs are the targets.
     # Each FTD is its own device with its own distinct mgmt IP (no shared-IP).
     live_ftd_ips = set()
-    for probe in found["ftds"]:
+    enumerated_fmcs = set()
+    ftd_collected = _collect_parallel(found["ftds"], ftd_collect)
+    for idx, probe in enumerate(found["ftds"]):
         fmc_ip = probe["ip"]
         log("INFO", f"Processing FMC {fmc_ip}  (FTD enumeration)")
-        try:
-            data = ftd_collect(fmc_ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  FTD collection failed for FMC {fmc_ip}: {e}")
-            record_processing_failure("ftds", fmc_ip, classify_error(e))
+        data, exc = ftd_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  FTD collection failed for FMC {fmc_ip}: {exc}")
+            record_processing_failure("ftds", fmc_ip, classify_error(exc))
             continue
 
+        try:
+            ensure_fmc_record(fmc_ip, data.get("fmc"))
+        except Exception as e:
+            log("WARN", f"  FMC {fmc_ip} version update failed: {e}")
+
+        live_ftd_ips.update(ftd["mgmt_ip"] for ftd in data["ftds"] if ftd.get("mgmt_ip"))
+        if (data.get("inventory_complete") and data["ftds"]
+                and all(ftd.get("mgmt_ip") for ftd in data["ftds"])):
+            enumerated_fmcs.add(fmc_ip)
         for ftd in data["ftds"]:
             mgmt_ip = ftd.get("mgmt_ip")
             try:
                 dev_id = ensure_ftd_device(ftd, fmc_ip=fmc_ip)
                 if mgmt_ip:
-                    live_ftd_ips.add(mgmt_ip)
                     try:
                         ensure_primary_ip(dev_id, mgmt_ip, ftd.get("name"))
+                        sync_appliance_management_services(dev_id, "ftd", mgmt_ip)
+                        record_device_ops(dev_id, family="ftd", config_payload=ftd)
                     except Exception as e:
                         log("WARN", f"  FTD {ftd.get('name')} primary IP failed: {e}")
             except Exception as e:
                 log("ERROR", f"  FTD sync failed for {ftd.get('name')}: {e}")
                 record_processing_failure("ftds", ftd.get('name'), classify_error(e))
         log("INFO", f"  [OK] FMC {fmc_ip} — {len(data['ftds'])} FTDs synced")
+        if data.get("tunnels"):
+            try:
+                vpn_res = sync_vpn_tunnels(data["tunnels"])
+                log("INFO", f"  [OK] FMC {fmc_ip} — {vpn_res['tunnels']} VPN tunnels synced")
+            except Exception as e:
+                log("WARN", f"  FMC {fmc_ip} VPN tunnel sync failed: {e}")
 
     reporter.finish_family("ftds")
+    # ── Process MikroTik RouterOS ──────────────────────────────────────────
+    live_mikrotik_ips = set()
+    mt_found = found.get("mikrotiks") or []
+    if mt_found:
+        reporter.start_family("mikrotiks", "MikroTik RouterOS")
+        mt_collected = _collect_parallel(mt_found, mikrotik_collect)
+        for idx, probe in enumerate(mt_found):
+            ip = probe["ip"]
+            try:
+                data, exc = mt_collected[idx]
+                if exc is not None:
+                    raise exc
+                eff_probe = data.get("summary") or probe
+                dev_id = ensure_mikrotik_device(eff_probe)
+                if dev_id:
+                    live_mikrotik_ips.add(ip)
+                    ensure_primary_ip(dev_id, ip, eff_probe.get("hostname"))
+                    try:
+                        sync_appliance_management_services(dev_id, "mikrotik", ip)
+                        record_device_ops(dev_id, family="mikrotik", config_payload=data.get("config_payload"))
+                    except Exception as e:
+                        log("WARN", f"  MikroTik {ip} service/ops sync failed: {e}")
+                    if data.get("tunnels"):
+                        try:
+                            vpn_res = sync_vpn_tunnels(data["tunnels"], default_device_id=dev_id)
+                            log("INFO", f"  [OK] MikroTik {ip} — {vpn_res['tunnels']} VPN tunnels synced")
+                        except Exception as e:
+                            log("WARN", f"  MikroTik {ip} VPN tunnel sync failed: {e}")
+            except Exception as e:
+                log("ERROR", f"  MikroTik collection failed for {ip}: {e}")
+                record_processing_failure("mikrotiks", ip, classify_error(e))
+        reporter.finish_family("mikrotiks")
     # ── Process Ruckus ZoneDirectors ──────────────────────────────────────────
     reporter.start_family("ruckus", "Ruckus")
     live_ruckus_ips = {h["ip"] for h in found["ruckus"]}
     ruckus_ha_map = _parse_ha_map(RUCKUS_HA_MAP)
-    for probe in found["ruckus"]:
+    ruckus_collected = _collect_parallel(found["ruckus"], ruckus_collect)
+    for idx, probe in enumerate(found["ruckus"]):
         ip = probe["ip"]
         log("INFO", f"Processing RUCKUS {ip}  ({probe.get('model')} / {probe.get('serial')})")
         role, vip = _ruckus_role_and_cluster(ip, ruckus_ha_map)
-        try:
-            data = ruckus_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  Ruckus collection failed for {ip}: {e}")
-            record_processing_failure("ruckus", ip, classify_error(e))
+        data, exc = ruckus_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  Ruckus collection failed for {ip}: {exc}")
+            record_processing_failure("ruckus", ip, classify_error(exc))
             continue
 
         # cluster identity comes only from vip/primary probes
@@ -1115,14 +1373,39 @@ def run_sync():
         except Exception as e:
             log("WARN", f"  primary IPv4 sync failed for {ip}: {e}")
 
+        if vip and role in ("primary", "secondary"):
+            try:
+                sync_fhrp_groups([{
+                    "name": f"HA: Ruckus {vip}",
+                    "protocol": "other",
+                    "group_id": 0,
+                    "description": f"Ruckus SmartRedundancy VIP {vip}",
+                    "vips": [vip],
+                    "assignments": [{
+                        "device_id": dev_id,
+                        "priority": 200 if role == "primary" else 100,
+                    }],
+                }])
+            except Exception as e:
+                log("WARN", f"  Ruckus FHRP HA sync failed for {ip}: {e}")
+        try:
+            sync_appliance_management_services(dev_id, "ruckus", vip or ip)
+            record_device_ops(dev_id, family="ruckus", ha_clustered=bool(vip and role in ("primary", "secondary")))
+        except Exception as e:
+            log("WARN", f"  Ruckus {ip} service/ops sync failed: {e}")
+
         seen_macs = set()
+        wlc_fw = data["summary"].get("version") or probe.get("firmware")
         for ap in data["aps"]:
             try:
+                if not ap.get("firmware") and wlc_fw:
+                    ap = dict(ap, firmware=wlc_fw)
                 ap_dev = ensure_ap_device(ap, wlc_name)
                 seen_macs.add(ap["mac"])
                 if ap.get("ip"):
                     try:
-                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"))
+                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"),
+                                          mac=ap.get("mac"))
                     except Exception as e:
                         log("WARN", f"  AP {ap.get('name')} primary IP failed: {e}")
             except Exception as e:
@@ -1151,11 +1434,21 @@ def run_sync():
                     site_indexes[site_id] = site_index
                 vid_map = {}
                 missing = []
+                try:
+                    fg_exclude = {(p.get("hostname") or p.get("ip") or "").strip()
+                                  for p in found.get("fortigates", ())}
+                    sw_gids = _site_switch_group_ids(site_id, exclude_hosts=fg_exclude)
+                except Exception:
+                    sw_gids = set()
                 for w in data["wlans"]:
                     vid = w.get("vlan_id")
                     if not vid:
                         continue
                     matches = site_index.get(vid, [])
+                    if len(matches) > 1 and sw_gids:
+                        pref = [m for m in matches if m[0] in sw_gids]
+                        if pref:
+                            matches = pref
                     if len(matches) == 1:
                         vid_map[vid] = matches[0][1]
                     else:
@@ -1180,23 +1473,15 @@ def run_sync():
 
     # ZD offline: a cluster is offline only when the VIP AND all its units
     # are unreachable; standalone ZDs go offline when their IP is missing.
-    if RUCKUS_RANGES:
+    if attempted.get("ruckus"):
         try:
             for dev in list(api.dcim.devices.filter(cf_wlc_enabled=True)):
-                cf = dev.custom_fields or {}
-                vip = cf.get("wlc_vip")
-                if vip:
-                    units = ruckus_ha_map.get(vip, {})
-                    live = vip in live_ruckus_ips \
-                        or units.get("primary") in live_ruckus_ips \
-                        or units.get("secondary") in live_ruckus_ips
-                    if not live:
-                        mark_ruckus_offline(dev.id, dev.name)
-                elif cf.get("wlc_ip") and cf["wlc_ip"] not in live_ruckus_ips:
+                if _ruckus_missing(dev.custom_fields or {}, ruckus_ha_map,
+                                   attempted["ruckus"], live_ruckus_ips):
                     mark_ruckus_offline(dev.id, dev.name)
         except Exception as e:
             log("ERROR", f"  Ruckus offline sweep failed: {e}")
-            record_processing_failure("ruckus", ip, classify_error(e))
+            record_processing_failure("ruckus", "offline sweep", classify_error(e))
 
     reporter.finish_family("ruckus")
     # ── Process UniFi OS consoles ────────────────────────────────────────────
@@ -1206,15 +1491,14 @@ def run_sync():
     # WLANs are aggregated console-globally (unique SSIDs, first site wins);
     # VLAN bindings are resolved per site, first unique match wins.
     live_unifi_ips = {h["ip"] for h in found["unifi"]}
-    for probe in found["unifi"]:
+    unifi_collected = _collect_parallel(found["unifi"], unifi_collect)
+    for idx, probe in enumerate(found["unifi"]):
         ip = probe["ip"]
         log("INFO", f"Processing UNIFI {ip}  ({probe.get('model')} / {probe.get('serial')})")
-        try:
-            data = unifi_collect(ip)
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            log("ERROR", f"  UniFi collection failed for {ip}: {e}")
-            record_processing_failure("unifi", ip, classify_error(e))
+        data, exc = unifi_collected[idx]
+        if exc is not None:
+            log("ERROR", f"  UniFi collection failed for {ip}: {exc}")
+            record_processing_failure("unifi", ip, classify_error(exc))
             continue
 
         try:
@@ -1257,7 +1541,8 @@ def run_sync():
                 votes[site_name] = votes.get(site_name, 0) + 1
                 if ap.get("ip"):
                     try:
-                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"))
+                        ensure_primary_ip(ap_dev, ap["ip"], ap.get("name"),
+                                          mac=ap.get("mac"))
                     except Exception as e:
                         log("WARN", f"  AP {ap.get('name')} primary IP failed: {e}")
             except Exception as e:
@@ -1274,8 +1559,11 @@ def run_sync():
             record_processing_failure("unifi", ip, classify_error(e))
 
         try:
+            fg_exclude = {(p.get("hostname") or p.get("ip") or "").strip()
+                          for p in found.get("fortigates", ())}
             sync_unifi_wlans(data, console_name, desc_site_votes,
-                             site_indexes, group_vlan_seen, legacy_sites)
+                             site_indexes, group_vlan_seen, legacy_sites,
+                             fg_hosts=fg_exclude)
         except Exception as e:
             log("ERROR", f"  UniFi WLAN sync failed for {ip}: {e}")
             record_processing_failure("unifi", ip, classify_error(e))
@@ -1296,28 +1584,28 @@ def run_sync():
                                 ensure_unv_device, "UNV",
                                 mac_map, switch_by_ip, api)
 
-    # ── IPAM parent prefixes from SITE_IP_MAP (containers for discovered ones)
+    # A VLAN observation does not authorize prefix deletion. Only a
+    # complete firewall snapshot can retire its own marked prefixes.
     try:
-        parent_seen = sync_parent_prefixes()
-        for site_id, pfxs in parent_seen.items():
-            site_prefix_seen.setdefault(site_id, set()).update(pfxs)
-        if parent_seen:
-            log("INFO", f"  IPAM parent prefixes synced for {len(parent_seen)} site(s)")
+        parents = sync_parent_prefixes()
     except Exception as e:
-        log("WARN", f"  parent prefix sync failed: {e}")
-
-    # ── Sweep stale marker-owned VLANs per group + legacy site VLANs ─────────
-    # Prefixes first: marked stale prefixes may reference stale VLANs, and
-    # NetBox blocks VLAN deletion while a prefix depends on it (409).
-    for site_id in legacy_sites:
+        log("WARN", f"  parent prefix sync failed, skipping prefix cleanup: {e}")
+    else:
         try:
-            sweep_stale_prefixes(site_id, site_prefix_seen.get(site_id, set()))
+            for site_id, prefixes in parents.items():
+                site_prefix_seen.setdefault(site_id, set()).update(prefixes)
+            sweep_collected_prefixes(site_prefix_seen, prefix_owners)
+            if parents:
+                sweep_stale_parents()
         except Exception as e:
-            log("ERROR", f"  prefix sweep failed for site {site_id}: {e}")
+            log("ERROR", f"  prefix sweep failed: {e}")
+    # Prefixes must be reconciled before VLANs that they reference.
     try:
-        sweep_stale_parents()
+        agg_res = sync_rir_aggregates()
+        log("INFO", f"  IPAM RIR/Aggregates synced: {agg_res['rirs']} RIRs, "
+                    f"{agg_res['aggregates']} aggregates")
     except Exception as e:
-        log("ERROR", f"  parent prefix sweep failed: {e}")
+        log("WARN", f"  IPAM RIR/Aggregate sync failed: {e}")
     for group_id, seen in group_vlan_seen.items():
         try:
             sweep_stale_vlans(group_id, seen)
@@ -1347,35 +1635,36 @@ def run_sync():
     except Exception as e:
         log("ERROR", f"  attachment cabling failed: {e}")
 
-    _offline_sweep(api, bool(BMC_RANGES), "cf_redfish_enabled", "bmc_ip",
+    _offline_sweep(api, attempted.get("servers"), "cf_redfish_enabled", "bmc_ip",
                    live_server_ips, mark_server_offline, "servers (Redfish)")
-    _offline_sweep(api, bool(STORAGE_RANGES), "cf_storage_enabled", "storage_ip",
+    _offline_sweep(api, attempted.get("storage"), "cf_storage_enabled", "storage_ip",
                    live_storage_ips, mark_storage_offline, "storage")
-    _offline_sweep(api, bool(SAN_RANGES), "cf_san_switch_enabled", "san_switch_ip",
+    _offline_sweep(api, attempted.get("san_switches"), "cf_san_switch_enabled", "san_switch_ip",
                    live_san_ips, mark_san_offline, "SAN switches")
-    _offline_sweep(api, bool(CISCO_RANGES), "cf_cisco_enabled", "cisco_ip",
+    _offline_sweep(api, attempted.get("cisco_switches"), "cf_cisco_enabled", "cisco_ip",
                    live_cisco_ips, mark_cisco_offline, "Cisco switches")
-    _offline_sweep(api, bool(FORTIGATE_RANGES), "cf_fortigate_enabled", "fortigate_ip",
+    _offline_sweep(api, attempted.get("fortigates"), "cf_fortigate_enabled", "fortigate_ip",
                    live_fortigate_ips, mark_fortigate_offline, "FortiGates")
-    _offline_sweep(api, bool(FORTIWEB_RANGES), "cf_fortiweb_enabled", "fortiweb_ip",
+    _offline_sweep(api, attempted.get("fortiwebs"), "cf_fortiweb_enabled", "fortiweb_ip",
                    live_fortiweb_ips, mark_fortiweb_offline, "FortiWeb WAFs")
-    _offline_sweep(api, bool(FMC_RANGES), "cf_ftd_enabled", "ftd_ip",
+    _offline_sweep(api, enumerated_fmcs, "cf_ftd_enabled", "ftd_ip",
                    live_ftd_ips, mark_ftd_offline, "Cisco FTDs")
-    _offline_sweep(api, bool(HIKVISION_RANGES), "cf_nvr_enabled", "nvr_ip",
+    _offline_sweep(api, attempted.get("hikvision_nvrs"), "cf_nvr_enabled", "nvr_ip",
                    live_hikvision_ips, mark_hikvision_offline, "Hikvision NVRs",
                    mfr="Hikvision")
-    _offline_sweep(api, bool(DAHUA_RANGES), "cf_nvr_enabled", "nvr_ip",
+    _offline_sweep(api, attempted.get("dahua_nvrs"), "cf_nvr_enabled", "nvr_ip",
                    live_dahua_ips, mark_dahua_offline, "Dahua NVRs",
                    mfr="Dahua")
-    _offline_sweep(api, bool(UNV_RANGES), "cf_nvr_enabled", "nvr_ip",
+    _offline_sweep(api, attempted.get("unv_nvrs"), "cf_nvr_enabled", "nvr_ip",
                    live_unv_ips, mark_unv_offline, "Uniview NVRs",
                    mfr="Uniview")
-    _offline_sweep(api, bool(UNIFI_RANGES), "cf_unifi_enabled", "unifi_ip",
+    _offline_sweep(api, attempted.get("unifi"), "cf_unifi_enabled", "unifi_ip",
                    live_unifi_ips, mark_unifi_offline, "UniFi consoles")
+    _offline_sweep(api, attempted.get("mikrotiks"), "cf_mikrotik_enabled", "mikrotik_ip",
+                   live_mikrotik_ips, mark_mikrotik_offline, "MikroTik routers")
 
     reporter.finish_family("offline_sweeps")
-    # Custom-field hygiene: every CF stays ui_visible=if-set (including any
-    # added manually between runs).
+    # Respect administrator choices for unrelated custom fields.
     try:
         ensure_custom_fields_if_set()
     except Exception as e:
@@ -1388,10 +1677,12 @@ def run_sync():
         log("ERROR", f"  power sync pass failed: {e}")
 
     # ── vCenter VMs -> NetBox virtualization (read-only from vCenter) ─────────
+    vcenter_summary = {}
     if VCENTER_SYNC_ENABLED:
         try:
-            sync_vcenter_all()
+            vcenter_summary = sync_vcenter_all()
         except Exception as e:
+            vcenter_summary = {"vcenter": {"failed": 1}}
             log("ERROR", f"  vCenter sync failed: {e}")
 
     # ── Chat history retention (30 days) ─────────────────────────────────────
@@ -1413,6 +1704,7 @@ def run_sync():
     log("INFO", "Unified sync complete")
     log("INFO", "=" * 60)
     print_summary(found)
+    return vcenter_summary
 
 
 def _run_host_cabling_pass(collect_fn, mac_map, switch_by_ip):
@@ -1638,7 +1930,8 @@ def _run_attachment_cabling_pass(collected, switch_by_ip):
             summary["checked"] += 1
             try:
                 iid = ensure_device_interface(dev.id, iface_name=iface_name,
-                                              description=f"netbox-sync: {label} LAN")
+                                              description=f"netbox-sync: {label} LAN",
+                                              mac=mac)
                 if not iid:
                     continue
                 rec = api.dcim.devices.get(id=dev.id)
@@ -1665,13 +1958,6 @@ def _offline_sweep(api, enabled, cf_field, ip_field, live_ips, mark_fn, label,
     if not enabled:
         return
     log("INFO", f"Checking for unreachable {label} ...")
-    family = {
-        "Server": "servers", "Storage": "storage", "SAN switch": "san_switches",
-        "Cisco switch": "cisco_switches", "FortiGate": "fortigates",
-        "FortiWeb": "fortiwebs", "FTD": "ftds", "UniFi": "unifi",
-        "Hikvision NVRs": "hikvision_nvrs", "Dahua NVRs": "dahua_nvrs",
-        "Uniview NVRs": "unv_nvrs",
-    }.get(label)
     try:
         for dev in list(api.dcim.devices.filter(**{cf_field: True})):
             if mfr and (getattr(getattr(dev, "manufacturer", None), "name", "")
@@ -1680,6 +1966,9 @@ def _offline_sweep(api, enabled, cf_field, ip_field, live_ips, mark_fn, label,
             stored_ip = (dev.custom_fields or {}).get(ip_field)
             if not stored_ip: continue
             ip = str(stored_ip).split("/")[0].strip()
+            target = dev.custom_fields.get("ftd_fmc") if ip_field == "ftd_ip" else ip
+            if enabled is not True and target not in enabled:
+                continue
             _check_offline(ip, live_ips, dev.id, dev.name, mark_fn, label, dev,
                            api.dcim.devices)
     except Exception as e:

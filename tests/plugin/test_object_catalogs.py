@@ -289,27 +289,33 @@ def test_legacy_revision_run_and_clone_keep_original_version_after_rotation(acto
 
 
 @pytest.mark.usefixtures("db")
-def test_enabled_family_profiles_share_credential_and_ports(actor):
+def test_enabled_family_profiles_allow_independent_credentials_and_ports(actor):
     store = CredentialStore()
     first_credential = store.replace_parts(
         "First", "username_password", {"username": "one", "password": "one"}, actor)
     second_credential = store.replace_parts(
         "Second", "username_password", {"username": "two", "password": "two"}, actor)
-    first = SyncCollectorProfile.objects.create(
+    SyncCollectorProfile.objects.create(
         name="Core", family="cisco", credential=first_credential,
         addresses=["192.0.2.1/32"], primary_port=22)
     different = SyncCollectorProfile(
         name="Lab", family="cisco", credential=second_credential,
-        addresses=["198.51.100.1/32"], primary_port=22)
-    with pytest.raises(ValidationError, match="share the same credential and port settings"):
-        different.full_clean()
-    different.credential = first_credential
-    different.primary_port = 2222
-    with pytest.raises(ValidationError, match="share the same credential and port settings"):
-        different.full_clean()
-    different.primary_port = 22
+        addresses=["198.51.100.1/32"], primary_port=2222)
     different.full_clean()
     different.save()
+    vc1 = SyncCollectorProfile(
+        name="vCenter HQ", family="vcenter", credential=first_credential,
+        addresses=["vc-hq.example.com"], primary_port=443,
+        options={"dc_site_map": "dc1:Site1", "cabling_enabled": True})
+    vc2 = SyncCollectorProfile(
+        name="vCenter DR", family="vcenter", credential=second_credential,
+        addresses=["vc-dr.example.com"], primary_port=8443,
+        options={"dc_site_map": "dc2:Site2", "cabling_enabled": False})
+    vc1.full_clean()
+    vc1.save()
+    vc2.full_clean()
+    vc2.save()
+    assert SyncCollectorProfile.objects.filter(family="vcenter").count() == 2
 
 
 def test_collector_rejects_overlaps_and_ports_from_another_family(actor):

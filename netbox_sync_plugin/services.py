@@ -11,7 +11,7 @@ from django.utils import timezone
 from netbox_sync.locking import RedisExecutionLock, RedisLockError
 from netbox_sync.report import sanitize_text
 from netbox_sync.worker import WorkerResult, run_subprocess
-from .constants import COUNTER_FIELDS, QUEUE_NAME
+from .constants import COUNTER_FIELDS, QUEUE_NAME, RUN_STAGES
 from .models import SyncFamilyResult, SyncIssue, SyncRun, SyncState
 
 
@@ -33,7 +33,7 @@ class SyncService:
     @staticmethod
     def CancellationPredicate(run):
         requested = SyncRun.objects.filter(
-            pk=run.pk, stage__in=("pipeline", "discovery", "assetexplorer", "single_device")
+            pk=run.pk, stage__in=RUN_STAGES
         ).values_list("cancellation_requested_at", flat=True).first()
         return requested is not None
 
@@ -44,7 +44,7 @@ class SyncService:
         return self.job_runner
 
     def has_active_run(self):
-        return SyncRun.objects.filter(stage__in=("pipeline", "discovery", "assetexplorer", "single_device")).filter(
+        return SyncRun.objects.filter(stage__in=RUN_STAGES).filter(
             models.Q(status__in=("queued", "running")) |
             models.Q(status="cancelled", finished_at__isnull=True,
                      cancellation_requested_at__isnull=False)).first()
@@ -58,7 +58,7 @@ class SyncService:
             return None
         with _scheduling_lock(), transaction.atomic():
             selected = SyncRun.objects.select_for_update().filter(
-                pk=run_id, stage__in=("pipeline", "discovery", "assetexplorer", "single_device")
+                pk=run_id, stage__in=RUN_STAGES
             ).first()
             if selected is None:
                 return None
@@ -122,6 +122,10 @@ class SyncService:
                 raise ValidationError("Select a supported device family.")
             include_assetexplorer = False
         elif stage == "discovery":
+            include_assetexplorer = False
+            target_ip = ""
+            target_family = ""
+        elif stage == "vcenter":
             include_assetexplorer = False
             target_ip = ""
             target_family = ""
@@ -278,6 +282,8 @@ class SyncService:
         return run_subprocess(**kwargs)
 
     def execute(self, run, *, lock_timeout=0):
+        from .configuration import ActivationError, ConfigurationService
+
         if self.CancellationPredicate(run):
             result = WorkerResult("cancelled", False, summary="Synchronization cancelled")
             run.finish(result.status, result.summary)
@@ -288,41 +294,41 @@ class SyncService:
             summary = sanitize_text(str(exc))
             run.finish("failed", summary)
             return WorkerResult("failed", False, summary=summary)
-        run.status = "running"
-        run.started_at = timezone.now()
-        run.save(update_fields=("status", "started_at"))
-        from .configuration import ActivationError, ConfigurationService
         try:
+            run.status = "running"
+            run.started_at = timezone.now()
+            run.save(update_fields=("status", "started_at"))
             environment, redact = ConfigurationService(worker=True).selected_for_run(run)
+            subprocess_kwargs = dict(
+                lock=lock, run_id=run.pk,
+                log_callback=self._job_logger(run.job, redact=redact),
+                heartbeat_callback=self.heartbeat,
+                timeout=self.worker_timeout,
+                environment_overrides=environment,
+                redaction_values=getattr(redact, "redaction_values", ()),
+                cancellation_callback=lambda: self.CancellationPredicate(run),
+                result_callback=lambda outcome: (
+                    self.persist_result(run, outcome)
+                    if outcome is not None else None),
+                include_assetexplorer=run.assetexplorer_state != "skipped",
+            )
+            mode = getattr(run, "stage", "pipeline")
+            if mode and mode != "pipeline":
+                subprocess_kwargs["mode"] = mode
+            target_ip = getattr(run, "target_ip", "")
+            if target_ip:
+                subprocess_kwargs["target_ip"] = target_ip
+            target_family = getattr(run, "target_family", "")
+            if target_family:
+                subprocess_kwargs["target_family"] = target_family
         except ActivationError as exc:
             lock.release()
             run.finish("failed", str(exc))
             return WorkerResult("failed", False, summary=str(exc))
-        except Exception:
+        except BaseException:
             lock.release()
             raise
-        subprocess_kwargs = dict(
-            lock=lock, run_id=run.pk,
-            log_callback=self._job_logger(run.job, redact=redact),
-            heartbeat_callback=self.heartbeat,
-            timeout=self.worker_timeout,
-            environment_overrides=environment,
-            redaction_values=getattr(redact, "redaction_values", ()),
-            cancellation_callback=lambda: self.CancellationPredicate(run),
-            result_callback=lambda outcome: (
-                self.persist_result(run, outcome)
-                if outcome is not None else None),
-            include_assetexplorer=run.assetexplorer_state != "skipped",
-        )
-        mode = getattr(run, "stage", "pipeline")
-        if mode and mode != "pipeline":
-            subprocess_kwargs["mode"] = mode
-        target_ip = getattr(run, "target_ip", "")
-        if target_ip:
-            subprocess_kwargs["target_ip"] = target_ip
-        target_family = getattr(run, "target_family", "")
-        if target_family:
-            subprocess_kwargs["target_family"] = target_family
+        # The subprocess runner now owns release, including error paths.
         result = self.run_subprocess(**subprocess_kwargs)
         # Test doubles and legacy integrations may not use the worker callback.
         if run.status not in ("succeeded", "partial", "failed", "cancelled"):

@@ -9,8 +9,8 @@ import requests
 from requests.auth import HTTPDigestAuth
 
 from netbox_sync.config import (HIKVISION_USER, HIKVISION_PASS, HIKVISION_PORT,
-                                log)
-from netbox_sync.utils import is_port_open
+                                resolve_collector_profile, log)
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 from netbox_sync.report import classify_error, record_probe_failure
 
 _ISAPI_NS = "http://www.isapi.org/ver20/XMLSchema"
@@ -21,12 +21,15 @@ class HikvisionSession:
 
     def __init__(self, ip, port=None, timeout=15, credentials=None):
         self.ip = ip
-        self.port = port or HIKVISION_PORT
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "hikvision", ip, (HIKVISION_USER, HIKVISION_PASS), HIKVISION_PORT)
+        self.port = port or resolved_port
         self.base = f"http://{ip}:{self.port}"
         self.timeout = timeout
         self.session = requests.Session()
-        self.session.auth = HTTPDigestAuth(*(credentials or (HIKVISION_USER, HIKVISION_PASS)))
+        self.session.auth = HTTPDigestAuth(*(credentials or creds))
         self.session.verify = False
+        mount_mss_adapter(self.session)
 
     def get(self, path):
         url = f"{self.base}{path if path.startswith('/') else '/' + path}"
@@ -124,13 +127,15 @@ def _unique_hostname(name, ip):
 # ── probe / collect ──────────────────────────────────────────────────────────
 
 def probe_hikvision(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "hikvision", ip, (HIKVISION_USER, HIKVISION_PASS), HIKVISION_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, HIKVISION_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Hikvision NVR", ip, "unreachable",
-                                 f"port {HIKVISION_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        sess = HikvisionSession(ip)
+        sess = HikvisionSession(ip, port=port)
         try:
             info = _parse_device_info(sess.get("/ISAPI/System/deviceInfo"))
             if not (info.get("serial") or info.get("model")):
@@ -264,6 +269,25 @@ def hikvision_collect(ip):
                         break
                     except Exception as exc:
                         last_exc = exc
+                if ci is None and cam.get("ip"):
+                    try:
+                        direct = HikvisionSession(cam["ip"], port=80, timeout=4, credentials=sess.session.auth and (sess.session.auth.username, sess.session.auth.password))
+                        try:
+                            ci = _parse_device_info(direct.get("/ISAPI/System/deviceInfo"))
+                        finally:
+                            direct.logout()
+                    except Exception:
+                        ci = None
+                elif ci is not None and not ci.get("firmware") and cam.get("ip"):
+                    try:
+                        direct = HikvisionSession(cam["ip"], port=80, timeout=4, credentials=sess.session.auth and (sess.session.auth.username, sess.session.auth.password))
+                        try:
+                            dci = _parse_device_info(direct.get("/ISAPI/System/deviceInfo"))
+                            ci["firmware"] = dci.get("firmware") or ci.get("firmware")
+                        finally:
+                            direct.logout()
+                    except Exception:
+                        pass
                 if ci is None:
                     log("WARN", f"  camera ch{cam['channel']} deviceInfo "
                                 f"failed after retries: {last_exc}")

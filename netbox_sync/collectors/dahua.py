@@ -13,8 +13,9 @@ import time
 import requests
 from requests.auth import HTTPDigestAuth
 
-from netbox_sync.config import DAHUA_USER, DAHUA_PASS, DAHUA_PORT, log
-from netbox_sync.utils import is_port_open
+from netbox_sync.config import (DAHUA_USER, DAHUA_PASS, DAHUA_PORT,
+                                resolve_collector_profile, log)
+from netbox_sync.utils import is_port_open, mount_mss_adapter
 from netbox_sync.report import classify_error, record_probe_failure
 from netbox_sync.collectors.hikvision import _extract_camera_serial
 
@@ -24,11 +25,14 @@ class DahuaSession:
     """Thin wrapper over requests with digest auth; get() returns raw text."""
 
     def __init__(self, ip, port=None, timeout=15, credentials=None):
-        self.base = f"http://{ip}:{port or DAHUA_PORT}"
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "dahua", ip, (DAHUA_USER, DAHUA_PASS), DAHUA_PORT)
+        self.base = f"http://{ip}:{port or resolved_port}"
         self.timeout = timeout
         self.s = requests.Session()
-        self.s.auth = HTTPDigestAuth(*(credentials or (DAHUA_USER, DAHUA_PASS)))
+        self.s.auth = HTTPDigestAuth(*(credentials or creds))
         self.s.verify = False
+        mount_mss_adapter(self.s)
 
     def get(self, path):
         r = self.s.get(f"{self.base}{path}", timeout=self.timeout)
@@ -145,13 +149,15 @@ def _try(sess, path, parser):
 # ── probe + collect ──────────────────────────────────────────────────────────
 
 def probe_dahua(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "dahua", ip, (DAHUA_USER, DAHUA_PASS), DAHUA_PORT)
     for attempt in range(1, retries + 1):
-        if not is_port_open(ip, DAHUA_PORT, timeout=3, retries=1):
+        if not is_port_open(ip, port, timeout=3, retries=1):
             if attempt < retries: time.sleep(retry_delay); continue
             record_probe_failure("Dahua NVR", ip, "unreachable",
-                                 f"port {DAHUA_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
-        sess = DahuaSession(ip)
+        sess = DahuaSession(ip, port=port)
         try:
             info = _parse_system_info(
                 sess.get("/cgi-bin/magicBox.cgi?action=getSystemInfo"))

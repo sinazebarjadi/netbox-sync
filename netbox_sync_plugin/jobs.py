@@ -77,6 +77,8 @@ class SyncPipelineJob(JobRunner):
         from .configuration import ConfigurationService
         existing = SyncRun.objects.filter(job=self.job).first()
         if existing is not None:
+            # Reuse the live Job instance so job.log(...) entries are saved by job.terminate().
+            existing.job = self.job
             return existing
         kwargs = dict(
             trigger="scheduled" if self.job.interval else "manual",
@@ -179,3 +181,108 @@ class SyncActivationJob(JobRunner):
             from .configuration import _set_revision_status
             _set_revision_status(revision, "failed", message)
             raise JobFailed() from None
+
+
+class SyncVulnerabilityJob(JobRunner):
+    """Independent RQ job executing passive feed ingestion and CVE correlation."""
+
+    class Meta:
+        name = "NetBox vulnerability scan"
+
+    queue_name = QUEUE_NAME
+    job_timeout = 1800
+
+    def __init__(self, job):
+        super().__init__(job)
+        from .vuln_services import VulnerabilityService
+        self.service = VulnerabilityService()
+
+    @classmethod
+    def handle(cls, job, *args, **kwargs):
+        try:
+            job.start()
+            cls(job).run(*args, **kwargs)
+            job.terminate()
+        except JobFailed:
+            logging.getLogger("netbox.jobs").warning("Vulnerability scan job failed")
+            job.terminate(status=JobStatusChoices.STATUS_FAILED)
+        except Exception as exc:
+            from netbox_sync.report import sanitize_text
+            error = sanitize_text(f"{type(exc).__name__}: {exc}")
+            job.terminate(status=JobStatusChoices.STATUS_ERRORED, error=error)
+            if isinstance(exc, JobTimeoutException):
+                logging.getLogger("netbox.jobs").error(exc)
+        finally:
+            state = job.object
+            enabled = (
+                state is not None
+                and hasattr(state, "schedule_enabled")
+                and state.schedule_enabled
+            )
+            if job.interval and enabled:
+                scheduled = max(
+                    (job.scheduled or job.started) + timedelta(minutes=job.interval),
+                    timezone.now() + timedelta(minutes=1),
+                )
+                cls.enqueue(
+                    instance=state,
+                    name=job.name,
+                    user=job.user,
+                    schedule_at=scheduled,
+                    interval=job.interval,
+                    queue_name=QUEUE_NAME,
+                    job_timeout=1800,
+                    **kwargs,
+                )
+
+    def run(self, scan_run_id=None, **kwargs):
+        from .models import VulnerabilityScanRun
+        if scan_run_id is not None:
+            try:
+                scan = VulnerabilityScanRun.objects.get(pk=scan_run_id)
+            except VulnerabilityScanRun.DoesNotExist:
+                raise JobFailed() from None
+        else:
+            scan = VulnerabilityScanRun.objects.create(
+                trigger="scheduled" if getattr(self.job, "interval", None) else "manual",
+                job=self.job,
+                status="queued",
+            )
+        scan.job = self.job
+        scan.save(update_fields=("job",))
+        try:
+            self.service.execute(scan)
+        except Exception:
+            if scan.status not in ("succeeded", "partial", "failed"):
+                scan.finish("failed", "Vulnerability scan execution failed")
+            raise JobFailed() from None
+        if scan.status == "failed":
+            raise JobFailed()
+
+
+class SyncVulnerabilityProbeJob(JobRunner):
+    """Worker-only connectivity check for one VulnerabilitySource."""
+
+    class Meta:
+        name = "NetBox vulnerability feed probe"
+
+    queue_name = QUEUE_NAME
+    job_timeout = 60
+
+    def __init__(self, job):
+        super().__init__(job)
+        from .vuln_services import VulnerabilityService
+        self.service = VulnerabilityService()
+
+    def run(self, source_uuid=None, **kwargs):
+        from .models import VulnerabilitySource
+        try:
+            source = VulnerabilitySource.objects.select_related(
+                "credential", "credential__current_version"
+            ).get(uuid=source_uuid)
+        except VulnerabilitySource.DoesNotExist:
+            raise JobFailed() from None
+        ok, _ = self.service.probe_source(source)
+        if not ok:
+            raise JobFailed()
+        return None

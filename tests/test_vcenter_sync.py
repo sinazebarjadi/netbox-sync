@@ -6,9 +6,16 @@ import netbox_sync.vcenter_sync as vs
 
 
 class FakeRec:
-    def __init__(self, id, **kw):
+    def __init__(self, id, endpoint=None, **kw):
         self.id = id
+        self._endpoint = endpoint
         self.__dict__.update(kw)
+
+    def delete(self):
+        if self._endpoint is not None:
+            self._endpoint.items.pop(self.id, None)
+            self._endpoint.deleted.append(self.id)
+        return True
 
 
 class FakeEndpoint:
@@ -16,6 +23,7 @@ class FakeEndpoint:
         self.items = {}
         self._next = 1
         self.created = []
+        self.deleted = []
 
     def get(self, **lookup):
         for it in self.items.values():
@@ -49,7 +57,7 @@ class FakeEndpoint:
         return [it for it in self.items.values() if self._matches(it, lookup)]
 
     def create(self, payload):
-        rec = FakeRec(self._next, **payload)
+        rec = FakeRec(self._next, endpoint=self, **payload)
         self.items[self._next] = rec
         self._next += 1
         self.created.append(payload)
@@ -81,6 +89,7 @@ class FakeNB:
         self.dcim = type("D", (), {
             "sites": FakeEndpoint(),
             "platforms": FakeEndpoint(),
+            "mac_addresses": FakeEndpoint(),
         })()
         self.ipam = type("I", (), {"ip_addresses": FakeEndpoint()})()
         self.extras = type("E", (), {"custom_fields": FakeEndpoint()})()
@@ -131,6 +140,13 @@ def test_dc_to_site_defaults_to_hq_only(monkeypatch):
     assert vs.dc_to_site("SomeDC-DC") == "SomeDC"
 
 
+def test_dc_to_site_falls_back_to_resolve_site_keyword(monkeypatch):
+    monkeypatch.setattr(vs, "_DC_SITE_MAP", dict(vs._DEFAULT_DC_SITE_MAP))
+    monkeypatch.setattr(vs, "resolve_site", lambda host, ip: "CanonicalSite" if host == "TypoSite" else vs.SITE_UNKNOWN)
+    assert vs.dc_to_site("TypoSite-DC") == "CanonicalSite"
+    assert vs.dc_to_site("UnmatchedDC") == "UnmatchedDC"
+
+
 def test_dc_site_map_env_override(monkeypatch):
     import netbox_sync.config as cfg
     monkeypatch.setattr(cfg, "VCENTER_DC_SITE_MAP", "dc1:Alpha,dc2:Beta")
@@ -148,6 +164,8 @@ def _fresh(monkeypatch):
     vs._CLUSTER_CACHE.clear()
     vs._SITE_CACHE.clear()
     vs._PLATFORM_CACHE.clear()
+    vs._SITE_VLAN_CACHE.clear()
+    vs._PREFIX_VLAN_CACHE.clear()
     return nb
 
 
@@ -183,12 +201,15 @@ def test_sync_vm_powered_off_status(monkeypatch):
 def test_sync_vm_interfaces_ip_disk(monkeypatch):
     nb = _fresh(monkeypatch)
     vs.sync_vm(_vm())
-    # interface created with mac + network CF
+    # interface created with mac + network CF + native MACAddress
     ifaces = nb.virtualization.interfaces.all()
     assert len(ifaces) == 1
     iface = ifaces[0]
     assert str(iface.mac_address).lower() == "00:50:56:aa:bb:cc"
     assert iface.custom_fields["vc_network"] == "VM Network"
+    assert len(nb.dcim.mac_addresses.all()) == 1
+    assert nb.dcim.mac_addresses.all()[0].mac_address == "00:50:56:AA:BB:CC"
+    assert iface.primary_mac_address == nb.dcim.mac_addresses.all()[0].id
     # IP created + assigned + primary
     ips = nb.ipam.ip_addresses.all()
     assert len(ips) == 1
@@ -234,3 +255,128 @@ def test_sync_vm_no_tools_no_ip(monkeypatch):
     assert len(nb.ipam.ip_addresses.all()) == 0
     vm = nb.virtualization.virtual_machines.items[1]
     assert getattr(vm, "primary_ip4", None) in (None, "")
+
+
+def test_site_id_reuses_existing_site_by_slug_on_casing_difference(monkeypatch):
+    nb = _fresh(monkeypatch)
+    existing = nb.dcim.sites.create({"name": "Afranet", "slug": "afranet", "status": "active"})
+    resolved = vs._site_id(nb, "AfraNet")
+    assert resolved == existing.id
+    assert len(nb.dcim.sites.all()) == 1
+
+
+def test_sweep_deleted_vms_removes_absent_and_legacy_alias_but_keeps_powered_off_and_manual(monkeypatch):
+    nb = _fresh(monkeypatch)
+    # Sync creates a powered-off VM that still exists in vCenter-afra
+    vs.sync_vm(_vm(name="live-off", uuid="u-live", vcenter="vCenter-afra", power="poweredOff"))
+    # Manually seed: 1) deleted VM with legacy vc_vcenter='afra' (like ESX9.1),
+    # 2) deleted VM with vc_vcenter='vCenter-hq' while vCenter-hq failed collection,
+    # 3) manual NetBox VM without vc_vcenter.
+    deleted_legacy = nb.virtualization.virtual_machines.create({
+        "name": "ESX9.1", "status": "offline",
+        "custom_fields": {"vc_vcenter": "afra", "vc_uuid": "u-gone"},
+    })
+    failed_vc_vm = nb.virtualization.virtual_machines.create({
+        "name": "hq-safe", "status": "active",
+        "custom_fields": {"vc_vcenter": "vCenter-hq", "vc_uuid": "u-hq"},
+    })
+    manual_vm = nb.virtualization.virtual_machines.create({
+        "name": "manual-vm", "status": "active", "custom_fields": {},
+    })
+
+    data = {
+        "vCenter-afra": [_vm(name="live-off", uuid="u-live", vcenter="vCenter-afra", power="poweredOff")],
+        "vCenter-hq": [],
+    }
+    deleted = vs._sweep_deleted_vms(data, failed_vcenters={"vCenter-hq"})
+    assert deleted == {"vCenter-afra": 1}
+    remaining = {vm.name: vm for vm in nb.virtualization.virtual_machines.all()}
+    assert "ESX9.1" not in remaining
+    assert remaining["live-off"].status == "offline"
+    assert failed_vc_vm.name in remaining
+    assert manual_vm.name in remaining
+
+
+def test_sync_vm_links_interfaces_to_vlans(monkeypatch):
+    nb = _fresh(monkeypatch)
+    nb.ipam.vlan_groups = FakeEndpoint()
+    nb.ipam.vlans = FakeEndpoint()
+    nb.ipam.prefixes = FakeEndpoint()
+
+    site = nb.dcim.sites.create({"name": "HQ", "slug": "hq", "status": "active"})
+    g_manual = nb.ipam.vlan_groups.create({"name": "Manual", "slug": "manual", "description": "", "scope_type": "dcim.site", "scope_id": site.id})
+    g_sw1 = nb.ipam.vlan_groups.create({"name": "BD1", "slug": "bd1", "description": "netbox-sync: sw1", "scope_type": "dcim.site", "scope_id": site.id})
+    g_sw2 = nb.ipam.vlan_groups.create({"name": "BD2", "slug": "bd2", "description": "netbox-sync: sw2", "scope_type": "dcim.site", "scope_id": site.id})
+
+    v54_sw1 = nb.ipam.vlans.create({"vid": 54, "name": "Servers-54-sw1", "group": g_sw1.id, "group_id": g_sw1.id})
+    v54_sw2 = nb.ipam.vlans.create({"vid": 54, "name": "Servers-54-sw2", "group": g_sw2.id, "group_id": g_sw2.id})
+    v60_manual = nb.ipam.vlans.create({"vid": 60, "name": "Kube-60-manual", "group": g_manual.id, "group_id": g_manual.id})
+    v60_sw1 = nb.ipam.vlans.create({"vid": 60, "name": "Kube-60-sw1", "group": g_sw1.id, "group_id": g_sw1.id})
+    v107_sw1 = nb.ipam.vlans.create({"vid": 107, "name": "DMZ-107", "group": g_sw1.id, "group_id": g_sw1.id})
+
+    # Prefix explicitly links 192.0.2.0/24 to v54_sw2 (not v54_sw1)
+    nb.ipam.prefixes.create({
+        "prefix": "192.0.2.0/24",
+        "site": site.id, "site_id": site.id,
+        "vlan": v54_sw2.id, "vlan_id": v54_sw2.id,
+    })
+
+    v = _vm(
+        name="vm-vlan-test",
+        uuid="u-vlan",
+        nics=[
+            # 1) IP matches Prefix -> selects v54_sw2 over v54_sw1
+            {"label": "Network adapter 1", "mac": "00:50:56:00:00:01", "network": "CabVMS", "vlan_id": 54, "connected": True, "ips": ["192.0.2.50"]},
+            # 2) No IP, explicit DVS vlan_id -> prefers switch group v60_sw1 over manual v60_manual
+            {"label": "Network adapter 2", "mac": "00:50:56:00:00:02", "network": "DV-Kube", "vlan_id": 60, "connected": True, "ips": []},
+            # 3) No IP, no vlan_id -> parses VID from portgroup name 'VLAN-107(2.0)' -> v107_sw1
+            {"label": "Network adapter 3", "mac": "00:50:56:00:00:03", "network": "VLAN-107(2.0-23)", "connected": True, "ips": []},
+            # 4) DVS Trunk portgroup -> tagged_vlans
+            {"label": "Network adapter 4", "mac": "00:50:56:00:00:04", "network": "DV-Trunk", "trunk_vids": [60, 107], "connected": True, "ips": []},
+        ],
+    )
+    vs.sync_vm(v)
+    ifaces = {i.name: i for i in nb.virtualization.interfaces.all()}
+    assert ifaces["Network adapter 1"].mode == "access"
+    assert ifaces["Network adapter 1"].untagged_vlan == v54_sw2.id
+    assert ifaces["Network adapter 2"].mode == "access"
+    assert ifaces["Network adapter 2"].untagged_vlan == v60_sw1.id
+    assert ifaces["Network adapter 3"].mode == "access"
+    assert ifaces["Network adapter 3"].untagged_vlan == v107_sw1.id
+    assert ifaces["Network adapter 4"].mode == "tagged"
+    assert ifaces["Network adapter 4"].tagged_vlans == [v60_sw1.id, v107_sw1.id]
+
+
+
+def test_ip_ownership_requires_type_and_attachment():
+    api = FakeNB()
+    addr = api.ipam.ip_addresses.create(dict(address="192.0.2.1/24",
+        assigned_object_id=7, assigned_object_type="dcim.interface"))
+    assert vs._ensure_vm_ip(api, 7, "192.0.2.1") is None
+    addr.assigned_object_id = addr.assigned_object_type = None
+    assert vs._ensure_vm_ip(api, 7, "192.0.2.1") == addr.id
+    assert (addr.assigned_object_type, addr.assigned_object_id) == ("virtualization.vminterface", 7)
+
+
+def test_vm_rejects_reused_name_and_duplicate_uuid(monkeypatch):
+    import pytest
+    api = FakeNB()
+    monkeypatch.setattr(vs, "get_netbox", lambda: api)
+    vs.sync_vm(_vm())
+    with pytest.raises(ValueError, match="UUID"):
+        vs.sync_vm(_vm(uuid="replacement"))
+    vms = api.virtualization.virtual_machines
+    assert vms.all()[0].custom_fields["vc_uuid"] == "u-1"
+    vms.create(dict(name="copy", custom_fields={"vc_uuid": "u-1"}))
+    with pytest.raises(ValueError, match="UUID"):
+        vs.sync_vm(_vm())
+
+
+def test_failed_vm_ip_create_propagates(monkeypatch):
+    import pytest
+    api = FakeNB()
+    def reject(payload):
+        raise RuntimeError("rejected IP")
+    monkeypatch.setattr(api.ipam.ip_addresses, "create", reject)
+    with pytest.raises(RuntimeError, match="rejected IP"):
+        vs._ensure_vm_ip(api, 7, "192.0.2.1")

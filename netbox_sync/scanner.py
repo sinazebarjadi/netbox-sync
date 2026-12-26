@@ -11,6 +11,7 @@ from netbox_sync.collectors.hikvision import probe_hikvision
 from netbox_sync.collectors.dahua import probe_dahua
 from netbox_sync.collectors.unv import probe_unv
 from netbox_sync.collectors.msa import probe_storage
+from netbox_sync.collectors.mikrotik import probe_mikrotik
 from netbox_sync.collectors.redfish import probe_redfish
 from netbox_sync.collectors.ruckus import probe_ruckus
 from netbox_sync.collectors.unifi import probe_unifi
@@ -18,7 +19,7 @@ from netbox_sync.config import (BMC_RANGES, STORAGE_RANGES, SAN_RANGES,
                                 CISCO_RANGES, FORTIGATE_RANGES, RUCKUS_RANGES,
                                 HIKVISION_RANGES, UNIFI_RANGES,
                                 DAHUA_RANGES, UNV_RANGES, FORTIWEB_RANGES,
-                                FMC_RANGES, SCAN_WORKERS, log)
+                                FMC_RANGES, MIKROTIK_RANGES, SCAN_WORKERS, log)
 from netbox_sync.utils import expand_ranges
 from netbox_sync.report import classify_error, record_probe_failure
 
@@ -48,16 +49,25 @@ def _drain_pool(ex, futures, on_hit):
         ex.shutdown(wait=True)
 
 
+class ScanResults(dict):
+    """Keep actual probe targets separate from successful discovery hits."""
+
+    def __init__(self, families):
+        super().__init__(families)
+        self.attempted = {}
+
+
 def scan_all():
-    all_found = {"servers": [], "storage": [], "san_switches": [], "cisco_switches": [],
+    all_found = ScanResults({"servers": [], "storage": [], "san_switches": [], "cisco_switches": [],
                  "fortigates": [], "fortiwebs": [], "ftds": [], "ruckus": [],
-                 "hikvision_nvrs": [], "unifi": [], "dahua_nvrs": [], "unv_nvrs": []}
+                 "hikvision_nvrs": [], "unifi": [], "dahua_nvrs": [], "unv_nvrs": []})
 
     bmc_ips = expand_ranges(BMC_RANGES)
     if bmc_ips:
         log("INFO", f"Scanning {len(bmc_ips)} IPs across {len(BMC_RANGES)} BMC ranges ...")
         ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
         futures = {ex.submit(probe_redfish, ip): ip for ip in bmc_ips}
+        all_found.attempted["servers"] = set(futures.values())
         def _on_server(r):
             log("INFO", f"  + SERVER {r['ip']}  {r['model']}  s/n={r['serial']}")
             all_found["servers"].append(r)
@@ -78,6 +88,7 @@ def scan_all():
         log("INFO", f"Scanning {len(storage_ips)} IPs for storage ...")
         ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
         futures = {ex.submit(probe_storage, ip): ip for ip in storage_ips}
+        all_found.attempted["storage"] = set(futures.values())
         def _on_storage(r):
             log("INFO", f"  + STORAGE {r['ip']}  {r['model']}  s/n={r['serial']}")
             all_found["storage"].append(r)
@@ -98,6 +109,7 @@ def scan_all():
         log("INFO", f"Scanning {len(san_ips)} IPs for SAN switches (SSH) ...")
         ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
         futures = {ex.submit(probe_san_switch, ip): ip for ip in san_ips}
+        all_found.attempted["san_switches"] = set(futures.values())
         def _on_san(r):
             log("INFO", f"  + SAN {r['ip']}  {r.get('model')}  wwn={r.get('wwn')}")
             all_found["san_switches"].append(r)
@@ -119,6 +131,7 @@ def scan_all():
             log("INFO", f"Scanning {len(cisco_ips)} IPs for Cisco switches (SSH) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_cisco_switch, ip): ip for ip in cisco_ips}
+            all_found.attempted["cisco_switches"] = set(futures.values())
             def _on_cisco(r):
                 log("INFO", f"  + CISCO {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["cisco_switches"].append(r)
@@ -142,6 +155,7 @@ def scan_all():
             log("INFO", f"Scanning {len(fg_ips)} IPs for FortiGates (API) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_fortigate, ip): ip for ip in fg_ips}
+            all_found.attempted["fortigates"] = set(futures.values())
             def _on_fg(r):
                 log("INFO", f"  + FORTIGATE {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["fortigates"].append(r)
@@ -165,6 +179,7 @@ def scan_all():
             log("INFO", f"Scanning {len(fw_ips)} IPs for FortiWeb WAFs (API) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_fortiweb, ip): ip for ip in fw_ips}
+            all_found.attempted["fortiwebs"] = set(futures.values())
             def _on_fw(r):
                 log("INFO", f"  + FORTIWEB {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["fortiwebs"].append(r)
@@ -186,6 +201,7 @@ def scan_all():
             log("INFO", f"Scanning {len(fmc_ips)} IPs for Cisco FMCs (API) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_ftd, ip): ip for ip in fmc_ips}
+            all_found.attempted["ftds"] = set(futures.values())
             def _on_fmc(r):
                 log("INFO", f"  + FMC {r['ip']}  (FTD management)")
                 all_found["ftds"].append(r)
@@ -206,6 +222,7 @@ def scan_all():
             log("INFO", f"Scanning {len(ruckus_ips)} IPs for Ruckus ZDs (SSH) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_ruckus, ip): ip for ip in ruckus_ips}
+            all_found.attempted["ruckus"] = set(futures.values())
             def _on_ruckus(r):
                 log("INFO", f"  + RUCKUS {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["ruckus"].append(r)
@@ -229,6 +246,7 @@ def scan_all():
             log("INFO", f"Scanning {len(unifi_ips)} IPs for UniFi consoles (API) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_unifi, ip): ip for ip in unifi_ips}
+            all_found.attempted["unifi"] = set(futures.values())
             def _on_unifi(r):
                 log("INFO", f"  + UNIFI {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["unifi"].append(r)
@@ -252,6 +270,7 @@ def scan_all():
             log("INFO", f"Scanning {len(dahua_ips)} IPs for Dahua NVRs (HTTP) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_dahua, ip): ip for ip in dahua_ips}
+            all_found.attempted["dahua_nvrs"] = set(futures.values())
             def _on_dahua(r):
                 log("INFO", f"  + DAHUA {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["dahua_nvrs"].append(r)
@@ -275,6 +294,7 @@ def scan_all():
             log("INFO", f"Scanning {len(unv_ips)} IPs for Uniview NVRs (HTTP) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_unv, ip): ip for ip in unv_ips}
+            all_found.attempted["unv_nvrs"] = set(futures.values())
             def _on_unv(r):
                 log("INFO", f"  + UNV {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["unv_nvrs"].append(r)
@@ -295,6 +315,7 @@ def scan_all():
             log("INFO", f"Scanning {len(nvr_ips)} IPs for Hikvision NVRs (HTTP) ...")
             ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
             futures = {ex.submit(probe_hikvision, ip): ip for ip in nvr_ips}
+            all_found.attempted["hikvision_nvrs"] = set(futures.values())
             def _on_nvr(r):
                 log("INFO", f"  + NVR {r['ip']}  {r['model']}  s/n={r['serial']}")
                 all_found["hikvision_nvrs"].append(r)
@@ -306,4 +327,21 @@ def scan_all():
     else:
         log("INFO", "Hikvision ranges not configured — skipping Hikvision scan.")
 
+    # ── MikroTik RouterOS (SSH, opt-in family) ──────────────────────────────
+    used_ips = used_ips | {h["ip"] for h in all_found["hikvision_nvrs"]}
+    if MIKROTIK_RANGES:
+        all_mt_ips = expand_ranges(MIKROTIK_RANGES)
+        mt_ips = [ip for ip in all_mt_ips if ip not in used_ips]
+        if mt_ips:
+            log("INFO", f"Scanning {len(mt_ips)} IPs for MikroTik RouterOS (SSH) ...")
+            all_found["mikrotiks"] = []
+            ex = ThreadPoolExecutor(max_workers=SCAN_WORKERS)
+            futures = {ex.submit(probe_mikrotik, ip): ip for ip in mt_ips}
+            all_found.attempted["mikrotiks"] = set(futures.values())
+            def _on_mt(r):
+                log("INFO", f"  + MIKROTIK {r['ip']}  {r['model']}  fw={r.get('firmware')}")
+                all_found["mikrotiks"].append(r)
+            _on_mt.__family__ = "MikroTik"
+            _drain_pool(ex, futures, _on_mt)
+            log("INFO", f"MikroTik scan done: {len(all_found['mikrotiks'])} found.")
     return all_found

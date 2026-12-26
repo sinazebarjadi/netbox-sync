@@ -1,247 +1,327 @@
 {% extends "base/layout.html" %}
 {% load static %}
 
-{% block title %}Netbox-sync Operations{% endblock %}
+{% block title %}NetBox Sync Operations{% endblock %}
 
 {% block head %}
+  <link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">
   <link rel="stylesheet" href="{% static 'netbox_sync_plugin/operations.css' %}">
 {% endblock %}
 
 {% block content %}
-<main class="sync-operations" aria-labelledby="sync-operations-title">
-  <header class="sync-header">
-    <div class="sync-identity">
-      <span class="sync-app-icon" aria-hidden="true"><i class="mdi mdi-database-sync"></i></span>
-      <div>
-        <p class="sync-eyebrow">Netbox-sync / Operations</p>
-        <h1 id="sync-operations-title">Operations dashboard</h1>
-        <p class="sync-subtitle">Synchronization and infrastructure health at a glance.</p>
-      </div>
-    </div>
-    {% if can_run %}
-      <form method="post" action="{{ run_action }}" class="sync-run-form">
-        {% csrf_token %}
-        <input type="hidden" name="confirm" value="yes">
-        <label class="sync-sr-only" for="sync-run-mode">Synchronization mode</label>
-        <select id="sync-run-mode" name="mode" class="sync-run-select" {% if active_run %}disabled{% endif %}>
-          <option value="pipeline">Full pipeline (Discovery + AssetExplorer)</option>
-          <option value="discovery">Discovery only</option>
-          <option value="assetexplorer">AssetExplorer only</option>
-        </select>
-        <button class="sync-run-button" type="submit"
-                data-sync-confirm="Queue the selected background synchronization?"
-                {% if active_run %}disabled title="A synchronization is already queued or running"{% endif %}>
-          <i class="mdi mdi-sync" aria-hidden="true"></i>
-          {% if active_run %}Synchronization active{% else %}Run synchronization{% endif %}
-        </button>
-      </form>
-    {% endif %}
-  </header>
+<main class="nbx-shell sync-operations"
+      aria-labelledby="control-center-heading"
+      data-status-url="{{ status_poll_url|default:'' }}"
+      data-has-active="{% if active_run and active_run.status in 'queued,running' %}1{% else %}0{% endif %}"
+      data-selected-run="{% if selected_run %}{{ selected_run.pk }}{% endif %}">
+
+  {% include "netbox_sync_plugin/control_center_shell.html" %}
+
+  {% if messages %}
+    <ul class="nbx-alert-list" aria-live="polite">
+      {% for message in messages %}
+        <li class="nbx-alert{% if message.tags %} nbx-alert--{{ message.tags }}{% endif %}">{{ message }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
 
   {% if history_error %}
-    <div class="sync-alert sync-alert-warning" role="alert">
-      <i class="mdi mdi-alert-outline" aria-hidden="true"></i>
-      Some operational history is temporarily unavailable. No action has been taken.
-    </div>
+    <div class="nbx-alert nbx-alert--error">Some operational history could not be loaded cleanly. Check database and worker logs.</div>
   {% endif %}
 
-  <section class="sync-banner {% if active_run %}sync-status-{{ active_run.status }}{% elif selected_run %}sync-status-{{ selected_run.status }}{% else %}sync-status-empty{% endif %}" aria-label="Synchronization status">
-    <span class="sync-banner-icon" aria-hidden="true">
-      {% if active_run %}<i class="mdi mdi-progress-clock"></i>
-      {% elif selected_run.status == 'succeeded' %}<i class="mdi mdi-check"></i>
-      {% elif selected_run %}<i class="mdi mdi-alert-outline"></i>
-      {% else %}<i class="mdi mdi-information-outline"></i>{% endif %}
-    </span>
-    <div class="sync-banner-main">
-      {% if active_run %}
-        <strong>Synchronization {{ active_run.status }}</strong>
-        <span>Run #{{ active_run.pk }} · {{ active_run.trigger|title }} · {% if worker_state == 'queued' %}Waiting for a background worker{% else %}Background worker execution{% endif %}</span>
-        {% if active_run.cancellation_requested_at %}<strong role="status">Cancellation requested; worker cleanup is finishing.</strong>{% endif %}
-        <span>Inventory already reconciled is not rolled back; some operations may finish before the child stops.</span>
-        {% if can_cancel and cancel_action %}
-          <form method="post" action="{{ cancel_action }}" class="sync-run-form">
-            {% csrf_token %}
-            <input type="hidden" name="confirm" value="yes">
-            <button type="submit" class="btn btn-danger"
-                    data-sync-confirm="Cancel only this synchronization run? Some operations may finish. Inventory already reconciled is not rolled back."
-                    {% if active_run.cancellation_requested_at %}disabled{% endif %}>
-              {% if active_run.cancellation_requested_at %}Cancellation requested{% else %}Cancel synchronization{% endif %}
-            </button>
-          </form>
-        {% endif %}
-      {% elif selected_run %}
-        <strong>Selected run {{ selected_run.get_status_display }}</strong>
-        <span>Run #{{ selected_run.pk }} · {{ selected_run.get_stage_display }}{% if selected_run.target_ip %} ({{ selected_run.target_ip }}){% endif %} · Finished {{ selected_run.finished_at|default:'time unavailable' }} · {{ selected_run.duration_seconds|default:'0' }} seconds · AssetExplorer {{ selected_run.assetexplorer_state }}</span>
-        {% if selected_run.status == 'cancelled' %}<strong role="status">Synchronization cancelled. Inventory already reconciled is not rolled back.</strong>{% endif %}
-      {% else %}
-        <strong>No completed synchronization history</strong>
-        <span>Use a confirmed manual run or the configured schedule to begin.</span>
-      {% endif %}
-    </div>
-    <div class="sync-worker-state">
-      {% if worker_state == 'queued' %}<i class="mdi mdi-circle-outline" aria-hidden="true"></i> Queued; worker not started
-      {% elif worker_state == 'running' %}<i class="mdi mdi-circle sync-live-dot" aria-hidden="true"></i> Synchronization running · Heartbeat {{ heartbeat_state }}
-      {% elif heartbeat_state == 'fresh' %}<i class="mdi mdi-circle" aria-hidden="true"></i> Recent worker heartbeat
-      {% elif heartbeat_state == 'stale' %}<i class="mdi mdi-circle-outline" aria-hidden="true"></i> Worker heartbeat stale · {{ state.last_heartbeat }}
-      {% else %}<i class="mdi mdi-circle-outline" aria-hidden="true"></i> Worker heartbeat unavailable{% endif %}
-      <span>
-        {% if state.schedule_enabled %}Schedule every {{ state.interval_minutes }} minutes · Next run {{ next_scheduled_run|default:'not scheduled' }}{% else %}Recurring schedule disabled{% endif %}
-      </span>
-    </div>
-  </section>
-  {% if state.last_enqueue_error %}
-    <div class="sync-alert sync-alert-warning" role="alert">{{ state.last_enqueue_error }}</div>
-  {% endif %}
-
-  <section class="sync-kpis" aria-label="Selected run totals">
-    <article class="sync-card sync-kpi sync-accent-blue">
-      <div class="sync-kpi-top"><span>Devices reconciled</span><i class="mdi mdi-server" aria-hidden="true"></i></div>
-      <strong class="sync-number">{{ selected_run.discovered|default:0 }}</strong>
-      <span class="sync-small">{{ families|length }} device families in selected history</span>
-    </article>
-    <article class="sync-card sync-kpi sync-accent-green">
-      <div class="sync-kpi-top"><span>Changes applied</span><i class="mdi mdi-sync" aria-hidden="true"></i></div>
-      <strong class="sync-number">{{ changes }}</strong>
-      <span class="sync-small">{{ selected_run.created|default:0 }} created · {{ selected_run.updated|default:0 }} updated · {{ selected_run.adopted|default:0 }} adopted</span>
-    </article>
-    <article class="sync-card sync-kpi sync-accent-orange">
-      <div class="sync-kpi-top"><span>Failed operations</span><i class="mdi mdi-alert-outline" aria-hidden="true"></i></div>
-      <strong class="sync-number">{{ selected_run.failed|default:0 }}</strong>
-      <span class="sync-small">{{ issues|length }} bounded issue groups shown below</span>
-    </article>
-    <article class="sync-card sync-kpi sync-accent-red">
-      <div class="sync-kpi-top"><span>Offline devices</span><i class="mdi mdi-lan-disconnect" aria-hidden="true"></i></div>
-      <strong class="sync-number">{{ selected_run.offline|default:0 }}</strong>
-      <span class="sync-small">Recorded during this historical run</span>
-    </article>
-  </section>
-
-  <div class="sync-columns">
-    <section class="sync-card sync-history" aria-labelledby="sync-history-title">
-      <div class="sync-panel-heading">
-        <h2 id="sync-history-title">Selected run by family</h2>
-        {% if selected_run %}<span class="sync-tag">Run #{{ selected_run.pk }}</span>{% endif %}
+  {% if active_run and active_run.status in "queued,running" %}
+    <section class="sync-live-banner" aria-live="polite">
+      <div>
+      <div id="live-banner-title" class="nbx-mono" style="font-weight: 600; font-size: 0.86rem;">
+        Run #{{ active_run.pk }} &mdash; {{ active_run.get_stage_display }} ({{ active_run.status }})
+        {% if cancel_run and cancel_run.cancellation_requested_at %} &bull; Cancellation requested{% endif %}
       </div>
-      <div class="sync-history-controls">
-        <form method="get">
-          <label for="sync-run-select">Recent completed runs</label>
-          <select id="sync-run-select" name="run" onchange="this.form.submit()">
-            {% for run in runs %}
-              <option value="{{ run.pk }}" {% if selected_run.pk == run.pk %}selected{% endif %}>
-                #{{ run.pk }} · {{ run.get_status_display }} · {{ run.finished_at|date:'Y-m-d H:i' }}
-              </option>
-            {% empty %}<option value="">No completed runs</option>{% endfor %}
-          </select>
-          <noscript><button type="submit">Show run</button></noscript>
-        </form>
-        <span class="sync-small">Latest success: {% if latest_success %}run #{{ latest_success.pk }} · {{ latest_success.finished_at }}{% else %}not recorded{% endif %}</span>
-      </div>
-      <div class="sync-families">
-        <div class="sync-bar-label"><span>{{ selected_run.discovered|default:0 }} devices processed</span><span>{{ completion_percent }}% reconciled</span></div>
-        <div class="sync-completion-bar" role="progressbar" aria-label="Devices reconciled" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ completion_percent }}">
-          <span style="width: {{ completion_percent }}%"></span>
-        </div>
-        {% if families %}
-          <div class="sync-family-row sync-family-heading" aria-hidden="true"><span>Family</span><span>Status</span><span>Devices</span><span>Changes</span></div>
-          {% for family in families %}
-            <div class="sync-family-row">
-              <span class="sync-family"><i class="mdi mdi-lan" aria-hidden="true"></i>{{ family.display_label }}</span>
-              <span class="sync-family-status sync-status-{{ family.status }}">{{ family.status|title }}</span>
-              <span>{{ family.discovered }}</span>
-              <span>{{ family.changes }}</span>
-            </div>
-          {% endfor %}
+      <div id="live-banner-meta" class="nbx-mono" style="font-size: 0.76rem; color: var(--nbx-muted);">
+        {% if cancel_run and cancel_run.cancellation_requested_at %}
+          Worker stop pending. Inventory already reconciled is not rolled back.
         {% else %}
-          <p class="sync-empty">No per-family results are available for this run.</p>
+          Auto-polling every 3s{% if active_run.target_ip %} &bull; Target: {{ active_run.target_ip }}{% endif %} &bull; {{ active_run.summary|default:"Waiting for worker output..." }}
         {% endif %}
       </div>
-    </section>
-
-    <section class="sync-card sync-health" aria-labelledby="sync-health-title">
-      <div class="sync-panel-heading"><h2 id="sync-health-title">Inventory health</h2><span class="sync-tag">Current NetBox</span></div>
-      {% if health.available %}
-        <div class="sync-health-chart">
-          <div class="sync-donut" data-health-chart role="img"
-               aria-label="Current health: {{ health.healthy }} healthy, {{ health.attention }} attention, {{ health.offline }} offline"
-               data-healthy="{{ health.healthy }}" data-attention="{{ health.attention }}" data-offline="{{ health.offline }}">
-            <svg viewBox="0 0 42 42" aria-hidden="true" focusable="false">
-              <circle class="sync-donut-track" cx="21" cy="21" r="15.9155"></circle>
-            </svg>
-            <div class="sync-donut-copy"><strong>{{ health.healthy_percent }}%</strong><span>healthy</span></div>
-          </div>
-          <dl class="sync-legend">
-            <div><dt><span class="sync-dot sync-dot-green"></span>Healthy</dt><dd>{{ health.healthy }}</dd></div>
-            <div><dt><span class="sync-dot sync-dot-orange"></span>Attention</dt><dd>{{ health.attention }}</dd></div>
-            <div><dt><span class="sync-dot sync-dot-red"></span>Offline</dt><dd>{{ health.offline }}</dd></div>
-          </dl>
-        </div>
-        <p class="sync-small">{{ health.total }} managed devices. Offline takes precedence over attention; detailed checks may overlap.</p>
-        {% for check in health.checks.values %}
-          {% if check.count %}
-            <div class="sync-health-item">
-              <i class="mdi mdi-identifier" aria-hidden="true"></i>
-              <div><strong>{{ check.label }}</strong><span>Current managed inventory</span></div>
-              {% if check.ids %}<a href="{{ check.url }}" aria-label="View {{ check.label }} devices">{{ check.count }}</a>{% else %}<strong>{{ check.count }}</strong>{% endif %}
-              {% if check.link_truncated %}<span class="sync-small">First 100 IDs linked</span>{% endif %}
-            </div>
-          {% endif %}
-        {% empty %}<p class="sync-empty">All managed devices passed the current health checks.</p>{% endfor %}
-      {% elif health is None %}
-        <p class="sync-empty"><i class="mdi mdi-lock-outline" aria-hidden="true"></i> Device-view permission is required for current health.</p>
-      {% else %}
-        <p class="sync-empty"><i class="mdi mdi-alert-circle-outline" aria-hidden="true"></i> {{ health.message }}</p>
+      </div>
+      {% if can_cancel and cancel_action %}
+        <form method="post" action="{{ cancel_action }}" data-inline-confirm-wrap>
+          {% csrf_token %}
+          <input type="hidden" name="confirm" value="yes">
+          <button type="button" class="nbx-btn nbx-btn--danger nbx-btn--sm" data-inline-confirm-open>Cancel Active Job</button>
+          <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+            <span>Cancel Run #{{ active_run.pk }}?</span>
+            <button type="submit" class="nbx-btn nbx-btn--danger nbx-btn--sm">Confirm Cancel</button>
+            <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Keep Running</button>
+          </span>
+        </form>
       {% endif %}
     </section>
-  </div>
+  {% endif %}
 
   {% if can_run %}
-    <section class="sync-card sync-single-device" aria-labelledby="sync-single-device-title">
-      <div class="sync-panel-heading">
-        <h2 id="sync-single-device-title">Single-device synchronization</h2>
-        <span class="sync-tag">Targeted IPv4</span>
-      </div>
-      <form method="post" action="{{ single_device_action }}" class="sync-single-device-form">
-        {% csrf_token %}
-        <input type="hidden" name="confirm" value="yes">
-        <div class="sync-single-field">
-          <label for="sync-target-ip">Target IPv4</label>
-          <input id="sync-target-ip" name="ip" type="text" inputmode="decimal" placeholder="192.0.2.10" required {% if active_run %}disabled{% endif %}>
+    <section class="sync-command-grid" aria-label="Execution Controls">
+      <div class="nbx-card">
+        <div style="margin-bottom: 0.65rem;">
+          <h2 class="nbx-card-title">Run Synchronization</h2>
+          <p class="nbx-card-sub">Choose scope and dispatch to the background worker queue.</p>
         </div>
-        <div class="sync-single-field">
-          <label for="sync-target-family">Device family</label>
-          <select id="sync-target-family" name="family" {% if active_run %}disabled{% endif %}>
+        <form class="sync-inline-form" method="post" action="{{ run_action }}" data-inline-confirm-wrap>
+          {% csrf_token %}
+          <input type="hidden" name="confirm" value="yes">
+          <select id="sync-run-mode" name="mode" aria-label="Synchronization mode">
+            <option value="pipeline">Full Sync (Discovery + vCenter + AssetExplorer)</option>
+            <option value="discovery">Discovery Only (BMCs, Switches, Infra)</option>
+            <option value="vcenter">vCenter Only (All Enabled vCenters)</option>
+            <option value="assetexplorer">AssetExplorer Enrichment Only</option>
+          </select>
+          <button type="button" class="nbx-btn nbx-btn--primary" data-inline-confirm-open
+                  {% if active_run %}disabled title="A synchronization is already queued or running"{% endif %}>
+            Start Sync
+          </button>
+          <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+            <span>Dispatch job now?</span>
+            <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm</button>
+            <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+          </span>
+        </form>
+      </div>
+
+      <div id="single-device-card" class="nbx-card">
+        <div style="margin-bottom: 0.65rem;">
+          <h2 class="nbx-card-title">Single-Device Sync</h2>
+          <p class="nbx-card-sub">Target one IPv4 address directly without scanning full ranges.</p>
+        </div>
+        <form class="sync-inline-form" method="post" action="{{ single_device_action }}" data-inline-confirm-wrap>
+          {% csrf_token %}
+          <input type="hidden" name="confirm" value="yes">
+          <input id="sync-single-ip" name="ip" type="text" required list="recent-device-list"
+                 placeholder="e.g. 172.31.10.24" class="nbx-mono" style="flex: 1 1 150px;"
+                 aria-label="Device IPv4 address">
+          {% if recent_device_targets %}
+            <datalist id="recent-device-list">
+              {% for target in recent_device_targets %}
+                <option value="{{ target }}">
+              {% endfor %}
+            </datalist>
+          {% endif %}
+          <select id="sync-single-family" name="family" aria-label="Device type">
             {% for key, label in single_device_families %}
               <option value="{{ key }}">{{ label }}</option>
             {% endfor %}
           </select>
-        </div>
-        <button class="sync-run-button" type="submit"
-                data-sync-confirm="Queue a targeted single-device synchronization for this IP?"
-                {% if active_run %}disabled title="A synchronization is already queued or running"{% endif %}>
-          <i class="mdi mdi-target" aria-hidden="true"></i>
-          Sync single device
-        </button>
-      </form>
+          <button type="button" class="nbx-btn" data-inline-confirm-open
+                  {% if active_run %}disabled title="A synchronization is already queued or running"{% endif %}>
+            Sync Device
+          </button>
+          <span class="nbx-inline-confirm is-hidden" data-inline-confirm-box>
+            <span>Sync this IP?</span>
+            <button type="submit" class="nbx-btn nbx-btn--primary nbx-btn--sm">Confirm</button>
+            <button type="button" class="nbx-btn nbx-btn--sm" data-inline-confirm-cancel>Cancel</button>
+          </span>
+        </form>
+      </div>
     </section>
   {% endif %}
 
-  <section class="sync-card sync-issues" aria-labelledby="sync-issues-title">
-    <div class="sync-panel-heading"><h2 id="sync-issues-title">Selected run issues</h2><span class="sync-small">Sanitized and bounded</span></div>
-    {% for issue in issues %}
-      <article class="sync-issue">
-        <span class="sync-issue-icon" aria-hidden="true"><i class="mdi mdi-alert-outline"></i></span>
-        <span class="sync-issue-category">{{ issue.category }}</span>
-        <div><span>{{ issue.message }}</span>{% if issue.source %}<small>{{ issue.source }}</small>{% endif %}</div>
-        <span class="sync-issue-count" title="Aggregated occurrences">×{{ issue.occurrences }}</span>
-      </article>
-    {% empty %}
-      <p class="sync-empty">No issues recorded for the selected run.</p>
-    {% endfor %}
+  <!-- KPI Strip -->
+  <section class="sync-kpi-grid" aria-label="Run Metrics">
+    <div class="sync-kpi-card">
+      <div class="sync-kpi-label">Selected Run Status</div>
+      <div class="sync-kpi-value">
+        <strong style="color: {% if selected_run and selected_run.status == 'succeeded' %}var(--nbx-accent){% elif selected_run and selected_run.status == 'failed' %}var(--nbx-err){% else %}var(--nbx-text){% endif %};">
+          {% if selected_run %}{{ selected_run.get_status_display }}{% else %}None{% endif %}
+        </strong>
+        <span class="nbx-mono" style="font-size: 0.74rem; color: var(--nbx-muted);">
+          {% if selected_run %}#{{ selected_run.pk }} &bull; {{ selected_run.duration_seconds|default:0 }}s{% endif %}
+        </span>
+      </div>
+    </div>
+    <div class="sync-kpi-card">
+      <div class="sync-kpi-label">Discovered / Processed</div>
+      <div class="sync-kpi-value">
+        <strong>{% if selected_run %}{{ selected_run.discovered }}{% else %}0{% endif %}</strong>
+        <span class="nbx-mono" style="font-size: 0.74rem; color: var(--nbx-muted);">{{ completion_percent }}%</span>
+      </div>
+    </div>
+    <div class="sync-kpi-card">
+      <div class="sync-kpi-label">Created / Updated / Adopted</div>
+      <div class="sync-kpi-value">
+        <strong>{{ changes }}</strong>
+        <span class="nbx-mono" style="font-size: 0.74rem; color: var(--nbx-accent);">
+          {% if selected_run %}+{{ selected_run.created }} / ~{{ selected_run.updated }}{% endif %}
+        </span>
+      </div>
+    </div>
+    <div class="sync-kpi-card">
+      <div class="sync-kpi-label">Schedule &amp; Next Run</div>
+      <div class="sync-kpi-value">
+        <strong>{% if state and state.schedule_enabled %}Enabled{% else %}Manual{% endif %}</strong>
+        <span class="nbx-mono" style="font-size: 0.74rem; color: var(--nbx-muted);">
+          {% if next_scheduled_run %}{{ next_scheduled_run|date:"H:i" }}{% else %}No timer{% endif %}
+        </span>
+      </div>
+    </div>
   </section>
-  <p class="sync-footnote">Historical run results and current inventory health are evaluated independently. This page never performs discovery in the web process.</p>
+
+  <!-- Master-Detail History + Run Inspector -->
+  <section class="sync-split-grid">
+    <div class="nbx-card nbx-card--flush">
+      <div class="nbx-card-header">
+        <div>
+          <h2>Run History</h2>
+          <p class="nbx-card-sub">Click any row to view its sanitized logs, issues, and family breakdown.</p>
+        </div>
+      </div>
+      {% if runs %}
+        <div class="nbx-table-wrap">
+          <table class="nbx-table">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Stage</th>
+                <th>Status</th>
+                <th>Duration</th>
+                <th>Changes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for run in runs %}
+                <tr class="nbx-row-clickable{% if selected_run and run.pk == selected_run.pk %} sync-run-row-active{% endif %}"
+                    data-row-href="?run={{ run.pk }}">
+                  <td class="nbx-mono" style="font-weight: 600;">
+                    <a href="?run={{ run.pk }}" style="color: inherit; text-decoration: none;">#{{ run.pk }}</a>
+                  </td>
+                  <td class="nbx-mono">
+                    {{ run.get_stage_display }}
+                    {% if run.target_ip %}<div style="font-size: 0.72rem; color: var(--nbx-muted);">{{ run.target_ip }}</div>{% endif %}
+                  </td>
+                  <td>
+                    <span class="nbx-pill {% if run.status == 'succeeded' %}nbx-pill--ok{% elif run.status == 'failed' %}nbx-pill--err{% elif run.status == 'partial' %}nbx-pill--warn{% else %}nbx-pill--muted{% endif %}">
+                      {{ run.get_status_display }}
+                    </span>
+                  </td>
+                  <td class="nbx-mono">{{ run.duration_seconds|default:0 }}s</td>
+                  <td class="nbx-mono">{{ run.created|add:run.updated|add:run.adopted }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="sync-empty">No completed synchronization runs yet. Use Start Sync above to queue the first run.</p>
+      {% endif %}
+    </div>
+
+    <!-- Right Inspector: Logs, Issues & Families -->
+    <div class="nbx-card nbx-card--flush sync-logs">
+      <div class="nbx-card-header">
+        <div>
+          <h2 class="nbx-mono">
+            {% if selected_run %}Run #{{ selected_run.pk }} Inspector{% else %}Run Inspector{% endif %}
+          </h2>
+          {% if selected_run %}
+            <p class="nbx-card-sub nbx-mono">{{ selected_run.finished_at|default:selected_run.queued_at }} &bull; {{ selected_run.summary }}</p>
+          {% endif %}
+        </div>
+        <div class="nbx-subtabs" role="tablist" aria-label="Run Inspector Tabs">
+          <button type="button" class="nbx-subtab is-active" data-insp-tab="logs">Logs ({{ run_logs|length }})</button>
+          <button type="button" class="nbx-subtab" data-insp-tab="issues">Issues ({{ issues|length }})</button>
+          <button type="button" class="nbx-subtab" data-insp-tab="families">Families ({{ families|length }})</button>
+        </div>
+      </div>
+
+      <div style="padding: 0.9rem 1.05rem;">
+        <!-- Pane 1: Logs -->
+        <div data-insp-pane="logs" style="display: grid; gap: 0.6rem;">
+          {% if run_logs %}
+            <div style="display: flex; gap: 0.5rem;">
+              <input id="sync-log-filter" type="text" placeholder="Filter log lines..." class="nbx-mono"
+                     style="flex: 1; padding: 0.36rem 0.6rem; border-radius: 6px; border: 1px solid var(--nbx-border); background: var(--nbx-surface-alt); color: var(--nbx-text); font-size: 0.78rem;">
+              <button type="button" class="nbx-btn nbx-btn--sm" data-copy-logs>Copy Logs</button>
+            </div>
+            <pre id="sync-logs-pre" class="sync-logs-body">{% for line in run_logs %}{{ line }}
+{% endfor %}</pre>
+          {% else %}
+            <p class="sync-empty">No worker log entries recorded for this run.</p>
+          {% endif %}
+        </div>
+
+        <!-- Pane 2: Issues with 1-Click Re-sync -->
+        <div data-insp-pane="issues" class="is-hidden" style="display: grid; gap: 0.55rem;">
+          {% for issue in issues %}
+            <article class="sync-issue-row">
+              <div style="min-width: 0;">
+                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem;">
+                  <span class="nbx-pill {% if issue.severity == 'error' %}nbx-pill--err{% else %}nbx-pill--warn{% endif %}">{{ issue.category }}</span>
+                  {% if issue.source %}<span class="nbx-mono" style="font-size: 0.76rem; font-weight: 600;">{{ issue.source }}</span>{% endif %}
+                  <span class="nbx-mono" style="font-size: 0.72rem; color: var(--nbx-muted);">&times;{{ issue.occurrences }}</span>
+                </div>
+                <div style="margin-top: 0.3rem; font-size: 0.8rem;">{{ issue.message }}</div>
+              </div>
+              {% if can_run and issue.resync_ip %}
+                <button type="button" class="nbx-btn nbx-btn--sm" data-resync-ip="{{ issue.resync_ip }}">
+                  Re-sync
+                </button>
+              {% endif %}
+            </article>
+          {% empty %}
+            <p class="sync-empty">Zero issues recorded for the selected run.</p>
+          {% endfor %}
+        </div>
+
+        <!-- Pane 3: Per-Family Results + Health -->
+        <div data-insp-pane="families" class="is-hidden" style="display: grid; gap: 0.75rem;">
+          {% if families %}
+            <div class="nbx-table-wrap">
+              <table class="nbx-table">
+                <thead><tr><th>Family</th><th>Status</th><th>Discovered</th><th>Changes</th><th>Failed</th></tr></thead>
+                <tbody>
+                  {% for fam in families %}
+                    <tr>
+                      <td style="font-weight: 600;">{{ fam.display_label }}</td>
+                      <td><span class="nbx-pill {% if fam.status == 'succeeded' %}nbx-pill--ok{% elif fam.status == 'failed' %}nbx-pill--err{% else %}nbx-pill--muted{% endif %}">{{ fam.status }}</span></td>
+                      <td class="nbx-mono">{{ fam.discovered }}</td>
+                      <td class="nbx-mono">{{ fam.changes }}</td>
+                      <td class="nbx-mono">{{ fam.failed }}</td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          {% else %}
+            <p class="sync-empty">No per-family breakdown recorded for this run.</p>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  {% if health and health.available %}
+    <section class="nbx-card" aria-label="NetBox Inventory Health">
+      <div class="sync-donut-wrap">
+        <div class="sync-donut" data-health-chart role="img" aria-label="NetBox inventory health distribution"
+             data-healthy="{{ health.healthy }}" data-attention="{{ health.attention }}" data-offline="{{ health.offline }}">
+          <svg viewBox="0 0 96 96" aria-hidden="true">
+            <circle class="sync-donut-track" cx="48" cy="48" r="38"></circle>
+          </svg>
+          <div class="sync-donut-center">
+            <strong>{{ health.total|default:0 }}</strong>
+            <span>Devices</span>
+          </div>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; gap: 0.65rem 1.4rem; font-size: 0.82rem;">
+          <div><span class="nbx-pill nbx-pill--ok">Healthy: {{ health.healthy }}</span></div>
+          <div><span class="nbx-pill nbx-pill--warn">Needs Attention: {{ health.attention }}</span></div>
+          <div><span class="nbx-pill nbx-pill--err">Offline: {{ health.offline }}</span></div>
+        </div>
+      </div>
+    </section>
+  {% endif %}
 </main>
 {% endblock %}
 
 {% block javascript %}
   <script src="{% static 'netbox_sync_plugin/operations.js' %}" defer></script>
+  <script src="{% static 'netbox_sync_plugin/operations-poll.js' %}" defer></script>
 {% endblock %}

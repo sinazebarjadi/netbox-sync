@@ -536,14 +536,25 @@ def sync_host_ethernet(host_adapters, mac_map=None, switch_by_ip=None,
 
 def _ensure_ilo_interface(api, dev_id, name="iLO", mac=None):
     """Create/update the iLO interface on a host device. Returns iface id."""
+    from netbox_sync.netbox import ensure_interface_mac
     existing = api.dcim.interfaces.get(device_id=dev_id, name=name)
     desc = f"MAC={_norm_mac(mac)}" if mac else ""
     payload = {"device": dev_id, "name": name, "type": "1000base-t",
                "enabled": True, "description": desc[:200], "mgmt_only": True}
     if existing:
         api.dcim.interfaces.update([{"id": existing.id, **payload}])
-        return existing.id
-    return api.dcim.interfaces.create(payload).id
+        iface_id = existing.id
+    else:
+        existing = api.dcim.interfaces.create(payload)
+        iface_id = existing.id
+    if mac and iface_id:
+        try:
+            ensure_interface_mac("dcim.interface", iface_id, mac,
+                                 description="netbox-sync: iLO BMC",
+                                 iface_obj=existing, api=api)
+        except Exception:
+            pass
+    return iface_id
 
 
 def sync_ilo_cabling(ilo_records, mac_map=None, switch_by_ip=None,

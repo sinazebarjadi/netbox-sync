@@ -35,6 +35,7 @@ netbox-sync.lock
 build/
 dist/
 *.egg-info/
+/netbox_sync_plugin-[0-9]*/
 .pytest_cache/
 .coverage
 

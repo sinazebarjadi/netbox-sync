@@ -675,3 +675,60 @@ def test_exact_serial_still_wins_over_suffix(monkeypatch):
     _patch_fetch(monkeypatch, [rec])
     ae_sync.sync_assetexplorer()
     assert ep.updated[0]["id"] == 1
+
+
+def test_failed_asset_write_reported(monkeypatch):
+    _patch_helpers(monkeypatch, FakeEndpoint([]))
+    _patch_fetch(monkeypatch, [_normalize(_asset())])
+    def fail(*args):
+        raise RuntimeError("write rejected")
+    monkeypatch.setattr(ae_sync, "_create_device", fail)
+    result = ae_sync.sync_assetexplorer()
+    assert result["failed"] == 1 and result["completed"] == 0
+
+
+def test_assetexplorer_assigns_and_backfills_platform(monkeypatch):
+    existing_sw = FakeRecord(
+        10,
+        name="Branch-SW01",
+        serial="EXIST001",
+        asset_tag="1234",
+        site=SimpleNamespace(id=1, name="HQ"),
+        role=SimpleNamespace(name="Switch"),
+        device_type=SimpleNamespace(model="C9200L-48P-4X-E V02", manufacturer=SimpleNamespace(name="Cisco")),
+        platform=None,
+        custom_fields={"ae_asset_id": "1"},
+    )
+    ep = FakeEndpoint([existing_sw])
+    platforms_ep = FakeEndpoint([])
+    _patch_helpers(monkeypatch, ep)
+    monkeypatch.setattr(
+        ae_sync,
+        "get_netbox",
+        lambda: SimpleNamespace(
+            dcim=SimpleNamespace(
+                devices=ep,
+                platforms=platforms_ep,
+                manufacturers=FakeEndpoint([FakeRecord(1, name="Cisco", slug="cisco")]),
+            ),
+        ),
+    )
+    monkeypatch.setattr(ae_sync, "get_or_create_manufacturer", lambda name: 1)
+    monkeypatch.setattr(ae_sync, "get_or_create_platform", lambda name, manufacturer_id=None: (
+        platforms_ep.create({"name": name}).id
+    ))
+    new_router = _normalize(_asset(
+        name="Edge-RTR01",
+        org_serial_number="MTK998877",
+        asset_tag="5678",
+        product_type={"name": "Router", "internal_name": None},
+        product={"name": "MIKROTIK CCR-1016", "part_no": "CCR1016-12G", "manufacturer": {"name": "MIKROTIK"}},
+    ))
+    _patch_fetch(monkeypatch, [new_router])
+    ae_sync.sync_assetexplorer()
+    assert len(ep.created) == 1
+    assert ep.created[0]["platform"] is not None
+    assert any(u["id"] == 10 and u.get("platform") is not None for u in ep.updated)
+    created_names = [p["name"] for p in platforms_ep.created]
+    assert "MikroTik RouterOS" in created_names
+    assert "Cisco IOS-XE" in created_names

@@ -19,7 +19,7 @@ SESSION_CASES = (
     ("hikvision", "hikvision", "HikvisionSession", "HIKVISION", 80, "/ISAPI/System/deviceInfo"),
     ("dahua", "dahua", "DahuaSession", "DAHUA", 80, "/cgi-bin/magicBox.cgi?action=getSystemInfo"),
     ("unv", "unv", "UnvSession", "UNV", 80, "/LAPI/V1.0/System/DeviceInfo"),
-    ("fortiweb", "fortiweb", "FortiWebSession", "FORTIWEB", 58291, "/api/v2.0/system/status"),
+    ("fortiweb", "fortiweb", "FortiWebSession", "FORTIWEB", 58291, "/api/v2.0/system/status.systemstatus"),
     ("fmc", "ftd", "FMCSession", "FMC", 443, "/api/fmc_config/v1/domain/selected-domain/info/health"),
     ("unifi", "unifi", "UniFiSession", "UNIFI", 8443, "/api/self/sites"),
 )

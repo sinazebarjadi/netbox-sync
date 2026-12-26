@@ -7,9 +7,11 @@ from django.db.models.deletion import ProtectedError
 from netbox_sync_plugin.catalog_models import SyncCollectorProfile, SyncMapping
 
 from netbox_sync_plugin.models import (
-    SyncConfigurationActivation, SyncConfigurationEvent, SyncConfigurationRevision,
-    SyncConfigurationState, SyncConnectionTest, SyncCredential,
-    SyncCredentialVersion, SyncRun, SyncState,
+    DeviceVulnerability, SyncConfigurationActivation, SyncConfigurationEvent,
+    SyncConfigurationRevision, SyncConfigurationState, SyncConnectionTest,
+    SyncCredential, SyncCredentialVersion, SyncRun, SyncState,
+    VulnerabilityAdvisory, VulnerabilityScanRun, VulnerabilitySource,
+    VulnerabilityState,
 )
 
 
@@ -21,6 +23,8 @@ def configuration_tables():
         SyncConfigurationRevision, SyncCredential, SyncCredentialVersion,
         SyncConfigurationState, SyncConfigurationActivation, SyncConfigurationEvent,
         SyncState, SyncRun, SyncConnectionTest, SyncCollectorProfile, SyncMapping,
+        VulnerabilityState, VulnerabilitySource, VulnerabilityAdvisory,
+        VulnerabilityScanRun, DeviceVulnerability,
     )
     with connection.schema_editor() as editor:
         editor.create_model(Permission)
