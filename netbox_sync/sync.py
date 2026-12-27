@@ -238,6 +238,25 @@ def _collect_parallel(probes, collect_fn, *, key_fn=lambda p: p["ip"],
     return results
 
 
+def _is_empty_camera_slot(cam):
+    """True when an NVR channel carries no identifying data at all.
+
+    An unpopulated NVR slot has no IP, no serial, no model and no MAC — only a
+    generic label ("IPCamera 17", "Channel15"). Such a slot must never become a
+    NetBox device. Any one identifier is enough to treat the channel as a real
+    camera (Hikvision keeps a configured channel's IP even when the camera is
+    merely offline, so an empty slot is genuinely blank).
+    """
+    if not isinstance(cam, dict):
+        return True
+    try:
+        return not any((cam.get(k) or "").strip() if isinstance(cam.get(k), str)
+                       else cam.get(k)
+                       for k in ("serial", "ip", "model", "mac"))
+    except (AttributeError, TypeError):
+        return False
+
+
 def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
                  switch_by_ip, api):
     """Process one NVR family end to end (Hikvision / Dahua / Uniview):
@@ -311,6 +330,12 @@ def process_nvrs(probes, collect_fn, ensure_fn, family, mac_map,
         seen_camera_serials = set()
         seen_camera_channels = set()
         for cam in data["cameras"]:
+            # Shared guard for every NVR family: an empty channel slot has no
+            # IP, serial, model or MAC and must never become a NetBox device.
+            if _is_empty_camera_slot(cam):
+                log("DEBUG", f"  {family} NVR {ip}: skipping empty channel "
+                             f"{cam.get('channel')}: {cam.get('name')!r}")
+                continue
             serial = (cam.get("serial") or "").strip()
             if serial:
                 # what the NVR reported — independent of sync success, so a

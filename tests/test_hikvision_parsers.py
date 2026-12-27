@@ -42,9 +42,14 @@ def test_hikvision_collect_retries_per_channel_deviceinfo(monkeypatch):
             if path == "/ISAPI/System/deviceInfo":
                 return "<DeviceInfo><deviceName>N</deviceName></DeviceInfo>"
             if path == "/ISAPI/ContentMgmt/InputProxy/channels":
+                # A real camera always carries at least an IP in the channel
+                # list; the empty slot has nothing at all.
                 return ("<InputProxyChannelList><InputProxyChannel>"
-                        "<id>3</id><name>C3</name></InputProxyChannel>"
-                        "</InputProxyChannelList>")
+                        "<id>3</id><name>C3</name>"
+                        "<sourceInputPortDescriptor>"
+                        "<ipAddress>192.0.2.30</ipAddress>"
+                        "</sourceInputPortDescriptor>"
+                        "</InputProxyChannel></InputProxyChannelList>")
             if path == "/ISAPI/ContentMgmt/InputProxy/channels/status":
                 return ("<InputProxyChannelStatusList><InputProxyChannelStatus>"
                         "<id>3</id><online>true</online>"
@@ -79,8 +84,11 @@ def test_hikvision_collect_tolerates_persistent_deviceinfo_failure(monkeypatch):
                 return "<DeviceInfo><deviceName>N</deviceName></DeviceInfo>"
             if path == "/ISAPI/ContentMgmt/InputProxy/channels":
                 return ("<InputProxyChannelList><InputProxyChannel>"
-                        "<id>3</id><name>C3</name></InputProxyChannel>"
-                        "</InputProxyChannelList>")
+                        "<id>3</id><name>C3</name>"
+                        "<sourceInputPortDescriptor>"
+                        "<ipAddress>192.0.2.30</ipAddress>"
+                        "</sourceInputPortDescriptor>"
+                        "</InputProxyChannel></InputProxyChannelList>")
             if path == "/ISAPI/ContentMgmt/InputProxy/channels/status":
                 return ("<InputProxyChannelStatusList/>")
             if path.endswith("/deviceInfo"):

@@ -212,20 +212,21 @@ def _extract_nvr_serial(raw_serial):
 def _is_placeholder_camera(cam):
     """Detect empty/unconfigured NVR channels that should NOT become devices.
 
-    A placeholder has no meaningful identification data — no serial, no IP,
-    no model, no real name (just "ChannelXX"). These are empty NVR slots
-    that must never create NetBox devices."""
+    An empty slot has no identifying data at all: no IP, no serial, no model
+    and no MAC. If a channel carries ANY of those it is a real, attached
+    camera (Hikvision keeps a configured channel's IP even when the camera is
+    merely offline, so a truly empty slot is genuinely blank). A bare label —
+    "IPCamera 17", "Camera 01", "Channel15" — is never evidence on its own.
+    """
     serial = (cam.get("serial") or "").strip()
     ip = (cam.get("ip") or "").strip()
     model = (cam.get("model") or "").strip()
-    name = (cam.get("name") or "").strip()
-    # If it has any real identifier, it's a real camera
-    if serial or ip or model:
+    mac = (cam.get("mac") or "").strip()
+    # Any real identifier -> a real camera.
+    if serial or ip or model or mac:
         return False
-    # If the name is just a channel placeholder pattern, skip it
-    if not name or name.lower().startswith("channel"):
-        return True
-    return False
+    # Nothing at all: this is an empty channel slot.
+    return True
 
 
 def hikvision_collect(ip):
@@ -246,12 +247,11 @@ def hikvision_collect(ip):
         except Exception as exc:
             log("WARN", f"  hikvision channel status failed for {ip}: {exc}")
             status = {}
+        # Enrich every channel first (status + per-channel deviceInfo). The
+        # emptiness test runs AFTER this because some NVRs only expose the
+        # camera IP through the channel list while others expose it only via
+        # the proxied deviceInfo — so we must enrich before deciding.
         for cam in cameras:
-            # Skip placeholder/empty channels — never create devices for them
-            if _is_placeholder_camera(cam):
-                log("DEBUG", f"  hikvision: skipping placeholder channel "
-                             f"{cam.get('channel')}: {cam.get('name')!r}")
-                continue
             cam["online"] = status.get(cam["channel"], False)
             cam["mac"] = None
             if cam.get("channel"):
@@ -300,6 +300,17 @@ def hikvision_collect(ip):
                 raw_serial = ci.get("serial") or cam.get("serial")
                 cam["serial"] = _extract_camera_serial(raw_serial)
                 cam["firmware"] = ci.get("firmware") or cam.get("firmware")
+        # Drop empty/unconfigured slots: no IP, no serial, no model and no MAC.
+        # These are unpopulated NVR channels ("IPCamera 17", "Channel15") that
+        # must never become NetBox devices.
+        kept = []
+        for cam in cameras:
+            if _is_placeholder_camera(cam):
+                log("DEBUG", f"  hikvision: skipping empty channel "
+                             f"{cam.get('channel')}: {cam.get('name')!r}")
+                continue
+            kept.append(cam)
+        cameras = kept
         log("INFO", f"  hikvision: {len(cameras)} cameras "
                     f"({sum(1 for c in cameras if c['online'])} online, "
                     f"{sum(1 for c in cameras if c.get('mac'))} with MAC)")

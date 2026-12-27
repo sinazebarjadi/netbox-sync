@@ -1753,7 +1753,12 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
     field. cam_mac is set only when the collector supplies a real MAC —
     Dahua's ONVIF-registered cameras usually have none."""
     from netbox_sync.config import HIKVISION_CAMERA_ROLE
-    serial = (cam.get("serial") or "").strip()
+    from netbox_sync.collectors.hikvision import _extract_camera_serial
+    # Defence in depth: never trust the collector to have normalized this.
+    # A raw combined string ("DS-2CD...AAWRJ21083400") must be reduced to the
+    # hardware serial ("J21083400") before it reaches NetBox.
+    raw_serial = (cam.get("serial") or "").strip()
+    serial = (_extract_camera_serial(raw_serial) or "").strip()
     role = role_name or HIKVISION_CAMERA_ROLE
     mfr_id = get_or_create_manufacturer(manufacturer or "Hikvision")
     role_id = get_or_create_role(role, "4a90d9")
@@ -1773,6 +1778,15 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
     dev = None
     if not _invalid_serial(serial):
         dev = find_device(serial, role_name=role)
+        # An earlier run may have stored the raw combined string on the device
+        # itself (device.serial == "DS-2CD...AAWR..."). Looking up only the
+        # normalized serial would miss it and create a duplicate, so try the
+        # raw form too and migrate it in place.
+        if dev is None and raw_serial and raw_serial != serial:
+            dev = find_device(raw_serial, role_name=role)
+            if dev is not None:
+                log("INFO", f"  camera matched by raw serial; normalizing "
+                            f"{raw_serial} -> {serial} (id={dev.id})")
         # A truncated NVR serial can be shared by cameras at DIFFERENT sites
         # (e.g. '771948' on both a Hamedan and a Zahedan camera). Adopting a
         # device from another site makes the two sites fight over it: each
@@ -1807,6 +1821,33 @@ def ensure_camera_device(cam, nvr_name, role_name=None, manufacturer="Hikvision"
                                 f"at another site (id={dev.id}) — creating a "
                                 f"new camera at site {site_id} instead")
                     dev = None
+    if dev is None:
+        # Slot match: a camera is unambiguously the same device when this NVR
+        # owns the same channel. This heals two production cases:
+        #   1. the collector returned no serial this run (proxied deviceInfo
+        #      failed), so find_device() could not match by serial;
+        #   2. an earlier run left cam_serial holding the raw combined blob,
+        #      which makes name+site adoption (below) skip the real device and
+        #      spawn a duplicate.
+        # Channel numbers repeat across NVRs, so cam_nvr MUST also match.
+        try:
+            for d in api.dcim.devices.filter(site_id=site_id, role_id=role_id):
+                dcf = d.custom_fields or {}
+                if (dcf.get("cam_nvr") == nvr_name
+                        and str(dcf.get("cam_channel")) == str(ch)
+                        and ch is not None):
+                    dev = d
+                    log("INFO", f"  camera matched by NVR+channel "
+                                f"{nvr_name}/{ch}: id={dev.id}")
+                    break
+        except Exception:
+            pass
+    if dev is not None and _invalid_serial(serial):
+        # No serial from the collector — recover it from the device we matched
+        # (device.serial is authoritative and already normalized).
+        recovered = _extract_camera_serial(getattr(dev, "serial", None)) or ""
+        if recovered.strip():
+            serial = recovered.strip()
     if dev is None:
         for cand in names:
             # adopt by name+site+role only when the candidate has no
