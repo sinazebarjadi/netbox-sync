@@ -329,3 +329,70 @@ def test_probe_fortigate_fails_fast_on_auth_rejection(monkeypatch):
     monkeypatch.setattr(mod, "FortiGateSession", RejectingSession)
     assert mod.probe_fortigate("10.0.0.1", retries=2, retry_delay=3) is None
     assert sleeps == []
+
+
+def test_sync_nat_ips_and_services_reuse_single_ip_index_and_skip_unchanged(monkeypatch):
+    from types import SimpleNamespace
+    from netbox_sync import ipam, netbox
+
+    filter_calls = []
+    ip_updates = []
+    svc_updates = []
+
+    class FakeIP:
+        def __init__(self, id, address, description="", nat_inside=None):
+            self.id = id
+            self.address = address
+            self.description = description
+            self.nat_inside = nat_inside
+
+        def delete(self):
+            pass
+
+    class FakeSvc:
+        def __init__(self, id, name, protocol, ports, description, ipaddresses):
+            self.id = id
+            self.name = name
+            self.protocol = protocol
+            self.ports = ports
+            self.description = description
+            self.ipaddresses = ipaddresses
+
+    items = [
+        FakeIP(1, "192.0.2.10/32", "netbox-sync: nat web TCP port 443 enable", nat_inside=FakeIP(2, "10.0.0.10/32")),
+        FakeIP(2, "10.0.0.10/32", "netbox-sync: nat inside web"),
+    ]
+    svc_rec = FakeSvc(7, "web", "tcp", [443], "netbox-sync: nat web -> 10.0.0.10:443 (enable)", [1])
+
+    class FakeIPEP:
+        def filter(self):
+            filter_calls.append(1)
+            return list(items)
+
+        def update(self, payload):
+            ip_updates.append(payload)
+
+        def create(self, payload):
+            rec = FakeIP(len(items) + 1, payload["address"], payload["description"])
+            items.append(rec)
+            return rec
+
+    class FakeSvcEP:
+        def get(self, **kw):
+            return svc_rec if kw.get("name") == "web" else None
+
+        def update(self, payload):
+            svc_updates.append(payload)
+
+    api = SimpleNamespace(ipam=SimpleNamespace(ip_addresses=FakeIPEP(), services=FakeSvcEP()))
+    monkeypatch.setattr(netbox, "get_netbox", lambda: api)
+
+    vips = [{"name": "web", "extip": "192.0.2.10", "mappedip": ["10.0.0.10"], "protocol": "tcp", "extport": 443, "status": "enable"}]
+    idx = ipam.build_ip_bare_index(api)
+    seen = ipam.sync_nat_ips(vips, [], ip_index=idx)
+    ipam.sync_nat_services(99, vips, ip_index=idx)
+    ipam.sweep_nat_ips(seen, ip_index=idx)
+
+    assert len(filter_calls) == 1
+    assert ip_updates == []
+    assert svc_updates == []

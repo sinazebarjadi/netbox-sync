@@ -107,3 +107,16 @@ def test_is_port_open_fast_fails_on_connection_refused(monkeypatch):
     assert utils.is_port_open("192.0.2.99", 443, timeout=5, retries=3, retry_delay=2) is False
     assert len(attempts) == 1
     assert sleeps == []
+
+
+def test_snapshot_prioritizes_real_errors_over_unreachable_when_capped():
+    r = report.RunReporter(max_issues=2)
+    r.record_probe_failure("cisco_switches", "172.31.1.10", "unreachable", "port 22 closed")
+    r.record_probe_failure("cisco_switches", "172.31.1.11", "unreachable", "port 22 closed")
+    r.record_processing_failure("assetexplorer", "ae", "timeout")
+    snap = r.snapshot()
+    assert len(snap["issues"]) == 2
+    assert snap["issues"][0]["family"] == "assetexplorer"
+    assert snap["issues"][0]["severity"] == "error"
+    assert snap["issues"][1]["category"] == "unreachable"
+    assert snap["issues"][1]["severity"] == "warning"

@@ -58,6 +58,7 @@ from netbox_sync.ipam import (_prefix_from_ip, _iface_addr_with_prefixlen,
                               ensure_prefix, ensure_host_ip,
                               PrefixLookup, _prefix_masklen,
                               sweep_collected_prefixes, sweep_stale_host_ips,
+                              build_ip_bare_index,
                               sync_nat_ips, sweep_nat_ips,
                               sync_nat_services, sweep_nat_services,
                               sync_device_services,
@@ -903,6 +904,7 @@ def run_sync():
     reporter.start_family("fortigates", "FortiGates")
     live_fortigate_ips = {h["ip"] for h in found["fortigates"]}
     nat_seen = set()
+    nat_ip_index = None
     fortigate_collected = _collect_parallel(found["fortigates"], fortigate_collect)
     for idx, probe in enumerate(found["fortigates"]):
         ip = probe["ip"]
@@ -1115,8 +1117,10 @@ def run_sync():
         # addresses (per-port fidelity via NetBox Services); pools plain
         fw = data.get("firewall") or {}
         try:
-            nat_seen.update(sync_nat_ips(fw.get("vips"), fw.get("ippools")))
-            svc_seen = sync_nat_services(dev_id, fw.get("vips"))
+            if nat_ip_index is None and (fw.get("vips") or fw.get("ippools")):
+                nat_ip_index = build_ip_bare_index(api)
+            nat_seen.update(sync_nat_ips(fw.get("vips"), fw.get("ippools"), ip_index=nat_ip_index))
+            svc_seen = sync_nat_services(dev_id, fw.get("vips"), ip_index=nat_ip_index)
             sweep_nat_services(dev_id, svc_seen)
             log("INFO", f"  [OK] FortiGate {ip} — {len(fw.get('vips') or [])} vips, "
                         f"{len(fw.get('ippools') or [])} pools -> IPAM + services")
@@ -1159,7 +1163,7 @@ def run_sync():
 
     if found["fortigates"]:
         try:
-            sweep_nat_ips(nat_seen)
+            sweep_nat_ips(nat_seen, ip_index=nat_ip_index)
         except Exception as e:
             log("ERROR", f"  NAT IP sweep failed: {e}")
             record_processing_failure("fortigates", ip, classify_error(e))

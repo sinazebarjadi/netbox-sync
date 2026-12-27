@@ -29,35 +29,61 @@ def _nat_desc(entry):
     return " ".join(parts)[:200]
 
 
-def _find_ip_by_bare(api, bare):
+def build_ip_bare_index(api=None):
+    """Fetch all IPAM addresses once and index by bare IP (no mask)."""
+    api = api or netbox.get_netbox()
+    index = {}
+    for r in api.ipam.ip_addresses.filter():
+        bare = str(r.address).split("/")[0]
+        index.setdefault(bare, r)
+    return index
+
+
+def _find_ip_by_bare(api, bare, ip_index=None):
     """Find an IPAM address by its bare IP (no mask) — client-side match so
     it behaves identically on any NetBox address-filter semantics."""
+    if ip_index is not None:
+        return ip_index.get(bare)
     for r in api.ipam.ip_addresses.filter():
         if str(r.address).split("/")[0] == bare:
             return r
     return None
 
 
-def _ensure_ipam_address(address, description):
+def _ensure_ipam_address(address, description, ip_index=None):
     """Get-or-create a plain IPAM address (any-mask reuse); refresh the
-    description only on marked records."""
+    description only on marked records when it actually changed."""
     api = netbox.get_netbox()
     bare = address.split("/")[0]
-    existing = _find_ip_by_bare(api, bare)
+    existing = _find_ip_by_bare(api, bare, ip_index=ip_index)
     if existing:
-        if (getattr(existing, "description", None) or "").startswith("netbox-sync:"):
+        cur_desc = getattr(existing, "description", None) or ""
+        if cur_desc.startswith("netbox-sync:") and cur_desc != description:
             api.ipam.ip_addresses.update([{"id": existing.id,
                                            "description": description}])
+            existing.description = description
         return existing
-    return api.ipam.ip_addresses.create({
+    created = api.ipam.ip_addresses.create({
         "address": address, "status": "active", "description": description})
+    if ip_index is not None:
+        ip_index[bare] = created
+    return created
 
 
-def sync_nat_ips(vips, pools):
+def _nat_inside_id(rec):
+    val = getattr(rec, "nat_inside", None)
+    if val is None or isinstance(val, int):
+        return val
+    return getattr(val, "id", None)
+
+
+def sync_nat_ips(vips, pools, ip_index=None):
     """Model FortiGate NAT in IPAM: external VIP addresses with nat_inside
     pointing at their mapped (inside) addresses; SNAT pools as plain
     addresses. Returns the set of bare IPs seen (for sweeping)."""
     api = netbox.get_netbox()
+    if ip_index is None and (vips or pools):
+        ip_index = build_ip_bare_index(api)
     seen = set()
     for v in vips or []:
         ext_ip = (v.get("extip") or "").strip()
@@ -70,12 +96,14 @@ def sync_nat_ips(vips, pools):
             inside_ip = mapped[0]
             inside_id = _ensure_ipam_address(
                 f"{inside_ip}/32",
-                f"{NAT_MARKER}inside {v.get('name')}").id
+                f"{NAT_MARKER}inside {v.get('name')}",
+                ip_index=ip_index).id
             seen.add(inside_ip)
-        ext_rec = _ensure_ipam_address(f"{ext_ip}/32", _nat_desc(v))
-        if inside_id:
+        ext_rec = _ensure_ipam_address(f"{ext_ip}/32", _nat_desc(v), ip_index=ip_index)
+        if inside_id and _nat_inside_id(ext_rec) != inside_id:
             api.ipam.ip_addresses.update(
                 [{"id": ext_rec.id, "nat_inside": inside_id}])
+            ext_rec.nat_inside = inside_id
     for p in pools or []:
         sip = (p.get("startip") or "").strip()
         if not sip:
@@ -84,21 +112,26 @@ def sync_nat_ips(vips, pools):
         _ensure_ipam_address(
             f"{sip}/32",
             f"{NAT_MARKER}{p.get('name')} (pool {p.get('type')}, "
-            f"{sip}-{p.get('endip')})")
+            f"{sip}-{p.get('endip')})",
+            ip_index=ip_index)
     return seen
 
 
-def sweep_nat_ips(seen_bare_ips):
+def sweep_nat_ips(seen_bare_ips, ip_index=None):
     """Delete marker-owned NAT addresses not seen this run. Global scope —
     the caller passes the union of all FortiGates' seen IPs."""
     api = netbox.get_netbox()
-    for ip in list(api.ipam.ip_addresses.filter()):
+    records = list(ip_index.values()) if ip_index is not None else list(api.ipam.ip_addresses.filter())
+    for ip in records:
         desc = getattr(ip, "description", None) or ""
         if not desc.startswith(NAT_MARKER):
             continue
-        if str(ip.address).split("/")[0] not in seen_bare_ips:
+        bare = str(ip.address).split("/")[0]
+        if bare not in seen_bare_ips:
             try:
                 ip.delete()
+                if ip_index is not None:
+                    ip_index.pop(bare, None)
                 log("INFO", f"  nat IP {ip.address} deleted — no longer seen")
             except Exception as exc:
                 log("WARN", f"  could not delete nat IP {ip.address}: {exc}")
@@ -135,11 +168,13 @@ def _create_service(api, payload):
         raise
 
 
-def sync_nat_services(dev_id, vips):
+def sync_nat_services(dev_id, vips, ip_index=None):
     """Per-port NAT fidelity: one NetBox Service per VIP (name, protocol,
     port) linked to the external IP address, mapped backend in the
     description. Returns the set of service names seen (for sweeping)."""
     api = netbox.get_netbox()
+    if ip_index is None and vips:
+        ip_index = build_ip_bare_index(api)
     seen = set()
     for v in vips or []:
         name = (v.get("name") or "").strip()
@@ -166,15 +201,28 @@ def sync_nat_services(dev_id, vips):
             "ports": ports,
             "description": desc,
         }
-        ext_rec = _find_ip_by_bare(api, ext_ip)
+        ext_rec = _find_ip_by_bare(api, ext_ip, ip_index=ip_index)
         if ext_rec:
             payload["ipaddresses"] = [ext_rec.id]
         existing = api.ipam.services.get(device_id=dev_id, name=name)
         if existing:
-            update_payload = {k: v for k, v in payload.items()
-                              if k not in ("parent_object_type",
-                                           "parent_object_id", "device")}
-            api.ipam.services.update([{"id": existing.id, **update_payload}])
+            cur_proto = getattr(existing, "protocol", None)
+            cur_proto_val = getattr(cur_proto, "value", cur_proto)
+            cur_ips = [
+                x if isinstance(x, int) else getattr(x, "id", None)
+                for x in (getattr(existing, "ipaddresses", None) or [])
+            ]
+            cur_ports = list(getattr(existing, "ports", None) or [])
+            cur_desc = getattr(existing, "description", None) or ""
+            want_ips = payload.get("ipaddresses", [])
+            if (str(cur_proto_val or "").lower() != payload["protocol"]
+                    or cur_ports != payload["ports"]
+                    or cur_desc != payload["description"]
+                    or sorted(i for i in cur_ips if i is not None) != sorted(want_ips)):
+                update_payload = {k: v for k, v in payload.items()
+                                  if k not in ("parent_object_type",
+                                               "parent_object_id", "device")}
+                api.ipam.services.update([{"id": existing.id, **update_payload}])
         else:
             try:
                 _create_service(api, payload)
