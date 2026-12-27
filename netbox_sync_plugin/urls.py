@@ -1,7 +1,7 @@
 """Plugin URLs; execution and configuration changes are deliberately POST-only."""
 from django.urls import path
 
-from . import cancellation_views, catalog_views, configuration_views, tests_views, views, vuln_views
+from . import cancellation_views, catalog_views, configuration_views, oxidized_views, tests_views, views, vuln_views
 
 app_name = "netbox_sync_plugin"
 
@@ -47,4 +47,5 @@ urlpatterns = [
     path("vulnerabilities/feeds/<uuid:object_uuid>/edit/", vuln_views.VulnerabilityFeedFormView.as_view(), name="vulnerability_feed_edit"),
     path("vulnerabilities/feeds/<uuid:object_uuid>/probe/", vuln_views.VulnerabilityFeedProbeView.as_view(), name="vulnerability_feed_probe"),
     path("vulnerabilities/feeds/<uuid:object_uuid>/toggle/", vuln_views.VulnerabilityFeedToggleView.as_view(), name="vulnerability_feed_toggle"),
+    path("oxidized/auth/", oxidized_views.OxidizedAuthView.as_view(), name="oxidized_auth"),
 ]
