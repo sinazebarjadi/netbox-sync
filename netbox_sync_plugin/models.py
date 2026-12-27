@@ -3,6 +3,7 @@ from django.conf import settings
 from django.contrib.contenttypes.fields import GenericRelation
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.urls import NoReverseMatch, reverse
 from django.utils import timezone
 
 from netbox_sync.report import sanitize_text
@@ -21,7 +22,38 @@ except ImportError:
             abstract = True
 
 
-class SyncState(JobsMixin, models.Model):
+class PluginActionUrlMixin(models.Model):
+    """Resolve NetBox action_url/breadcrumb links (e.g. /core/jobs/<id>/) cleanly."""
+
+    _plugin_action_name = ""
+
+    class Meta:
+        abstract = True
+
+    @classmethod
+    def _resolve_plugin_url(cls):
+        name = cls._plugin_action_name
+        if not name:
+            raise NoReverseMatch(f"No plugin URL configured for {cls._meta.model_name}.")
+        try:
+            return reverse(f"plugins:netbox_sync_plugin:{name}")
+        except NoReverseMatch:
+            return reverse(name)
+
+    def get_absolute_url(self):
+        return self._resolve_plugin_url()
+
+    @classmethod
+    def _get_action_url(cls, action=None, rest_api=False, kwargs=None):
+        if not rest_api and action in (None, "", "jobs", "list") and cls._plugin_action_name:
+            return cls._resolve_plugin_url()
+        raise NoReverseMatch(
+            f"Reverse for '{cls._meta.model_name}_{action}' not found."
+        )
+
+
+class SyncState(JobsMixin, PluginActionUrlMixin, models.Model):
+    _plugin_action_name = "operations"
     key = models.CharField(max_length=32, unique=True, default="default")
     schedule_enabled = models.BooleanField(default=False)
     interval_minutes = models.PositiveIntegerField(default=1440, validators=[MinValueValidator(1)])
@@ -33,6 +65,9 @@ class SyncState(JobsMixin, models.Model):
 
     class Meta:
         constraints = [models.CheckConstraint(condition=models.Q(key="default"), name="sync_state_singleton")]
+
+    def __str__(self):
+        return "NetBox synchronization"
 
 
 class SyncRun(models.Model):
@@ -158,12 +193,18 @@ from .configuration_models import (  # noqa: E402
     SyncConfigurationRevision, SyncConfigurationState, SyncConnectionTest,
     SyncCredential, SyncCredentialVersion,
 )
-from .catalog_models import SyncCollectorProfile, SyncMapping  # noqa: E402
+from .catalog_models import SyncCollectorProfile, SyncCollectorSourceOptions, SyncMapping  # noqa: E402
+from .vuln_models import (  # noqa: E402
+    DeviceVulnerability, VulnerabilityAdvisory, VulnerabilityScanRun,
+    VulnerabilitySource, VulnerabilityState,
+)
 
 __all__ = [
     "SyncState", "SyncRun", "SyncFamilyResult", "SyncIssue",
-    "SyncCollectorProfile", "SyncMapping",
+    "SyncCollectorProfile", "SyncCollectorSourceOptions", "SyncMapping",
     "SyncConfigurationRevision", "SyncConfigurationState", "SyncCredential",
     "SyncCredentialVersion", "SyncConfigurationActivation",
     "SyncConfigurationEvent", "SyncConnectionTest",
+    "VulnerabilityState", "VulnerabilitySource", "VulnerabilityAdvisory",
+    "VulnerabilityScanRun", "DeviceVulnerability",
 ]

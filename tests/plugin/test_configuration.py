@@ -5,13 +5,17 @@ import uuid
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import connection
-from netbox_sync_plugin.catalog_models import SyncCollectorProfile, SyncMapping
+from netbox_sync_plugin.catalog_models import (
+    SyncCollectorProfile, SyncCollectorSourceOptions, SyncMapping,
+)
 
 from netbox_sync_plugin.configuration import ActivationError, ConfigurationService
 from netbox_sync_plugin.models import (
-    SyncConfigurationActivation, SyncConfigurationEvent, SyncConfigurationRevision,
-    SyncConfigurationState, SyncConnectionTest, SyncCredential, SyncCredentialVersion,
-    SyncFamilyResult, SyncIssue, SyncRun, SyncState,
+    DeviceVulnerability, SyncConfigurationActivation, SyncConfigurationEvent,
+    SyncConfigurationRevision, SyncConfigurationState, SyncConnectionTest,
+    SyncCredential, SyncCredentialVersion, SyncFamilyResult, SyncIssue, SyncRun,
+    SyncState, VulnerabilityAdvisory, VulnerabilityScanRun, VulnerabilitySource,
+    VulnerabilityState,
 )
 
 
@@ -23,7 +27,9 @@ def configuration_tables():
         SyncConfigurationRevision, SyncCredential, SyncCredentialVersion,
         SyncConfigurationState, SyncState, SyncRun, SyncFamilyResult, SyncIssue,
         SyncConfigurationActivation, SyncConnectionTest, SyncConfigurationEvent,
-        SyncCollectorProfile, SyncMapping,
+        SyncCollectorProfile, SyncCollectorSourceOptions, SyncMapping,
+        VulnerabilityState, VulnerabilitySource, VulnerabilityAdvisory,
+        VulnerabilityScanRun, DeviceVulnerability,
     )
     with connection.schema_editor() as editor:
         for model in (Permission, Group, get_user_model(), Job, *models):

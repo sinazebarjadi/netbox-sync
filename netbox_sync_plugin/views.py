@@ -1,17 +1,22 @@
 """Read-only Operations pages and a separate confirmed POST execution boundary."""
+import re
+
 from django.contrib import messages
 from django.contrib.messages.api import MessageFailure
 from django.core.exceptions import ValidationError
-from django.http import HttpResponseRedirect
+from django.http import HttpResponseRedirect, JsonResponse
+from django.shortcuts import get_object_or_404
 from django.urls import NoReverseMatch, reverse
 from django.views import View
 from django.views.generic import TemplateView
 from django.utils import timezone
 
-from .constants import SINGLE_DEVICE_FAMILIES
+from netbox_sync.report import sanitize_text
+from .constants import RUN_STAGES, SINGLE_DEVICE_FAMILIES
 from .health import InventoryHealth
-from .models import SyncRun, SyncState
+from .models import SyncCollectorProfile, SyncRun, SyncState
 from .services import SyncService
+from .ui_context import control_center_context
 
 try:
     from utilities.views import ContentTypePermissionRequiredMixin
@@ -69,7 +74,7 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
         history_error = False
         try:
             runs = list(SyncRun.objects.filter(
-                stage__in=("pipeline", "discovery", "assetexplorer", "single_device"),
+                stage__in=RUN_STAGES,
                 status__in=COMPLETED_STATUSES,
             ).order_by("-finished_at", "-pk")[:20])
         except Exception:
@@ -107,11 +112,28 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
         worker_state = getattr(active, "status", None) or (
             "active" if heartbeat_state == "fresh" else "idle")
         latest_success = next((run for run in runs if run.status == "succeeded"), None)
+        context.update(control_center_context(self.request, active_tab="operations"))
+        recent_targets = []
+        try:
+            for item in SyncRun.objects.filter(stage="single_device").exclude(target_ip="").order_by("-pk")[:15]:
+                if item.target_ip not in recent_targets:
+                    recent_targets.append(item.target_ip)
+        except Exception:
+            pass
+        ip_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+        for issue in issues:
+            match = ip_re.search(str(getattr(issue, "source", "") or "")) or ip_re.search(str(getattr(issue, "message", "") or ""))
+            issue.resync_ip = match.group(0) if match else ""
+            if issue.resync_ip and issue.resync_ip not in recent_targets:
+                recent_targets.append(issue.resync_ip)
         context.update({
             "runs": runs,
             "selected_run": selected,
             "families": families,
             "issues": issues,
+            "run_logs": self._selected_run_logs(selected),
+            "recent_device_targets": recent_targets[:12],
+            "status_poll_url": operations_url().replace("operations/", "operations/status/"),
             "state": state,
             "active_run": active,
             "next_scheduled_run": next_scheduled,
@@ -136,6 +158,24 @@ class OperationsView(ContentTypePermissionRequiredMixin, TemplateView):
         return context
 
     @staticmethod
+    def _selected_run_logs(run, *, limit=400):
+        if run is None:
+            return []
+        job = getattr(run, "job", None)
+        entries = getattr(job, "log_entries", None) if job is not None else None
+        if not isinstance(entries, list) or not entries:
+            return []
+        lines = []
+        for entry in entries[-limit:]:
+            if isinstance(entry, dict):
+                message = sanitize_text(entry.get("message", ""))
+            else:
+                message = sanitize_text(str(entry))
+            if message:
+                lines.append(message)
+        return lines
+
+    @staticmethod
     def _completion_percent(run):
         if run is None or not run.discovered:
             return 0
@@ -155,7 +195,7 @@ class RunSyncView(ContentTypePermissionRequiredMixin, View):
                     "Synchronization was not started. Explicit confirmation is required.")
             return HttpResponseRedirect(operations_url())
         mode = request.POST.get("mode", "pipeline").strip() or "pipeline"
-        if mode not in ("pipeline", "discovery", "assetexplorer"):
+        if mode not in ("pipeline", "discovery", "assetexplorer", "vcenter"):
             _notify(request, messages.WARNING, "Unsupported synchronization mode.")
             return HttpResponseRedirect(operations_url())
         try:
@@ -165,6 +205,10 @@ class RunSyncView(ContentTypePermissionRequiredMixin, View):
                 run = SyncService().enqueue(
                     trigger="manual", requester=request.user,
                     include_assetexplorer=False, stage="discovery")
+            elif mode == "vcenter":
+                run = SyncService().enqueue(
+                    trigger="manual", requester=request.user,
+                    include_assetexplorer=False, stage="vcenter")
             else:
                 run = SyncService().enqueue(
                     trigger="manual", requester=request.user,
@@ -227,3 +271,79 @@ class SyncSingleDeviceView(ContentTypePermissionRequiredMixin, View):
             _notify(request, messages.SUCCESS,
                     f"Single-device synchronization run {run.pk} was queued for {ip}.")
         return HttpResponseRedirect(operations_url())
+
+
+class OperationsStatusView(ContentTypePermissionRequiredMixin, View):
+    http_method_names = ("get", "options")
+
+    def get_required_permission(self):
+        return "netbox_sync_plugin.view_syncrun"
+
+    def get(self, request):
+        active = SyncService().has_active_run()
+        selected = None
+        requested = request.GET.get("run", "")
+        if requested.isdigit():
+            selected = SyncRun.objects.filter(pk=int(requested)).first()
+        selected = selected or active or SyncRun.objects.filter(
+            stage__in=RUN_STAGES, status__in=COMPLETED_STATUSES
+        ).order_by("-finished_at", "-pk").first()
+        return JsonResponse({
+            "has_active": bool(active and active.status in ("queued", "running")),
+            "active_run": (
+                {
+                    "id": active.pk,
+                    "status": active.status,
+                    "stage": active.stage,
+                    "target": active.target_ip,
+                    "summary": active.summary,
+                    "completion_percent": OperationsView._completion_percent(active),
+                }
+                if active else None
+            ),
+            "selected_run": (
+                {
+                    "id": selected.pk,
+                    "status": selected.status,
+                    "stage": selected.stage,
+                    "summary": selected.summary,
+                    "duration_seconds": selected.duration_seconds,
+                    "logs": OperationsView._selected_run_logs(selected),
+                }
+                if selected else None
+            ),
+        })
+
+
+class RunSourceView(ContentTypePermissionRequiredMixin, View):
+    http_method_names = ("post", "options")
+
+    def get_required_permission(self):
+        return "netbox_sync_plugin.run_syncrun"
+
+    def post(self, request, object_uuid):
+        collectors_url = reverse("plugins:netbox_sync_plugin:collectors")
+        if request.POST.get("confirm") != "yes":
+            _notify(request, messages.WARNING, "Source synchronization requires explicit confirmation.")
+            return HttpResponseRedirect(collectors_url)
+        profile = get_object_or_404(SyncCollectorProfile, uuid=object_uuid)
+        if not profile.enabled or not profile.addresses:
+            _notify(request, messages.WARNING, f"Source '{profile.name}' is disabled or has no targets.")
+            return HttpResponseRedirect(collectors_url)
+        try:
+            if profile.family == "vcenter":
+                run = SyncService().enqueue(
+                    trigger="manual", requester=request.user, include_assetexplorer=False,
+                    stage="vcenter", target_ip=profile.addresses[0], target_family="vcenter")
+            else:
+                run = SyncService().enqueue(
+                    trigger="manual", requester=request.user, include_assetexplorer=False,
+                    stage="discovery", target_ip=str(profile.uuid), target_family=profile.family)
+        except Exception:
+            _notify(request, messages.ERROR, "Source synchronization could not be queued. Check worker status.")
+            return HttpResponseRedirect(collectors_url)
+        if run and run.status != "failed":
+            _notify(request, messages.SUCCESS, f"Queued sync run {run.pk} for source '{profile.name}'.")
+            return HttpResponseRedirect(operations_url())
+        _notify(request, messages.ERROR, "Source synchronization could not be queued.")
+        return HttpResponseRedirect(collectors_url)

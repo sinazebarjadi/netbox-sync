@@ -12,6 +12,7 @@ from netbox_sync.config import log, SITE_IP_MAP
 IPAM_PREFIX_MARKER = "netbox-sync: last seen "
 IPAM_HOST_MARKER = "netbox-sync: if "
 NAT_MARKER = "netbox-sync: nat "
+SVC_MARKER = "netbox-sync: svc "
 
 
 def _nat_desc(entry):
@@ -196,6 +197,139 @@ def sweep_nat_services(dev_id, seen_names):
                 log("WARN", f"  could not delete nat service {s.name}: {exc}")
 
 
+_FAMILY_DEFAULT_SERVICES = {
+    "server": [("HTTPS (Redfish / iLO)", "tcp", "https", 443)],
+    "storage": [("HTTPS (MSA Web/API)", "tcp", "https", 443), ("SSH", "tcp", "ssh", 22)],
+    "san": [("SSH (Fabric OS)", "tcp", "ssh", 22)],
+    "cisco": [("SSH", "tcp", "ssh", 22)],
+    "fortigate": [("HTTPS (FortiGate Admin)", "tcp", "https", 443), ("SSH", "tcp", "ssh", 22)],
+    "fortiweb": [("HTTPS (FortiWeb Admin)", "tcp", "https", 8443), ("SSH", "tcp", "ssh", 22)],
+    "ftd": [("SSH (FTD CLI)", "tcp", "ssh", 22)],
+    "fmc": [("HTTPS (FMC Admin)", "tcp", "https", 443)],
+    "mikrotik": [("SSH (RouterOS)", "tcp", "ssh", 22)],
+    "ruckus": [("HTTPS (ZoneDirector UI)", "tcp", "https", 443)],
+    "unifi": [("HTTPS (UniFi Console)", "tcp", "https", 443)],
+    "hikvision": [("HTTP/ISAPI", "tcp", "http", 80), ("RTSP", "tcp", "rtsp", 554)],
+    "dahua": [("HTTP", "tcp", "http", 80), ("RTSP", "tcp", "rtsp", 554)],
+    "unv": [("HTTP/LAPI", "tcp", "http", 80), ("RTSP", "tcp", "rtsp", 554)],
+}
+
+
+def sync_device_services(dev_id, services, *, marker=SVC_MARKER, sweep=True, api=None):
+    """Idempotently upsert NetBox `ipam.Service` records on `dev_id`."""
+    if not dev_id:
+        return set()
+    api = api or netbox.get_netbox()
+    ipam = getattr(api, "ipam", None)
+    svc_ep = getattr(ipam, "services", None) if ipam else None
+    if svc_ep is None:
+        return set()
+
+    dev_ip_ids = {}
+    ip_ep = getattr(ipam, "ip_addresses", None)
+    if ip_ep is not None:
+        try:
+            for r in list(ip_ep.filter(device_id=dev_id)):
+                dev_ip_ids[str(r.address).split("/", 1)[0]] = r.id
+        except Exception:
+            pass
+
+    seen = set()
+    for svc in (services or ()):
+        name = str(svc.get("name") or "").strip()[:100]
+        ports = sorted({int(p) for p in (svc.get("ports") or ()) if isinstance(p, int) and 1 <= p <= 65535})
+        if not name or not ports:
+            continue
+        proto = str(svc.get("protocol") or "tcp").strip().lower()
+        if proto not in ("tcp", "udp", "sctp"):
+            proto = "tcp"
+        desc_body = str(svc.get("description") or name).strip()
+        desc = (desc_body if desc_body.startswith(marker) else f"{marker}{desc_body}")[:200]
+        payload = {
+            "parent_object_type": "dcim.device",
+            "parent_object_id": dev_id,
+            "name": name,
+            "protocol": proto,
+            "ports": ports,
+            "description": desc,
+        }
+        ip_bare = str(svc.get("ip") or "").split("/", 1)[0].strip()
+        ip_id = dev_ip_ids.get(ip_bare) if ip_bare else None
+        if not ip_id and ip_bare and ip_ep is not None:
+            rec = _find_ip_by_bare(api, ip_bare)
+            ip_id = rec.id if rec else None
+        if not ip_id and dev_ip_ids:
+            ip_id = next(iter(dev_ip_ids.values()))
+        if ip_id:
+            payload["ipaddresses"] = [ip_id]
+
+        seen.add(name)
+        existing = svc_ep.get(device_id=dev_id, name=name)
+        if existing:
+            upd = {k: v for k, v in payload.items()
+                   if k not in ("parent_object_type", "parent_object_id", "device")}
+            svc_ep.update([{"id": existing.id, **upd}])
+        else:
+            try:
+                _create_service(api, payload)
+            except Exception as exc:
+                log("WARN", f"  service {name} (device {dev_id}): create failed: {exc}")
+
+    if sweep:
+        for s in list(svc_ep.filter(device_id=dev_id)):
+            if not (getattr(s, "description", None) or "").startswith(marker):
+                continue
+            if s.name not in seen:
+                try:
+                    s.delete()
+                except Exception as exc:
+                    log("WARN", f"  could not delete service {s.name}: {exc}")
+    return seen
+
+
+def sync_appliance_management_services(
+    dev_id, family, ip=None, *, extra_services=None, ports_override=None, api=None,
+):
+    """Discover & sync core appliance management services plus extra L4/L7 services."""
+    if not dev_id:
+        return set()
+    from netbox_sync.config import resolve_collector_profile
+
+    fam = (family or "").strip().lower()
+    profile_family = {"server": "redfish", "san": "brocade"}.get(fam, fam)
+    resolved_https = resolved_ssh = None
+    if ip and fam not in ("ftd",):
+        try:
+            _, p_main, p_ssh, _ = resolve_collector_profile(profile_family, ip, ("", ""))
+            resolved_https = p_main
+            resolved_ssh = p_ssh
+        except Exception:
+            pass
+
+    services = []
+    for svc_name, proto, kind, default_port in _FAMILY_DEFAULT_SERVICES.get(fam, ()):
+        port = (ports_override or {}).get(kind)
+        if not port:
+            if kind == "https" and resolved_https:
+                port = resolved_https
+            elif kind == "ssh" and resolved_ssh:
+                port = resolved_ssh
+            elif fam == "mikrotik" and resolved_https:
+                port = resolved_https
+            else:
+                port = default_port
+        services.append({
+            "name": svc_name,
+            "protocol": proto,
+            "ports": [int(port)],
+            "ip": ip,
+            "description": f"{fam} management ({svc_name})",
+        })
+    for extra in (extra_services or ()):
+        services.append(extra)
+    return sync_device_services(dev_id, services, marker=SVC_MARKER, sweep=True, api=api)
+
+
 def _prefix_from_ip(ip_field):
     """Derive the prefix string from a FortiGate-style "A.B.C.D M.M.M.M"
     field; None for empty/zero/invalid."""
@@ -249,16 +383,19 @@ def _prefix_site_id(p):
 
 def ensure_prefix(prefix_str, site_id, vlan_id, hostname, iface_name,
                   status="active"):
-    """Get-or-create a prefix in IPAM. Marker-owned records are refreshed
-    (scope/vlan/description); manual records are reused untouched. Parents
-    use status='container', discovered prefixes 'active'."""
+    """Get-or-create a site-scoped prefix in IPAM. Marker-owned records at the
+    same site (or legacy unscoped records) are refreshed; prefixes belonging to
+    other sites are never overwritten or stolen."""
     api = netbox.get_netbox()
     payload = {"status": status,
                "description": f"{IPAM_PREFIX_MARKER}{hostname} {iface_name}",
                **_prefix_scope_kwargs(site_id)}
     if vlan_id:
         payload["vlan"] = vlan_id
-    existing = api.ipam.prefixes.get(prefix=prefix_str)
+    cands = list(api.ipam.prefixes.filter(prefix=prefix_str))
+    existing = next((p for p in cands if _prefix_site_id(p) == site_id), None)
+    if existing is None:
+        existing = next((p for p in cands if _prefix_site_id(p) is None), None)
     if existing:
         if (getattr(existing, "description", None) or "").startswith("netbox-sync:"):
             try:
@@ -275,7 +412,11 @@ def ensure_prefix(prefix_str, site_id, vlan_id, hostname, iface_name,
     try:
         return api.ipam.prefixes.create({"prefix": prefix_str, **payload}).id
     except Exception as exc:
-        if "scope" in str(exc) or "site" in str(exc):
+        msg = str(exc)
+        if "Duplicate" in msg or "already exists" in msg:
+            log("WARN", f"  prefix {prefix_str} (site {site_id}) skipped — {msg}")
+            return None
+        if "scope" in msg or "site" in msg:
             legacy = {k: v for k, v in payload.items()
                       if k not in ("scope_type", "scope_id")}
             legacy["site"] = site_id
@@ -313,30 +454,52 @@ def sweep_stale_parents():
                 log("WARN", f"  could not delete parent prefix {p.prefix}: {exc}")
 
 
-def _containing_prefix(ip):
-    """Longest-prefix match for a bare IP across all IPAM prefixes
-    (client-side; works on any NetBox version)."""
-    api = netbox.get_netbox()
-    try:
-        addr = ipaddress.ip_address(str(ip))
-    except ValueError:
-        return None
-    best = None
-    best_len = -1
-    for p in api.ipam.prefixes.filter():
+class PrefixLookup:
+    """Lazy longest-prefix index for a single reconciliation pass."""
+
+    def __init__(self):
+        self.networks = None
+
+    def __call__(self, ip):
         try:
-            net = ipaddress.ip_network(p.prefix, strict=False)
-        except (ValueError, TypeError):
-            continue
-        if addr in net and net.prefixlen > best_len:
-            best, best_len = p, net.prefixlen
-    return best
+            addr = ipaddress.ip_address(str(ip))
+        except ValueError:
+            return None
+        if self.networks is None:
+            networks = {}
+            for record in netbox.get_netbox().ipam.prefixes.filter():
+                try:
+                    net = ipaddress.ip_network(record.prefix, strict=False)
+                except (ValueError, TypeError):
+                    continue
+                networks.setdefault(net, record)
+            self.networks = networks
+        for length in range(addr.max_prefixlen, -1, -1):
+            network = ipaddress.ip_network((addr, length), strict=False)
+            if network in self.networks:
+                return self.networks[network]
+        return None
+
+
+def _containing_prefix(ip):
+    return PrefixLookup()(ip)
+
+
+def _ip_device_id(ip_rec):
+    ao = getattr(ip_rec, "assigned_object", None)
+    if ao is not None:
+        dev = getattr(ao, "device", None)
+        if dev is not None:
+            return getattr(dev, "id", dev)
+        return getattr(ao, "device_id", None)
+    return None
 
 
 def ensure_host_ip(dev_id, address, iface_name, hostname, iface_label):
     """Create/update a host address and assign it to the named interface
     (NetBox requires assignment for primary IPs; description only touches
-    marked-or-created records — manual IPs keep theirs)."""
+    marked-or-created records — manual IPs keep theirs). Never steals an IP
+    already assigned to a different device."""
     api = netbox.get_netbox()
     bare = address.split("/")[0]
     iface = api.dcim.interfaces.get(device_id=dev_id, name=iface_name)
@@ -345,38 +508,59 @@ def ensure_host_ip(dev_id, address, iface_name, hostname, iface_label):
                     f"on device id={dev_id} — skipped")
         return None
     desc = f"{IPAM_HOST_MARKER}{hostname} {iface_label}"
-    existing = list(api.ipam.ip_addresses.filter(address=bare))
-    if existing:
-        ip_id = existing[0].id
+    cands = list(api.ipam.ip_addresses.filter(address=bare))
+    target = next((c for c in cands if getattr(c, "assigned_object_id", None) == iface.id), None)
+    if target is None:
+        target = next((c for c in cands if _ip_device_id(c) == dev_id
+                       or (_ip_device_id(c) is None and getattr(c, "assigned_object_id", None) is None)), None)
+    if target is not None:
+        ip_id = target.id
         upd = {"id": ip_id,
                "assigned_object_type": "dcim.interface",
                "assigned_object_id": iface.id}
-        if (getattr(existing[0], "description", None) or "").startswith("netbox-sync:"):
+        if (getattr(target, "description", None) or "").startswith("netbox-sync:"):
             upd["description"] = desc
         api.ipam.ip_addresses.update([upd])
         return ip_id
-    return api.ipam.ip_addresses.create({
-        "address": address, "status": "active", "description": desc,
-        "assigned_object_type": "dcim.interface",
-        "assigned_object_id": iface.id}).id
+    try:
+        return api.ipam.ip_addresses.create({
+            "address": address, "status": "active", "description": desc,
+            "assigned_object_type": "dcim.interface",
+            "assigned_object_id": iface.id}).id
+    except Exception as exc:
+        if "Duplicate" in str(exc) or "already exists" in str(exc):
+            log("WARN", f"  host IP {address} (device {dev_id}) skipped — {exc}")
+            return None
+        raise
 
 
 def sweep_stale_prefixes(site_id, seen_prefixes):
-    """Delete marker-owned prefixes at the site that were not seen this
-    run. Manual prefixes are never touched. Site matching is client-side
-    (scope_id on 4.x, site FK on 3.x)."""
-    api = netbox.get_netbox()
-    for p in list(api.ipam.prefixes.filter()):
-        if _prefix_site_id(p) != site_id:
+    """Sweep a complete, explicitly supplied single-site snapshot."""
+    sweep_collected_prefixes({site_id: seen_prefixes}, {site_id: None})
+
+
+def sweep_collected_prefixes(seen_by_site, owners_by_site):
+    """Read once, deleting only prefixes from successfully reconciled sources."""
+    sites = {site for site in owners_by_site if seen_by_site.get(site)}
+    if not sites:
+        return
+    # Materialize before deletion so pagination cannot skip rows.
+    for p in list(netbox.get_netbox().ipam.prefixes.filter()):
+        site_id = _prefix_site_id(p)
+        if site_id not in sites or p.prefix in seen_by_site[site_id]:
             continue
-        if not (getattr(p, "description", None) or "").startswith("netbox-sync:"):
+        description = getattr(p, "description", None) or ""
+        if not description.startswith(IPAM_PREFIX_MARKER):
             continue
-        if p.prefix not in seen_prefixes:
-            try:
-                p.delete()
-                log("INFO", f"  prefix {p.prefix} (site {site_id}) deleted — no longer seen")
-            except Exception as exc:
-                log("WARN", f"  could not delete prefix {p.prefix}: {exc}")
+        owner = description[len(IPAM_PREFIX_MARKER):].partition(" ")[0]
+        owners = owners_by_site[site_id]
+        if not owner or owner == "parent" or (owners is not None and owner not in owners):
+            continue
+        try:
+            p.delete()
+            log("INFO", f"  prefix {p.prefix} (site {site_id}) deleted — no longer seen")
+        except Exception as exc:
+            log("WARN", f"  could not delete prefix {p.prefix}: {exc}")
 
 
 def sweep_stale_host_ips(dev_id, seen_addresses):
@@ -394,3 +578,138 @@ def sweep_stale_host_ips(dev_id, seen_addresses):
                 log("INFO", f"  host IP {ip.address} (device {dev_id}) deleted — no longer seen")
             except Exception as exc:
                 log("WARN", f"  could not delete host IP {ip.address}: {exc}")
+
+
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_RFC6598_NET = ipaddress.ip_network("100.64.0.0/10")
+_AGGREGATE_MARKER = "netbox-sync: aggregate "
+
+
+def _ensure_rir(api, name, slug, *, is_private):
+    rirs_ep = api.ipam.rirs
+    existing = rirs_ep.get(name=name) or rirs_ep.get(slug=slug)
+    if existing:
+        return existing.id
+    return rirs_ep.create({
+        "name": name,
+        "slug": slug,
+        "is_private": bool(is_private),
+        "description": "netbox-sync: automated IPAM RIR",
+    }).id
+
+
+def sync_rir_aggregates(api=None):
+    """Idempotently ensure IPAM RIRs and supernet Aggregates covering all NetBox Prefixes.
+
+    - Creates RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and
+      RFC 6598 (`100.64.0.0/10`) private Aggregates when NetBox holds prefixes in them.
+    - Collapses global/public IPv4 prefixes into disjoint non-overlapping Aggregates
+      under `Public IPv4` (never overlapping or modifying manual Aggregates).
+    - Sweeps stale marker-owned Aggregates that no longer cover any NetBox Prefix.
+    """
+    api = api or netbox.get_netbox()
+    ipam = getattr(api, "ipam", None)
+    rirs_ep = getattr(ipam, "rirs", None) if ipam else None
+    aggs_ep = getattr(ipam, "aggregates", None) if ipam else None
+    pfxs_ep = getattr(ipam, "prefixes", None) if ipam else None
+    if rirs_ep is None or aggs_ep is None or pfxs_ep is None:
+        return {"rirs": 0, "aggregates": 0, "deleted": 0}
+
+    nets = []
+    for p in list(pfxs_ep.filter()):
+        try:
+            net = ipaddress.ip_network(str(getattr(p, "prefix", "")), strict=False)
+        except ValueError:
+            continue
+        if net.version != 4 or net.prefixlen == 0:
+            continue
+        if net.is_loopback or net.is_link_local or net.is_multicast:
+            continue
+        nets.append(net)
+
+    desired = {}  # net_str -> (IPv4Network, rir_spec, desc)
+    for supernet in _RFC1918_NETS:
+        if any(n.subnet_of(supernet) or n == supernet for n in nets):
+            desired[str(supernet)] = (
+                supernet,
+                ("RFC 1918", "rfc-1918", True),
+                f"{_AGGREGATE_MARKER}(RFC 1918 private space)",
+            )
+    if any(n.subnet_of(_RFC6598_NET) or n == _RFC6598_NET for n in nets):
+        desired[str(_RFC6598_NET)] = (
+            _RFC6598_NET,
+            ("RFC 6598", "rfc-6598", True),
+            f"{_AGGREGATE_MARKER}(RFC 6598 CGNAT space)",
+        )
+
+    public_raw = [
+        n for n in nets
+        if n.is_global
+        and not any(n.subnet_of(s) or n == s for s in (*_RFC1918_NETS, _RFC6598_NET))
+    ]
+    for pub_net in ipaddress.collapse_addresses(public_raw):
+        desired[str(pub_net)] = (
+            pub_net,
+            ("Public IPv4", "public-ipv4", False),
+            f"{_AGGREGATE_MARKER}(discovered public block)",
+        )
+
+    existing_aggs = list(aggs_ep.filter())
+    existing_by_prefix = {}
+    existing_nets = []
+    for agg in existing_aggs:
+        pstr = str(getattr(agg, "prefix", "") or "")
+        try:
+            anet = ipaddress.ip_network(pstr, strict=False)
+        except ValueError:
+            continue
+        existing_by_prefix[str(anet)] = agg
+        existing_nets.append((anet, agg))
+
+    rir_ids = {}
+    created_or_kept = 0
+    for pstr, (dnet, (r_name, r_slug, r_priv), desc) in desired.items():
+        if r_name not in rir_ids:
+            rir_ids[r_name] = _ensure_rir(api, r_name, r_slug, is_private=r_priv)
+        rir_id = rir_ids[r_name]
+
+        cur = existing_by_prefix.get(pstr)
+        if cur is not None:
+            if str(getattr(cur, "description", "") or "").startswith("netbox-sync:"):
+                cur_rir = getattr(getattr(cur, "rir", None), "id", None) or getattr(cur, "rir", None)
+                if cur_rir != rir_id or getattr(cur, "description", "") != desc:
+                    aggs_ep.update([{"id": cur.id, "rir": rir_id, "description": desc[:200]}])
+            created_or_kept += 1
+            continue
+
+        # Never create an aggregate overlapping any existing manual/unmanaged aggregate
+        if any(dnet.overlaps(enet) for enet, _ in existing_nets):
+            continue
+        try:
+            rec = aggs_ep.create({"prefix": pstr, "rir": rir_id, "description": desc[:200]})
+            existing_by_prefix[pstr] = rec
+            existing_nets.append((dnet, rec))
+            created_or_kept += 1
+        except Exception as exc:
+            log("WARN", f"  Aggregate {pstr} create skipped: {exc}")
+
+    deleted = 0
+    for pstr, agg in existing_by_prefix.items():
+        desc = str(getattr(agg, "description", "") or "")
+        if not desc.startswith(_AGGREGATE_MARKER):
+            continue
+        if pstr not in desired:
+            try:
+                agg_net = ipaddress.ip_network(pstr, strict=False)
+                still_used = any(n.subnet_of(agg_net) or n == agg_net for n in nets)
+                if not still_used:
+                    agg.delete()
+                    deleted += 1
+            except Exception as exc:
+                log("WARN", f"  could not delete stale aggregate {pstr}: {exc}")
+
+    return {"rirs": len(rir_ids), "aggregates": created_or_kept, "deleted": deleted}

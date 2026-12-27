@@ -121,11 +121,13 @@ class FakeEndpoint:
 @pytest.fixture(autouse=True)
 def _clear_role_cache():
     for cache in (nbx._INVENTORY_ROLE_CACHE, nbx._MANUFACTURER_CACHE,
-                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE):
+                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE,
+                  nbx._PLATFORM_CACHE):
         cache.clear()
     yield
     for cache in (nbx._INVENTORY_ROLE_CACHE, nbx._MANUFACTURER_CACHE,
-                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE):
+                  nbx._ROLE_CACHE, nbx._SITE_CACHE, nbx._DEVICE_TYPE_CACHE,
+                  nbx._PLATFORM_CACHE):
         cache.clear()
 
 
@@ -347,6 +349,16 @@ def test_manufacturer_lookup_is_cached(monkeypatch):
     assert len(calls) == 1
 
 
+def test_manufacturer_alias_normalizes_ruckas_to_ruckus(monkeypatch):
+    """AssetExplorer's 'RUCKAS' typo must resolve to the canonical 'Ruckus' manufacturer."""
+    ep = FakeEndpoint([FakeRecord(10, name="Ruckus", slug="ruckus")])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(manufacturers=ep))
+
+    assert nbx.get_or_create_manufacturer("RUCKAS") == 10
+    assert nbx.get_or_create_manufacturer("Ruckus") == 10
+    assert ep.created == []
+
+
 def test_device_role_lookup_is_cached(monkeypatch):
     ep = FakeEndpoint([FakeRecord(3, name="Server", slug="server")])
     monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(device_roles=ep))
@@ -428,7 +440,8 @@ def test_ensure_cisco_device_creates_with_custom_fields(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     dev_id = nbx.ensure_cisco_device({
         "ip": "192.0.2.65", "serial": "FOC2345X0AB", "model": "C9300-48U",
@@ -1040,7 +1053,8 @@ def test_ensure_ruckus_device_cluster_and_secondary_preserves(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     vip_probe = {"ip": "172.31.2.202", "serial": "352138000XXX",
                  "model": "ZD1200", "hostname": "WLC-Controller_02",
@@ -1073,7 +1087,8 @@ def test_ensure_fortigate_device_creates(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     nbx.ensure_fortigate_device({
         "ip": "192.0.2.70", "serial": "FGT60FTK2100XXXX",
@@ -1102,7 +1117,8 @@ def test_ensure_fortigate_device_cluster_creates_two_devices_shared_ip(monkeypat
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
     # stub the IP assignment (hits ipam); we only assert it's invoked per node
     primaries, shared = [], []
     monkeypatch.setattr(nbx, "ensure_primary_ip",
@@ -1145,7 +1161,8 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
     primaries, shared = [], []
     monkeypatch.setattr(nbx, "ensure_primary_ip",
                         lambda d, ip, h=None: primaries.append((d, ip)) or 1)
@@ -1183,6 +1200,68 @@ def test_ensure_cisco_device_stack_creates_two_devices_shared_ip(monkeypatch):
                              if getattr(p, "serial", None) == "FOC0000TEST").id
 
 
+def test_ensure_cisco_device_creates_virtual_chassis(monkeypatch):
+    """2-member stack creates a VirtualChassis, assigns vc_position 1/2
+    before setting master, and handles role/position swaps safely."""
+    devices_ep = FakeEndpoint()
+    vc_ep = FakeEndpoint()
+    monkeypatch.setattr(nbx, "get_netbox",
+                        lambda: _fake_api(devices=devices_ep, virtual_chassis=vc_ep))
+    monkeypatch.setattr(nbx, "get_or_create_manufacturer", lambda n: 11)
+    monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
+    monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
+    monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
+    monkeypatch.setattr(nbx, "resolve_site", lambda h, i: "HQ")
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
+    monkeypatch.setattr(nbx, "ensure_primary_ip", lambda *a, **k: 1)
+    monkeypatch.setattr(nbx, "ensure_shared_primary_ip", lambda *a, **k: 2)
+
+    stack = [
+        {"member": 1, "role": "Active", "mac": "247e.1269.0200",
+         "state": "Ready", "serial": "FOC0000TEST"},
+        {"member": 2, "role": "Standby", "mac": "247e.12e4.a300",
+         "state": "Ready", "serial": "FCW2148F0RA"},
+    ]
+    active_id = nbx.ensure_cisco_device({
+        "ip": "172.31.1.254", "serial": "FOC0000TEST",
+        "model": "C9300-48P", "hostname": "R4-Core-LAN-SW",
+        "manufacturer": "Cisco", "firmware": "17.9.4"}, stack=stack)
+
+    assert len(vc_ep.created) == 1
+    assert vc_ep.created[0]["name"] == "R4-Core-LAN-SW"
+    assert vc_ep.created[0]["domain"] == "HQ"
+    assert "master" not in vc_ep.created[0]
+    vc_id = vc_ep.items[0].id
+    assert vc_ep.updated[-1]["id"] == vc_id
+    assert vc_ep.updated[-1]["master"] == active_id
+
+    by_serial = {d.serial: d for d in devices_ep.items}
+    assert by_serial["FOC0000TEST"].virtual_chassis == vc_id
+    assert by_serial["FOC0000TEST"].vc_position == 1
+    assert by_serial["FCW2148F0RA"].virtual_chassis == vc_id
+    assert by_serial["FCW2148F0RA"].vc_position == 2
+
+    # Position swap clears existing vc_position before reassigning
+    swapped = [
+        {"member": 2, "role": "Standby", "mac": "247e.1269.0200",
+         "state": "Ready", "serial": "FOC0000TEST"},
+        {"member": 1, "role": "Active", "mac": "247e.12e4.a300",
+         "state": "Ready", "serial": "FCW2148F0RA"},
+    ]
+    for d in devices_ep.items:
+        d.virtual_chassis_id = d.virtual_chassis
+    vc_ep.items[0].master = active_id
+    new_active = nbx.ensure_cisco_device({
+        "ip": "172.31.1.254", "serial": "FCW2148F0RA",
+        "model": "C9300-48P", "hostname": "R4-Core-LAN-SW",
+        "manufacturer": "Cisco", "firmware": "17.9.4"}, stack=swapped)
+    assert new_active == by_serial["FCW2148F0RA"].id
+    assert by_serial["FCW2148F0RA"].vc_position == 1
+    assert by_serial["FOC0000TEST"].vc_position == 2
+    assert vc_ep.items[0].master == new_active
+
+
 def test_ensure_cisco_device_single_member_one_device(monkeypatch):
     devices_ep = FakeEndpoint()
     monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(devices=devices_ep))
@@ -1190,7 +1269,8 @@ def test_ensure_cisco_device_single_member_one_device(monkeypatch):
     monkeypatch.setattr(nbx, "get_or_create_role", lambda n, *a: 12)
     monkeypatch.setattr(nbx, "get_or_create_site", lambda n: 13)
     monkeypatch.setattr(nbx, "get_or_create_device_type", lambda *a, **k: 14)
-    monkeypatch.setattr(nbx, "find_device", lambda *a, **k: None)
+    monkeypatch.setattr(nbx, "find_device",
+                        lambda serial, **k: devices_ep.get(serial=serial))
 
     nbx.ensure_cisco_device({
         "ip": "10.31.1.103", "serial": "JAE0000TEST",
@@ -2094,6 +2174,148 @@ def test_sweep_stale_groups_migration(monkeypatch):
     assert set(api.ipam.vlan_groups.deleted_ids) == {2, 4}
 
 
+def test_assign_component_keys_separates_same_site_vtp_islands():
+    import netbox_sync.collectors.cisco as cisco
+    components = [
+        {"r4-core-lan-sw", "f10-sw"},
+        {"r4-core-cctv-sw"},
+        {"mollasadra-core-sw"},
+    ]
+    vtp_by_name = {
+        "r4-core-lan-sw": "snapp",
+        "f10-sw": "snapp",
+        "r4-core-cctv-sw": "snapp",
+        "mollasadra-core-sw": "snapp",
+    }
+    site_by_name = {
+        "r4-core-lan-sw": 1,
+        "f10-sw": 1,
+        "r4-core-cctv-sw": 1,
+        "mollasadra-core-sw": 8,
+    }
+    keys = cisco._assign_component_keys(components, vtp_by_name, site_by_name)
+    assert keys["r4-core-lan-sw"] == "snapp"
+    assert keys["f10-sw"] == "snapp"
+    assert keys["r4-core-cctv-sw"] == "snapp:r4-core-cctv-sw"
+    assert keys["mollasadra-core-sw"] == "snapp"
+
+
+def test_resolve_fortigate_port_vlans_prefers_active_switches_and_isolates_duplicates(monkeypatch):
+    import netbox_sync.collectors.fortigate as fg
+    # site_index has UniFi(6), active switch(26), and old FortiGate fallback(35) for vid=7,
+    # and active switch(1) for vid=60
+    site_index = {
+        7: [(6, 107), (26, 207), (35, 307)],
+        60: [(1, 20)],
+    }
+    vlans = [
+        {"vid": 7, "name": "Client", "parent": "Core SW", "status": "active"},
+        {"vid": 60, "name": "VLAN-60", "parent": "CCTV-Core SW", "status": "active"},
+        {"vid": 60, "name": "FingerPrint", "parent": "Core Switch", "status": "active"},
+    ]
+    # VLAN-60 learns MAC on switch group 1 -> reuses VLAN 20; FingerPrint learns none -> missing
+    get_mac = lambda iface: "aa:bb:cc:dd:ee:01" if iface == "VLAN-60" else "aa:bb:cc:dd:ee:02"
+    lookup = lambda vid, mac: 1 if (vid == 60 and mac == "aa:bb:cc:dd:ee:01") else None
+
+    iface_map, missing = fg.resolve_fortigate_port_vlans(
+        site_index, vlans, get_mac, lookup, preferred_group_ids={1, 26})
+    assert iface_map["Client"] == 207
+    assert iface_map["VLAN-60"] == 20
+    assert [m["name"] for m in missing] == ["FingerPrint"]
+
+    # When active switches are offline (preferred_group_ids=None or no active hit),
+    # secondary_group_ids prefers the offline switch group over UniFi/FG fallbacks.
+    kerman_idx = {7: [(24, 251), (30, 327), (31, 334)]}
+    k_map, k_missing = fg.resolve_fortigate_port_vlans(
+        kerman_idx, [{"vid": 7, "name": "Client", "parent": "lan", "status": "active"}],
+        lambda _: None, lambda *_: None,
+        preferred_group_ids={999}, secondary_group_ids={30})
+    assert k_map == {"Client": 327}
+    assert k_missing == []
+
+    # sync_fortigate_interfaces uses port_vid_map per interface name
+    ifaces = FakeEndpoint([
+        FakeRecord(1, name="CCTV-Core SW", device_id=9),
+        FakeRecord(2, name="Core Switch", device_id=9),
+    ])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: _fake_api(interfaces=ifaces))
+    ports = [
+        {"name": "VLAN-60", "type": "vlan", "vlanid": 60, "parent": "CCTV-Core SW", "link": True, "ip": "172.31.60.1/24"},
+        {"name": "FingerPrint", "type": "vlan", "vlanid": 60, "parent": "Core Switch", "link": True, "ip": "172.31.253.1/26"},
+    ]
+    fg.sync_fortigate_interfaces(9, ports, {60: 20}, port_vid_map={"VLAN-60": 20, "FingerPrint": 999})
+    created = {c["name"]: c["untagged_vlan"] for c in ifaces.created}
+    assert created == {"VLAN-60": 20, "FingerPrint": 999}
+
+
+def test_ensure_prefix_and_host_ip_do_not_steal_across_sites(monkeypatch):
+    import netbox_sync.ipam as ipam
+    other_site_pfx = FakeRecord(
+        30, prefix="192.168.2.0/26", scope_type="dcim.site", scope_id=7,
+        vlan_id=278, description="netbox-sync: last seen NXP VLAN-10",
+    )
+    api = _prefix_api([other_site_pfx])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    # Site 5 must create its own prefix rather than overwriting Site 7's record
+    pid = ipam.ensure_prefix("192.168.2.0/26", 5, 377, "Pardis-Primary", "VLAN-10")
+    assert pid is not None and pid != 30
+    assert api.ipam.prefixes.updated == []
+    assert api.ipam.prefixes.created[0]["scope_id"] == 5
+
+    # Host IP assigned to another device must not be stolen either
+    iface_pardis = FakeRecord(80, name="VLAN-10", device_id=50)
+    other_dev_ip = FakeRecord(
+        90, address="192.168.2.1/26",
+        assigned_object_type="dcim.interface", assigned_object_id=70,
+        assigned_object=SimpleNamespace(device=SimpleNamespace(id=7)),
+        description="netbox-sync: if NXP VLAN-10",
+    )
+    h_api = _host_ip_api([other_dev_ip], [iface_pardis])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: h_api)
+    new_ip_id = ipam.ensure_host_ip(50, "192.168.2.1/26", "VLAN-10", "Pardis-Primary", "VLAN-10")
+    assert new_ip_id is not None and new_ip_id != 90
+    assert h_api.ipam.ip_addresses.updated == []
+    assert h_api.ipam.ip_addresses.created[0]["assigned_object_id"] == 80
+
+
+def test_sweep_stale_groups_deletes_unreferenced_fallback_keeps_referenced(monkeypatch):
+    import netbox_sync.collectors.cisco as cisco
+    g_fed = FakeRecord(1, name="BD1", description="netbox-sync: vtp=isp-sw",
+                       scope_type="dcim.site", scope_id=5)
+    g_unused = FakeRecord(2, name="BD2", description="netbox-sync: vtp=Pardis-Primary",
+                          scope_type="dcim.site", scope_id=5)
+    g_offline = FakeRecord(3, name="BD3", description="netbox-sync: vtp=snapp",
+                           scope_type="dcim.site", scope_id=5)
+    g_wlan = FakeRecord(4, name="BD4", description="netbox-sync: vtp=unifi-172-31-5-67",
+                        scope_type="dcim.site", scope_id=5)
+    vlans = [
+        FakeRecord(10, vid=10, group_id=1, description="netbox-sync: x"),
+        FakeRecord(20, vid=10, group_id=2, description="netbox-sync: x"),
+        FakeRecord(30, vid=10, group_id=3, description="netbox-sync: x"),
+        FakeRecord(40, vid=7, group_id=4, description="netbox-sync: x"),
+    ]
+    prefixes = FakeEndpoint([])
+    interfaces = FakeEndpoint([FakeRecord(100, vlan_id=30)])
+    wlans = FakeEndpoint([FakeRecord(200, vlan=SimpleNamespace(id=40))])
+    api = SimpleNamespace(
+        ipam=SimpleNamespace(
+            vlans=FakeEndpoint(vlans),
+            vlan_groups=FakeEndpoint([g_fed, g_unused, g_offline, g_wlan]),
+            prefixes=prefixes,
+        ),
+        dcim=SimpleNamespace(interfaces=interfaces),
+        wireless=SimpleNamespace(wireless_lans=wlans),
+    )
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+
+    assert cisco._site_switch_group_ids(5, exclude_hosts={"Pardis-Primary"}) == {1, 3}
+
+    cisco._sweep_stale_groups(5, fed_group_ids={1}, key_by_name={"pardis-sw": "isp-sw"})
+    assert api.ipam.vlans.deleted_ids == [20]
+    assert api.ipam.vlan_groups.deleted_ids == [2]
+
+
 def test_interface_syncs_preserve_mgmt_interfaces(monkeypatch):
     """The synthetic mgmt interface must survive the stale-interface cleanup
     in both Cisco and SAN interface syncs."""
@@ -2120,6 +2342,75 @@ def test_interface_syncs_preserve_mgmt_interfaces(monkeypatch):
         assert 2 in ifaces_ep.deleted_ids       # stale removed
 
 # ── Camera interface + camera→switch cabling ────────────────────────────────
+
+def test_resolve_and_assign_device_platform(monkeypatch):
+    assert nbx.resolve_device_platform("cisco", firmware="17.9.4a") == "Cisco IOS-XE"
+    assert nbx.resolve_device_platform("cisco", firmware="15.2(7)E10") == "Cisco IOS"
+    assert nbx.resolve_device_platform("server", firmware="iLO 5 v3.21", manufacturer="HPE") == "HPE iLO 5"
+    assert nbx.resolve_device_platform("storage", manufacturer="HP", model="MSA 2040") == "HPE MSA"
+    assert nbx.resolve_device_platform("fortigate") == "FortiOS"
+    assert nbx.resolve_device_platform("ap", manufacturer="Ubiquiti") == "UniFi AP"
+
+    platforms_ep = FakeEndpoint()
+    devices_ep = FakeEndpoint()
+    api = SimpleNamespace(dcim=SimpleNamespace(
+        platforms=platforms_ep,
+        manufacturers=FakeEndpoint([FakeRecord(1, name="Cisco", slug="cisco")]),
+        device_roles=FakeEndpoint([FakeRecord(2, name="Switch", slug="switch")]),
+        sites=FakeEndpoint([FakeRecord(3, name="HQ", slug="hq")]),
+        device_types=FakeEndpoint([FakeRecord(4, model="C9300-48P", slug="c9300-48p")]),
+        devices=devices_ep,
+    ))
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    monkeypatch.setattr(nbx, "resolve_site", lambda h, i: "HQ")
+    dev_id = nbx._ensure_cisco_node({
+        "ip": "172.31.1.100", "hostname": "F10-SW-E_01",
+        "serial": "FOC123", "model": "C9300-48P", "firmware": "17.9.4a",
+    })
+    assert dev_id is not None
+    assert len(platforms_ep.created) == 1
+    assert platforms_ep.created[0]["name"] == "Cisco IOS-XE"
+    assert devices_ep.created[0]["platform"] is not None
+
+
+def test_ensure_interface_mac_creates_reuses_and_replaces(monkeypatch):
+    """Native MACAddress creation, primary_mac_address linkage, idempotent
+    fast path, and stale netbox-sync MAC cleanup on drift."""
+    assert nbx.normalize_mac("00:50:56:aa:bb:cc") == "00:50:56:AA:BB:CC"
+    assert nbx.normalize_mac("0000.0000.0000") is None
+    assert nbx.normalize_mac("ff:ff:ff:ff:ff:ff") is None
+
+    ifaces_ep = FakeEndpoint([FakeRecord(10, name="eth0", device_id=7)])
+    macs_ep = FakeEndpoint()
+    api = _fake_api(interfaces=ifaces_ep, mac_addresses=macs_ep)
+
+    mid = nbx.ensure_interface_mac(
+        "dcim.interface", 10, "aa-bb-cc-dd-ee-01",
+        description="netbox-sync: camera LAN",
+        iface_obj=ifaces_ep.items[0], api=api)
+    assert mid is not None
+    assert macs_ep.created[0]["mac_address"] == "AA:BB:CC:DD:EE:01"
+    assert macs_ep.created[0]["assigned_object_type"] == "dcim.interface"
+    assert macs_ep.created[0]["assigned_object_id"] == 10
+    assert ifaces_ep.items[0].primary_mac_address == mid
+
+    # Fast path: when iface_obj already links matching primary_mac_address, no writes
+    ifaces_ep.items[0].primary_mac_address = FakeRecord(mid, mac_address="AA:BB:CC:DD:EE:01")
+    before_calls = macs_ep.create_calls
+    same_id = nbx.ensure_interface_mac(
+        "dcim.interface", 10, "aa:bb:cc:dd:ee:01",
+        iface_obj=ifaces_ep.items[0], api=api)
+    assert same_id == mid
+    assert macs_ep.create_calls == before_calls
+
+    # Drift: new MAC replaces the old netbox-sync: MAC and updates primary_mac_address
+    new_id = nbx.ensure_interface_mac(
+        "dcim.interface", 10, "aa:bb:cc:dd:ee:02",
+        iface_obj=ifaces_ep.items[0], api=api)
+    assert new_id != mid
+    assert mid in macs_ep.deleted_ids
+    assert ifaces_ep.items[0].primary_mac_address == new_id
+
 
 def test_camera_interface_created_when_missing(monkeypatch):
     ifaces = FakeEndpoint()
@@ -2461,9 +2752,10 @@ class _FakeCFEndpoint:
 
 def test_custom_fields_normalized_to_if_set(monkeypatch):
     recs = [
-        FakeRecord(1, ui_visible={"value": "always", "label": "Always"}),
+        FakeRecord(1, name="bmc_ip", ui_visible={"value": "always", "label": "Always"}),
         FakeRecord(2, ui_visible={"value": "if-set", "label": "If set"}),
-        FakeRecord(3, ui_visible="hidden"),
+        FakeRecord(3, name="scan_misses", ui_visible="hidden"),
+        FakeRecord(4, name="manual", ui_visible="hidden"),
     ]
     ep = _FakeCFEndpoint(recs)
     api = SimpleNamespace(extras=SimpleNamespace(custom_fields=ep))
@@ -2536,3 +2828,80 @@ def test_custom_fields_registry_sanity():
     assert all(t in ("text", "integer", "boolean")
                for _, t, _ in nbx.CUSTOM_FIELDS)
     assert all(label for _, _, label in nbx.CUSTOM_FIELDS)
+
+
+def test_prefix_cleanup_requires_verified_sources_and_reads_once(monkeypatch):
+    import netbox_sync.ipam as ipam
+    from unittest.mock import Mock
+    api = _prefix_api([
+        FakeRecord(i, prefix=f"10.{i}.0.0/16", scope_id=site,
+                   description=f"netbox-sync: last seen {owner} port1")
+        for i, site, owner in [(1, 3, "fw1"), (2, 3, "failed"), (3, 4, "fw2"),
+                               (4, 5, "fw3"), (5, 3, "parent")]])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    ep = api.ipam.prefixes
+    ep.filter = Mock(wraps=ep.filter)
+    ipam.sweep_collected_prefixes({3: {"10.99.0.0/16"}, 4: {"10.98.0.0/16"}, 5: set()},
+                                  {3: {"fw1"}, 4: {"fw2"}, 5: {"fw3"}})
+    assert sorted(ep.deleted_ids) == [1, 3]
+    assert ep.filter.call_count == 1
+
+
+def test_empty_prefix_snapshot_preserves_existing(monkeypatch):
+    import netbox_sync.ipam as ipam
+    api = _prefix_api([FakeRecord(1, prefix="192.0.2.0/24", scope_id=3,
+                                  description="netbox-sync: last seen fw1 port1")])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    ipam.sweep_stale_prefixes(3, set())
+    assert not api.ipam.prefixes.deleted_ids
+
+
+def test_svi_lookup_reuses_a_run_local_prefix_index(monkeypatch):
+    from netbox_sync import ipam
+    from unittest.mock import Mock
+    api = _prefix_api([FakeRecord(1, prefix="192.0.2.0/24"), FakeRecord(2, prefix="192.0.2.0/25")])
+    monkeypatch.setattr(nbx, "get_netbox", lambda: api)
+    ep = api.ipam.prefixes
+    ep.filter = Mock(wraps=ep.filter)
+    lookup = ipam.PrefixLookup()
+    assert lookup("192.0.2.42").id == 2
+    assert lookup("192.0.2.200").id == 1
+    assert ep.filter.call_count == 1
+
+
+def test_infer_device_platform_across_network_roles():
+    assert nbx.infer_device_platform("Switch", "Cisco", "C9200L-48P-4X-E V02") == "Cisco IOS-XE"
+    assert nbx.infer_device_platform("Switch", "Cisco", "WS-C2960X-48TS-L") == "Cisco IOS"
+    assert nbx.infer_device_platform("Switch", "Hikvision", "HIKVISION-SWH") == "Hikvision Switch"
+    assert nbx.infer_device_platform("Switch", "Uniview", "UNV-SWH") == "Uniview Switch"
+    assert nbx.infer_device_platform("Switch", "-", "LINKSYS") == "Linksys Switch"
+    assert nbx.infer_device_platform("Firewall", "Fortinet", "FortiGate 60F") == "FortiOS"
+    assert nbx.infer_device_platform("Firewall", "Cisco", "Cisco Secure Firewall 3110") == "Cisco FTD"
+    assert nbx.infer_device_platform("WAF", "Fortinet", "FortiWeb 1000F") == "FortiWeb"
+    assert nbx.infer_device_platform("Router", "MIKROTIK", "MIKROTIK CCR-1016") == "MikroTik RouterOS"
+    assert nbx.infer_device_platform("Wireless Controller", "Ruckus", "ZD1200") == "Ruckus ZoneDirector"
+    assert nbx.infer_device_platform("Access Point", "Ruckus", "r550") == "Ruckus AP"
+    assert nbx.infer_device_platform("Access Point", "Ubiquiti", "U7PG2") == "UniFi AP"
+    assert nbx.infer_device_platform("NVR", "Dahua", "NVR6XX-4KS2") == "Dahua NVR"
+    assert nbx.infer_device_platform("Storage", "HPE", "MSA 2060 FC") == "HPE MSA"
+    assert nbx.infer_device_platform("Storage", "HP", "HPE D3610") == "HPE Storage Enclosure"
+    assert nbx.infer_device_platform("Server", "HPE", "HPE DL380 G10", {"redfish_ilo_firmware": "iLO 5 v3.21"}) == "HPE iLO 5"
+    assert nbx.infer_device_platform("Server", "HPE", "HPE DL380 G8") == "HPE iLO"
+    assert nbx.infer_device_platform("Patch Panel", "-", "Copper Patch Panel") is None
+    assert nbx.infer_device_platform("Cable Management", "-", "Cable-MGMT") is None
+
+
+def test_sync_collect_parallel_preserves_order_and_isolates_failures():
+    from netbox_sync import sync
+
+    probes = [{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}, {"ip": "10.0.0.3"}]
+
+    def fake_collect(ip):
+        if ip == "10.0.0.2":
+            raise RuntimeError("ssh timeout")
+        return {"ok": ip}
+
+    res = sync._collect_parallel(probes, fake_collect, max_workers=3)
+    assert res[0] == ({"ok": "10.0.0.1"}, None)
+    assert res[1][0] is None and isinstance(res[1][1], RuntimeError)
+    assert res[2] == ({"ok": "10.0.0.3"}, None)

@@ -8,6 +8,7 @@ def test_registry_declares_all_supported_targets():
     assert set(ConnectionProbe.registry) == {
         "netbox", "assetexplorer", "vcenter", "redfish", "storage", "san_switch", "cisco",
         "fortigate", "ruckus", "hikvision", "dahua", "unv", "fortiweb", "fmc", "unifi",
+        "mikrotik",
     }
     assert run_connection_check("vcenter", [], {}) == TestOutcome(
         "unsupported", "Connection check is not configured.")
@@ -15,7 +16,7 @@ def test_registry_declares_all_supported_targets():
 
 @pytest.mark.parametrize("target", (
     "redfish", "storage", "san_switch", "cisco", "fortigate", "ruckus", "hikvision",
-    "dahua", "unv", "fortiweb", "fmc", "unifi",
+    "dahua", "unv", "fortiweb", "fmc", "unifi", "mikrotik",
 ))
 def test_unconfigured_or_disabled_target_is_unsupported(target):
     probe = ConnectionProbe.registry[target]

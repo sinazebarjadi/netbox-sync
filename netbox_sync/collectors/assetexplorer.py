@@ -119,6 +119,15 @@ def _normalize(a, stats=None):
     capacity = (udf.get("udf_sline_601") or "").strip() or None
     # Venture (Central/CAB/Doctor/BOX) lives in udf_sline_901.
     venture = (udf.get("udf_sline_901") or "").strip() or None
+    raw_user = a.get("user") or a.get("assigned_user") or a.get("assigned_to")
+    if isinstance(raw_user, dict):
+        user_name = (raw_user.get("name") or "").strip() or None
+        user_email = (raw_user.get("email_id") or raw_user.get("email") or "").strip() or None
+        user_phone = (raw_user.get("phone") or raw_user.get("mobile") or "").strip() or None
+    elif isinstance(raw_user, str) and raw_user.strip():
+        user_name, user_email, user_phone = raw_user.strip(), None, None
+    else:
+        user_name = user_email = user_phone = None
 
     return {
         "ae_id":          a.get("id"),
@@ -145,4 +154,7 @@ def _normalize(a, stats=None):
         "used_by_name":   (used_by.get("name") or "").strip() or None,
         "used_by_serial": (used_by.get("org_serial_number") or "").strip() or None,
         "venture":        venture,
+        "user":           user_name,
+        "user_email":     user_email,
+        "user_phone":     user_phone,
     }

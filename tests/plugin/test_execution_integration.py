@@ -73,6 +73,22 @@ def test_cancellation_predicate_reads_only_the_selected_run(monkeypatch):
     run = SimpleNamespace(pk=47)
     selected.cancellation_requested_at = "confirmed"
     assert services.SyncService.CancellationPredicate(run) is True
-    assert calls == [{"pk": 47, "stage__in": ("pipeline", "discovery", "assetexplorer", "single_device")}]
+    from netbox_sync_plugin.constants import RUN_STAGES
+    assert calls == [{"pk": 47, "stage__in": RUN_STAGES}]
     selected.cancellation_requested_at = None
     assert services.SyncService.CancellationPredicate(run) is False
+
+
+def test_lock_released_when_start_save_fails(monkeypatch):
+    import pytest
+    from netbox_sync_plugin.services import SyncService
+    service = SyncService()
+    released = []
+    monkeypatch.setattr(service, "CancellationPredicate", lambda run: False)
+    monkeypatch.setattr(service, "acquire_lock",
+                        lambda: SimpleNamespace(release=lambda: released.append(True)))
+    def fail(**kwargs):
+        raise RuntimeError("database unavailable")
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        service.execute(SimpleNamespace(save=fail))
+    assert released == [True]

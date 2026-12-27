@@ -88,3 +88,14 @@ def test_job_persists_failed_ownership_loss(monkeypatch):
         raise AssertionError("expected JobFailed")
     assert persisted[0][0] == "failed"
     assert "ownership" in persisted[0][1]
+
+
+def test_execute_run_reuses_live_job_instance_for_log_persistence(monkeypatch):
+    from netbox_sync_plugin import jobs as jobs_module
+    live_job = SimpleNamespace(pk=55, log_entries=[])
+    stale_run = SimpleNamespace(pk=10, job=SimpleNamespace(pk=55, log_entries=[]))
+    monkeypatch.setattr(jobs_module.SyncRun.objects, "filter", lambda **kw: SimpleNamespace(first=lambda: stale_run))
+    runner = SyncPipelineJob.__new__(SyncPipelineJob)
+    runner.job = live_job
+    selected = runner.execute_run()
+    assert selected.job is live_job

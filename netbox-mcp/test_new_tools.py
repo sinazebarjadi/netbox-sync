@@ -1,27 +1,9 @@
-import os
-os.environ.setdefault('NETBOX_TOKEN','unit-test-token')
-os.environ.setdefault('NETBOX_URL','https://unit.test')
-import ast, json, sys, types, pathlib
-sys.path.insert(0, r'G:\NetBoX\code\github\netbox-mcp')
+"""Exercise the legacy launcher against the API client it actually uses."""
+import json
+from pathlib import Path
 
-# FastMCP may be absent locally; stub only its decorator machinery for unit tests.
-class _StubMCP:
-    def __init__(self, *a, **kw):
-        self.tools = {}
-    def tool(self):
-        def deco(fn):
-            self.tools[fn.__name__] = fn
-            return fn
-        return deco
-    def run(self, *a, **kw): pass
-
-mcp_mod = types.ModuleType('mcp.server.fastmcp')
-mcp_mod.FastMCP = lambda *a, **kw: _StubMCP()
-sys.modules['mcp.server.fastmcp'] = mcp_mod
-
-import importlib
 import server as srv
-import netbox_api as nb
+from netbox_sync_mcp import netbox_api as nb
 
 
 class FakeGet:
@@ -30,6 +12,7 @@ class FakeGet:
     def __call__(self, path, params=None):
         self.calls.append((path, dict(params or {})))
         table = {
+            '/api/dcim/devices/': {'results': [{'id': 8, 'name': 'HOST-A'}]},
             '/api/ipam/vlans/': {'results':[{'id':1,'vid':100,'name':'vlan100','status':{'value':'active'},'site':{'name':'HQ'},'tenant':None,'description':'Test VLAN','role':None,'custom_fields':{}}]},
             '/api/ipam/vlans/1/': {'id':1,'vid':100,'name':'vlan100','status':{'value':'active'},'site':{'name':'HQ'},'tenant':None,'description':'Test VLAN','role':None,'custom_fields':{}},
             '/api/ipam/vrfs/': {'results':[{'id':1,'name':'HA','rd':'65000:1','tenant':None,'description':'HA VRF','enforce_unique':True,'custom_fields':{}}]},
@@ -44,7 +27,7 @@ class FakeGet:
 
 
 def test_get_only_guard():
-    src = pathlib.Path(r'G:\NetBoX\code\github\netbox-mcp\netbox_api.py').read_text()
+    src = Path(nb.__file__).read_text(encoding="utf-8")
     assert 'requests.post' not in src and 'requests.put' not in src and 'requests.delete' not in src and 'requests.patch' not in src
     for func in srv.netbox_list_vlans, srv.netbox_vlan_detail, srv.netbox_list_vrfs, srv.netbox_list_prefixes, srv.netbox_prefix_detail, srv.netbox_list_cables, srv.netbox_interface_details:
         assert callable(func)

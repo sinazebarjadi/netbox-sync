@@ -32,6 +32,7 @@ def test_forms_initial_values_and_blank_secrets():
     assert [name for name, _ in general.fieldsets] == [
         "Connections", "Execution", "Scheduling and history",
         "Inventory and power", "Virtualization and host cabling"]
+    assert "VCENTERS" not in general.fields
     collectors = CollectorsForm(revision=selected)
     assert collectors.initial["BMC_RANGES"] == ""
     assert collectors.initial["BMC_RANGES_action"] == "disabled"
@@ -163,13 +164,12 @@ def test_templates_render_grouped_fields_without_credential_values():
         {"form": form, "csrf_token": "test-token"})
     assert secret not in rendered and 'type="password"' in rendered
     assert "Configured; leave blank" in rendered
-    assert 'type="checkbox"' in rendered and 'name="confirm"' in rendered
-    assert "I confirm replacement" in rendered
+    assert 'type="hidden"' in rendered and 'name="confirm"' in rendered
     from pathlib import Path
     connection = Path("netbox_sync_plugin/templates/netbox_sync_plugin/connection_tests.html").read_text(
         encoding="utf-8")
-    assert 'type="checkbox"' in connection and 'name="confirm"' in connection
-    assert "I confirm this read-only check" in connection
+    assert 'type="hidden"' in connection and 'name="confirm"' in connection
+    assert 'type="checkbox" name="confirm"' not in connection
 
 
 def test_object_control_center_has_compact_responsive_no_js_navigation():

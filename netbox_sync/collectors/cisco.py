@@ -8,7 +8,8 @@ from netmiko import ConnectHandler
 
 from netbox_sync import netbox
 from netbox_sync import change_log
-from netbox_sync.config import (CISCO_USER, CISCO_PASS, CISCO_PORT, log)
+from netbox_sync.config import (CISCO_USER, CISCO_PASS, CISCO_PORT,
+                                resolve_collector_profile, log)
 from netbox_sync.models import CISCO_MODEL_MAP
 from netbox_sync.utils import (normalize_model, _invalid_serial,
                                 _make_add_item, is_port_open)
@@ -24,7 +25,7 @@ def _parse_show_version(text):
         m = re.match(r'^(\S+)\s+uptime is\b', s, re.IGNORECASE)
         if m and not out["hostname"]:
             out["hostname"] = m.group(1)
-        m = re.search(r'Version\s+(\S+?)(?:,|\s+RELEASE)', s)
+        m = re.search(r'Version\s+(\S+?)(?:,|\s+RELEASE|$)', s)
         if m and not out["ios_version"]:
             out["ios_version"] = m.group(1)
         m = re.match(r'^cisco\s+(\S+)\s+\(', s, re.IGNORECASE)
@@ -420,10 +421,12 @@ class CiscoSwitchSession:
 
     def __init__(self, ip, port=None, timeout=20, credentials=None):
         self.ip = ip
-        self.port = port or CISCO_PORT
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "cisco", ip, (CISCO_USER, CISCO_PASS), CISCO_PORT)
+        self.port = port or resolved_port
         self.timeout = timeout
         self.conn = None
-        self.username, self.password = credentials or (CISCO_USER, CISCO_PASS)
+        self.username, self.password = credentials or creds
 
     def login(self):
         self.conn = ConnectHandler(
@@ -449,13 +452,14 @@ class CiscoSwitchSession:
 # ── probe + inventory collection ─────────────────────────────────────────────
 
 def probe_cisco_switch(ip, retries=2, retry_delay=3):
+    _, port, _, _ = resolve_collector_profile(
+        "cisco", ip, (CISCO_USER, CISCO_PASS), CISCO_PORT)
     for attempt in range(1, retries + 1):
         # One quick port check is enough for dead IPs (a dead host fails
         # fast and definitively); OFFLINE_THRESHOLD covers transient drops.
-        if not is_port_open(ip, CISCO_PORT, timeout=3, retries=1):
-            if attempt < retries: time.sleep(retry_delay); continue
+        if not is_port_open(ip, port, timeout=2.5, retries=1):
             record_probe_failure("Cisco switch", ip, "unreachable",
-                                 f"port {CISCO_PORT} closed or timed out")
+                                 f"port {port} closed or timed out")
             return None
         sess = CiscoSwitchSession(ip)
         try:
@@ -577,6 +581,25 @@ def cisco_collect_inventory(ip):
             stack = []
             log("WARN", f"  show switch failed: {exc}")
 
+        fhrp_groups = []
+        try:
+            hsrp_rows = _parse_standby_brief(sess.run("show standby brief"))
+            vrrp_rows = _parse_vrrp_brief(sess.run("show vrrp brief"))
+            fhrp_groups = _cisco_fhrp_groups(
+                hsrp_rows, vrrp_rows, hostname=(ver.get("hostname") or "").strip())
+            if fhrp_groups:
+                log("INFO", f"  fhrp: {len(fhrp_groups)} HSRP/VRRP group(s)")
+        except Exception as exc:
+            log("DEBUG", f"  cisco HSRP/VRRP check skipped: {exc}")
+
+        config_text = None
+        try:
+            cfg_raw = sess.run("show running-config")
+            if cfg_raw and "%" not in cfg_raw[:120] and ("hostname " in cfg_raw or "interface " in cfg_raw):
+                config_text = cfg_raw
+        except Exception as exc:
+            log("DEBUG", f"  cisco show running-config skipped: {exc}")
+
         inventory = {}
         add_item = _make_add_item(inventory)
         for row in inv_rows:
@@ -590,13 +613,94 @@ def cisco_collect_inventory(ip):
             "hostname":  (ver.get("hostname") or "").strip(),
             "port_count": len(ports),
         }
+        config_payload = config_text if config_text is not None else {
+            "ports": ports, "vlans": vlans, "trunks": trunks,
+            "ip_brief": ip_brief, "fhrp": fhrp_groups,
+        }
         return {"summary": summary, "ports": ports,
                 "neighbors": neighbors, "inventory": inventory,
                 "vlans": vlans, "trunks": trunks, "vtp": vtp,
                 "ip_brief": ip_brief, "mac_table": mac_table,
-                "stack": stack}
+                "stack": stack, "fhrp_groups": fhrp_groups,
+                "config_payload": config_payload}
     finally:
         sess.logout()
+
+
+def _parse_standby_brief(text):
+    """Parse Cisco IOS/NX-OS `show standby brief` rows."""
+    rows = []
+    pat = re.compile(
+        r"^\s*([A-Za-z0-9/._-]+)\s+(\d+)\s+(\d+)\s+(?:P\s+)?([A-Za-z]+)\s+\S+\s+\S+\s+(\d{1,3}(?:\.\d{1,3}){3})\b"
+    )
+    for line in (text or "").splitlines():
+        if line.strip().startswith("%"):
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        rows.append({
+            "interface": m.group(1),
+            "group_id": int(m.group(2)),
+            "priority": int(m.group(3)),
+            "state": m.group(4),
+            "vip": m.group(5),
+        })
+    return rows
+
+
+def _parse_vrrp_brief(text):
+    """Parse Cisco IOS/NX-OS `show vrrp brief` rows."""
+    rows = []
+    pat = re.compile(
+        r"^\s*([A-Za-z0-9/._-]+)\s+(\d+)\s+(\d+)\s+\d+\s+[YN]\s+[YN]\s+([A-Za-z]+)\s+\S+\s+(\d{1,3}(?:\.\d{1,3}){3})\b"
+    )
+    for line in (text or "").splitlines():
+        if line.strip().startswith("%"):
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        rows.append({
+            "interface": m.group(1),
+            "group_id": int(m.group(2)),
+            "priority": int(m.group(3)),
+            "state": m.group(4),
+            "vip": m.group(5),
+        })
+    return rows
+
+
+def _cisco_fhrp_groups(hsrp_rows, vrrp_rows, *, hostname=None):
+    """Convert Cisco HSRP + VRRP brief rows into fhrp_sync group payloads."""
+    groups = []
+    for r in (hsrp_rows or ()):
+        groups.append({
+            "name": f"HSRP grp-{r['group_id']} ({r['vip']})",
+            "protocol": "hsrp",
+            "group_id": r["group_id"],
+            "description": f"Cisco HSRP {r['vip']} ({r['interface']})",
+            "vips": [r["vip"]],
+            "assignments": [{
+                "device_name": hostname,
+                "interface": r["interface"],
+                "priority": r["priority"],
+            }],
+        })
+    for r in (vrrp_rows or ()):
+        groups.append({
+            "name": f"VRRP grp-{r['group_id']} ({r['vip']})",
+            "protocol": "vrrp2",
+            "group_id": r["group_id"],
+            "description": f"Cisco VRRP {r['vip']} ({r['interface']})",
+            "vips": [r["vip"]],
+            "assignments": [{
+                "device_name": hostname,
+                "interface": r["interface"],
+                "priority": r["priority"],
+            }],
+        })
+    return groups
 
 # ── interfaces ───────────────────────────────────────────────────────────────
 
@@ -702,6 +806,36 @@ def _component_key(members, vtp_by_name):
         if d:
             return d.lower()
     return sorted(members)[0]
+
+
+def _assign_component_keys(components, vtp_by_name, site_by_name):
+    """Assign unique group keys to disconnected L2 components at the same site.
+
+    When multiple disconnected CDP islands at a site share a generic VTP domain
+    (e.g. 'snapp' on both LAN and CCTV cores), the largest component keeps the
+    base key and smaller disconnected islands get '<base>:<first_member>'.
+    """
+    by_site_key = {}
+    for members in components:
+        if not members:
+            continue
+        raw_key = _component_key(members, vtp_by_name)
+        votes = {}
+        for m in sorted(members):
+            sid = site_by_name.get(m)
+            if sid is not None:
+                votes[sid] = votes.get(sid, 0) + 1
+        comp_site = max(votes, key=votes.get) if votes else None
+        by_site_key.setdefault((comp_site, raw_key), []).append(set(members))
+
+    key_by_name = {}
+    for (_sid, raw_key), comp_list in by_site_key.items():
+        comp_list.sort(key=lambda m: (-len(m), sorted(m)[0]))
+        for idx, members in enumerate(comp_list):
+            key = raw_key if idx == 0 else f"{raw_key}:{sorted(members)[0]}"
+            for m in members:
+                key_by_name[m] = key
+    return key_by_name
 
 def _cisco_mac_lookup(ip, cisco_mac):
     """Ask one switch for a specific MAC; return the SET of VLANs it is
@@ -880,6 +1014,26 @@ def _site_vlan_index(site_id):
             index.setdefault(vlan.vid, []).append((g.id, vlan.id))
     return index
 
+
+def _site_switch_group_ids(site_id, exclude_hosts=()):
+    """Return marker-owned VLAN group IDs at `site_id` representing L2 switch
+    domains (both active and offline switches), excluding WLC (`unifi-*`,
+    `ruckus*`) and firewall fallback (`<host>` / `<host>:*`) groups."""
+    api = netbox.get_netbox()
+    excluded = {h.strip().lower() for h in (exclude_hosts or ()) if h and h.strip()}
+    out = set()
+    for g in api.ipam.vlan_groups.filter(scope_type="dcim.site", scope_id=site_id):
+        desc = g.description or ""
+        if not desc.startswith(VLAN_GROUP_MARKER):
+            continue
+        key = desc[len(VLAN_GROUP_MARKER):].strip().lower()
+        if not key or key.startswith(("unifi-", "ruckus")):
+            continue
+        if any(key == h or key.startswith(f"{h}:") for h in excluded):
+            continue
+        out.add(g.id)
+    return out
+
 def sync_cisco_vlans(group_id, hostname, vlans):
     """Get-or-create each VLAN in IPAM for the VLAN group; refresh
     marker-owned records. Returns {vid: netbox_id} for interface linkage.
@@ -975,11 +1129,55 @@ def sweep_legacy_site_vlans(site_id):
         except Exception as exc:
             log("WARN", f"  could not delete legacy vlan {vlan.vid}: {exc}")
 
+def _group_has_references(api, vlans):
+    """Return True if any VLAN in `vlans` is still referenced by a prefix,
+    interface (`vlan_id` covers both untagged and tagged VLANs in NetBox), or
+    wireless LAN."""
+    if not vlans:
+        return False
+    prefixes_ep = getattr(getattr(api, "ipam", None), "prefixes", None)
+    ifaces_ep = getattr(getattr(api, "dcim", None), "interfaces", None)
+    wlans_ep = getattr(getattr(api, "wireless", None), "wireless_lans", None)
+    if prefixes_ep is None and ifaces_ep is None:
+        return True   # unit-test fake without prefixes/interfaces: keep legacy rule only
+    wlan_vids = set()
+    if wlans_ep is not None:
+        try:
+            for w in wlans_ep.filter():
+                wid = getattr(getattr(w, "vlan", None), "id", None)
+                if wid is None:
+                    wid = getattr(w, "vlan_id", None)
+                if wid is not None:
+                    wlan_vids.add(wid)
+        except Exception:
+            return True
+    for vlan in vlans:
+        if vlan.id in wlan_vids:
+            return True
+        if prefixes_ep is not None:
+            try:
+                if list(prefixes_ep.filter(vlan_id=vlan.id)):
+                    return True
+            except Exception:
+                return True
+        if ifaces_ep is not None:
+            try:
+                # NetBox's InterfaceFilterSet accepts `vlan_id` for untagged OR tagged;
+                # unknown filter names like `tagged_vlans_id` are silently ignored and
+                # return all interfaces.
+                if list(ifaces_ep.filter(vlan_id=vlan.id)):
+                    return True
+            except Exception:
+                return True
+    return False
+
+
 def _sweep_stale_groups(site_id, fed_group_ids, key_by_name):
     """Migration sweep: delete marker-owned groups at the site that are no
-    longer valid — case-variant duplicates of a fed group (e.g. 'Example')
-    or abandoned per-switch hostname fallbacks whose switch joined a
-    component. Manual groups and fed groups are never touched."""
+    longer valid — case-variant duplicates of a fed group (e.g. 'Example'),
+    abandoned per-switch hostname fallbacks, or unreferenced fallback groups.
+    Manual groups, fed groups, and groups still referenced by offline devices
+    or prefixes are never deleted."""
     api = netbox.get_netbox()
     groups = list(api.ipam.vlan_groups.filter(scope_type="dcim.site", scope_id=site_id))
     fed_keys = {g.description[len(VLAN_GROUP_MARKER):].lower()
@@ -994,6 +1192,10 @@ def _sweep_stale_groups(site_id, fed_group_ids, key_by_name):
         key = desc[len(VLAN_GROUP_MARKER):].lower()
         stale = (key in fed_keys) or \
                 (key in key_by_name and key_by_name[key] != key)
+        if not stale:
+            group_vlans = list(api.ipam.vlans.filter(group_id=g.id))
+            if not _group_has_references(api, group_vlans):
+                stale = True
         if not stale:
             continue
         sweep_stale_vlans(g.id, set())

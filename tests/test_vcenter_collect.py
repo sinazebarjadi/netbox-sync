@@ -99,3 +99,78 @@ def test_extract_vm_powered_off():
     vm.runtime.powerState = "poweredOff"
     d = vcenter.extract_vm(vm, datacenter="HQ-DC", vcenter="hq")
     assert d["power"] == "poweredOff"
+
+
+def test_collect_portgroups_resolves_dvs_and_std_vlans():
+    dvpg = _Obj(
+        key="dvportgroup-54",
+        name="DV-ERP-54",
+        config=_Obj(defaultPortConfig=_Obj(vlan=_Obj(vlanId=54))),
+    )
+    dvpg_trunk = _Obj(
+        key="dvportgroup-trunk",
+        name="DV-Trunk",
+        config=_Obj(defaultPortConfig=_Obj(vlan=_Obj(vlanId=[_Obj(start=60, end=61)]))),
+    )
+    dvpg_all = _Obj(
+        key="dvportgroup-all",
+        name="DV-TrunkAll",
+        config=_Obj(defaultPortConfig=_Obj(vlan=_Obj(vlanId=[_Obj(start=0, end=4094)]))),
+    )
+    host = _Obj(
+        name="esxi1.example.com",
+        config=_Obj(network=_Obj(portgroup=[
+            _Obj(spec=_Obj(name="Std-PG-107", vlanId=107)),
+            _Obj(spec=_Obj(name="VM Network", vlanId=0)),
+        ])),
+    )
+
+    class _View:
+        def __init__(self, objs):
+            self.view = objs
+            self.destroyed = False
+
+        def Destroy(self):
+            self.destroyed = True
+
+    class _VMgr:
+        def CreateContainerView(self, root, obj_types, recursive):
+            if obj_types == [vim.dvs.DistributedVirtualPortgroup]:
+                return _View([dvpg, dvpg_trunk, dvpg_all])
+            if obj_types == [vim.HostSystem]:
+                return _View([host])
+            return _View([])
+
+    si = _Obj(content=_Obj(rootFolder=_Obj(), viewManager=_VMgr()))
+    pgs = vcenter._collect_portgroups(si)
+    assert pgs["dvpg_by_key"]["dvportgroup-54"]["vlan_id"] == 54
+    assert pgs["dvpg_by_key"]["dvportgroup-trunk"]["trunk_vids"] == [60, 61]
+    assert pgs["dvpg_by_key"]["dvportgroup-all"]["trunk_all"] is True
+    assert pgs["std_by_host"][("esxi1.example.com", "Std-PG-107")] == 107
+
+    vm = _fake_vm()
+    vm.guest = None
+    nic_dvs = _Nic(
+        deviceInfo=_Obj(label="Network adapter 1"),
+        macAddress="00:50:56:aa:bb:01",
+        backing=_Obj(port=_Obj(portgroupKey="dvportgroup-54"), network=None),
+        connectable=_Obj(connected=True),
+    )
+    nic_trunk = _Nic(
+        deviceInfo=_Obj(label="Network adapter 2"),
+        macAddress="00:50:56:aa:bb:02",
+        backing=_Obj(port=_Obj(portgroupKey="dvportgroup-trunk"), network=None),
+        connectable=_Obj(connected=True),
+    )
+    nic_std = _Nic(
+        deviceInfo=_Obj(label="Network adapter 3"),
+        macAddress="00:50:56:aa:bb:03",
+        backing=_Obj(network=_Obj(name="Std-PG-107"), port=None),
+        connectable=_Obj(connected=True),
+    )
+    vm.config.hardware.device = [nic_dvs, nic_trunk, nic_std]
+    d = vcenter.extract_vm(vm, datacenter="HQ-DC", vcenter="hq", portgroups=pgs)
+    assert d["nics"][0]["network"] == "DV-ERP-54"
+    assert d["nics"][0]["vlan_id"] == 54
+    assert d["nics"][1]["trunk_vids"] == [60, 61]
+    assert d["nics"][2]["vlan_id"] == 107

@@ -301,3 +301,22 @@ def get_device_power(device_id):
         feeds = get("/api/dcim/power-feeds/", {"rack_id": rack["id"], "limit": 5}).get("results", [])
         feed = feeds[0] if feeds else None
     return {"device_id": device_id, "power_ports": ports, "feed": feed}
+
+
+def list_vulnerabilities(*, device="", device_id=0, object_kind="", severity="",
+                         status="open", cve="", limit=100):
+    """Query correlated CVE findings from NetBox read-only API via GET only."""
+    params = {"limit": limit}
+    if device:
+        params["device"] = device
+    if device_id:
+        params["device_id"] = int(device_id)
+    if object_kind:
+        params["object_kind"] = object_kind
+    if severity:
+        params["severity"] = severity
+    if status:
+        params["status"] = status
+    if cve:
+        params["cve"] = cve
+    return get("/api/plugins/netbox-sync/vulnerabilities/", params)

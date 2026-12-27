@@ -345,6 +345,33 @@ def netbox_interface_details(interface_id: int = 0, device: str = "",
         for a in ips]}, indent=2)
 
 
+@mcp.tool()
+def netbox_device_vulnerabilities(device: str = "", severity: str = "",
+                                  status: str = "open", cve: str = "",
+                                  limit: int = 50) -> str:
+    """List correlated CVEs affecting NetBox devices or VMs (read-only)."""
+    try:
+        data = nb.list_vulnerabilities(
+            device=device, severity=severity, status=status, cve=cve, limit=limit
+        )
+    except Exception as e:
+        return json.dumps({"error": f"NetBox query failed: {nb._safe_error(e)}"})
+    return json.dumps(data, indent=2)
+
+
+@mcp.tool()
+def netbox_vulnerability_summary() -> str:
+    """Return overall open CVE, critical, high, and CISA KEV counts across NetBox inventory."""
+    try:
+        data = nb.list_vulnerabilities(status="open", limit=10)
+    except Exception as e:
+        return json.dumps({"error": f"NetBox query failed: {nb._safe_error(e)}"})
+    return json.dumps({
+        "summary": data.get("summary", {}),
+        "top_findings": data.get("results", []),
+    }, indent=2)
+
+
 def main():
     parser = argparse.ArgumentParser(description="NetBox read-only MCP server")
     parser.add_argument("--sse", action="store_true",

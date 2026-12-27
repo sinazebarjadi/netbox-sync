@@ -7,6 +7,8 @@ from django.db import models
 from django.db.models import QuerySet
 from django.utils import timezone
 
+from .models import PluginActionUrlMixin
+
 
 class ImmutableQuerySet(QuerySet):
     def update(self, **kwargs):
@@ -39,7 +41,8 @@ class ImmutableModel(models.Model):
         raise ValidationError("Immutable history cannot be deleted.")
 
 
-class SyncConfigurationRevision(ImmutableModel):
+class SyncConfigurationRevision(ImmutableModel, PluginActionUrlMixin):
+    _plugin_action_name = "configuration_history"
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     number = models.PositiveBigIntegerField(unique=True)
     schema_version = models.PositiveSmallIntegerField(default=1)
@@ -157,7 +160,8 @@ class SyncConfigurationEvent(models.Model):
     created_at = models.DateTimeField(default=timezone.now)
 
 
-class SyncConnectionTest(models.Model):
+class SyncConnectionTest(PluginActionUrlMixin, models.Model):
+    _plugin_action_name = "connection_tests"
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     job = models.ForeignKey("core.Job", null=True, blank=True,
                             on_delete=models.SET_NULL, related_name="+")
@@ -176,3 +180,6 @@ class SyncConnectionTest(models.Model):
     created_at = models.DateTimeField(default=timezone.now)
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"Connection test {self.target}"

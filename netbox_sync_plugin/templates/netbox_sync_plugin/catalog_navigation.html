@@ -1,6 +1,1 @@
-<nav class="control-center-tabs" aria-label="Configuration objects">
-  <a href="{% url 'plugins:netbox_sync_plugin:credentials' %}"{% if resource == "credentials" %} aria-current="page"{% endif %}>Credentials</a>
-  <a href="{% url 'plugins:netbox_sync_plugin:collectors' %}"{% if resource == "collectors" %} aria-current="page"{% endif %}>Collector profiles</a>
-  <a href="{% url 'plugins:netbox_sync_plugin:mappings' %}"{% if resource == "mappings" %} aria-current="page"{% endif %}>Mappings</a>
-  <a href="{% url 'plugins:netbox_sync_plugin:general_settings' %}"{% if resource == "general_settings" %} aria-current="page"{% endif %}>General settings</a>
-</nav>
+{% include "netbox_sync_plugin/control_center_shell.html" %}

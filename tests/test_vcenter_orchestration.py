@@ -20,6 +20,7 @@ def test_sync_vcenter_all(monkeypatch):
         return {"id": 1, "created": v["name"] != "b"}  # b is an update
     monkeypatch.setattr(vs, "sync_vm", fake_sync)
     monkeypatch.setattr(vs, "VCENTER_SYNC_ENABLED", True)
+    monkeypatch.setattr(vs, "_sweep_deleted_vms", lambda data, failed_vcenters=(): {})
 
     summary = vs.sync_vcenter_all()
     assert calls == ["a", "b", "c"]

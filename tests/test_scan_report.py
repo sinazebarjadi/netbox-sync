@@ -91,3 +91,19 @@ def test_drain_pool_records_failed_probe(monkeypatch):
                             on_hit)
 
     assert any("timeout" in f[3] for f in report._failures)
+
+
+def test_is_port_open_fast_fails_on_connection_refused(monkeypatch):
+    from netbox_sync import utils
+    attempts = []
+    sleeps = []
+
+    def fake_create_conn(addr, timeout=None):
+        attempts.append((addr, timeout))
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(utils.socket, "create_connection", fake_create_conn)
+    monkeypatch.setattr(utils.time, "sleep", lambda s: sleeps.append(s))
+    assert utils.is_port_open("192.0.2.99", 443, timeout=5, retries=3, retry_delay=2) is False
+    assert len(attempts) == 1
+    assert sleeps == []

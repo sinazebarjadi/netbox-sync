@@ -5,6 +5,7 @@ after load_dotenv() runs, so importing any netbox_sync module picks up the
 user's .env exactly like the old monolith did.
 """
 import ipaddress
+import json
 import os
 from datetime import datetime
 
@@ -59,6 +60,9 @@ FORTIWEB_PASS = os.getenv("FORTIWEB_PASS") or os.getenv("FORTIGATE_PASS")
 FMC_USER = os.getenv("FMC_USER")
 FMC_PASS = os.getenv("FMC_PASS")
 
+MIKROTIK_USER = os.getenv("MIKROTIK_USER")
+MIKROTIK_PASS = os.getenv("MIKROTIK_PASS")
+
 # ManageEngine AssetExplorer (offline/inventory asset source, opt-in)
 AE_URL     = os.getenv("AE_URL")        # e.g. https://ae.example.local
 AE_API_KEY = os.getenv("AE_API_KEY")    # technician API key
@@ -79,12 +83,14 @@ RANGE_CREDENTIALS = (
     ("DAHUA_RANGES", ("DAHUA_USER", "DAHUA_PASS")),
     ("UNV_RANGES", ("UNV_USER", "UNV_PASS")),
     ("FMC_RANGES", ("FMC_USER", "FMC_PASS")),
+    ("MIKROTIK_RANGES", ("MIKROTIK_USER", "MIKROTIK_PASS")),
 )
 
 RANGE_ENV_VARS = ("BMC_RANGES", "STORAGE_RANGES", "SAN_RANGES",
                   "CISCO_RANGES", "FORTIGATE_RANGES", "FORTIWEB_RANGES",
                   "FMC_RANGES", "RUCKUS_RANGES", "UNIFI_RANGES",
-                  "HIKVISION_RANGES", "DAHUA_RANGES", "UNV_RANGES")
+                  "HIKVISION_RANGES", "DAHUA_RANGES", "UNV_RANGES",
+                  "MIKROTIK_RANGES")
 
 _SECRET_ENV_SUFFIXES = ("_PASS", "_PASSWORD", "_TOKEN", "_API_KEY",
                         "_SECRET", "_KEY")
@@ -122,6 +128,14 @@ def _validate_config(mode="pipeline"):
     if mode == "assetexplorer":
         if not (os.getenv("AE_URL") and os.getenv("AE_API_KEY")):
             missing.append("AE_URL and AE_API_KEY (required for AssetExplorer sync)")
+        if missing:
+            raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
+        return
+    if mode == "vcenter":
+        if not VCENTERS:
+            missing.append("VCENTERS (required for vCenter sync)")
+        if not (os.getenv("VCENTER_USER") and os.getenv("VCENTER_PASS")):
+            missing.append("VCENTER_USER and VCENTER_PASS (required for vCenter sync)")
         if missing:
             raise RuntimeError(f"Missing required configuration variables: {', '.join(missing)}")
         return
@@ -228,6 +242,9 @@ FORTIWEB_PORT      = int(os.getenv("FORTIWEB_PORT", "58291"))
 FORTIWEB_ROLE      = os.getenv("DEFAULT_FORTIWEB_ROLE", "WAF")
 FMC_PORT           = int(os.getenv("FMC_PORT", "443"))
 FTD_ROLE           = os.getenv("DEFAULT_FTD_ROLE", "FTD")
+MIKROTIK_RANGES    = _parse_ranges("MIKROTIK_RANGES", [])
+MIKROTIK_PORT      = int(os.getenv("MIKROTIK_PORT", "22"))
+MIKROTIK_ROLE      = os.getenv("DEFAULT_MIKROTIK_ROLE", "Router")
 
 REDFISH_PORT  = int(os.getenv("REDFISH_PORT", "443"))
 STORAGE_PORT  = int(os.getenv("STORAGE_PORT", "443"))
@@ -244,6 +261,8 @@ DEFAULT_SITE  = os.getenv("DEFAULT_SITE_NAME", "")
 OFFLINE_THRESHOLD = int(os.getenv("OFFLINE_THRESHOLD", "2"))
 
 # ── logging ──────────────────────────────────────────────────────────────────
+NETBOX_VERIFY_TLS = _env_bool("NETBOX_VERIFY_TLS", False)
+CHAT_RETENTION_DAYS = int(os.getenv("CHAT_RETENTION_DAYS", "30"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 _LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
 
@@ -376,3 +395,68 @@ def _parse_site_ip_map(env_value):
     return out
 
 SITE_IP_MAP = _parse_site_ip_map(os.getenv("SITE_IP_MAP"))
+
+
+_COLLECTOR_PROFILE_CACHE = {"raw": None, "parsed": {}}
+
+
+def _compiled_collector_profiles():
+    raw = os.getenv("NETBOX_SYNC_COLLECTOR_PROFILES_JSON") or ""
+    if raw == _COLLECTOR_PROFILE_CACHE["raw"]:
+        return _COLLECTOR_PROFILE_CACHE["parsed"]
+    by_family = {}
+    if raw:
+        try:
+            items = json.loads(raw)
+        except Exception:
+            items = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            family = str(item.get("family") or "").strip()
+            if not family:
+                continue
+            nets = []
+            for addr in item.get("addresses") or []:
+                try:
+                    nets.append(ipaddress.ip_network(str(addr).strip(), strict=False))
+                except ValueError:
+                    continue
+            if not nets:
+                continue
+            by_family.setdefault(family, []).append({
+                "networks": nets,
+                "username": item.get("username") or "",
+                "password": item.get("password") or "",
+                "primary_port": int(item.get("primary_port") or 443),
+                "additional_ports": dict(item.get("additional_ports") or {}),
+                "options": dict(item.get("options") or {}),
+            })
+    _COLLECTOR_PROFILE_CACHE["raw"] = raw
+    _COLLECTOR_PROFILE_CACHE["parsed"] = by_family
+    return by_family
+
+
+def resolve_collector_profile(family, host, default_credentials, default_port, default_ssh_port=None):
+    """Resolve per-profile (credentials, primary_port, ssh_port, options) for a host/IP."""
+    profiles = _compiled_collector_profiles().get(family)
+    if not profiles:
+        return default_credentials, default_port, default_ssh_port, {}
+    ip_str = str(host or "").strip()
+    if ":" in ip_str:
+        ip_str = ip_str.split(":", 1)[0].strip()
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return default_credentials, default_port, default_ssh_port, {}
+    for prof in profiles:
+        if any(addr in net for net in prof["networks"]):
+            creds = (
+                (prof["username"], prof["password"])
+                if prof["username"] and prof["password"]
+                else default_credentials
+            )
+            port = prof["primary_port"] or default_port
+            ssh_port = prof["additional_ports"].get("FORTIGATE_SSH_PORT", default_ssh_port)
+            return creds, port, ssh_port, prof["options"]
+    return default_credentials, default_port, default_ssh_port, {}

@@ -3,29 +3,31 @@ import time
 
 import requests
 
-from netbox_sync.config import REDFISH_USER, REDFISH_PASS, REDFISH_PORT, log
+from netbox_sync.config import (REDFISH_USER, REDFISH_PASS, REDFISH_PORT,
+                                resolve_collector_profile, log)
 from netbox_sync.models import SERVER_MODEL_MAP
 from netbox_sync.netbox import get_or_create_inventory_role
 from netbox_sync.utils import (normalize_model, gib_from_bytes, _to_int,
                                _capacity_to_bytes, _pick, _make_add_item,
                                _get_location, _get_oem, _chassis_url,
-                                is_port_open, name_cpu, name_ram, name_disk,
+                                is_port_open, mount_mss_adapter,
+                                name_cpu, name_ram, name_disk,
                                 name_psu, name_nic, name_hba, is_ssd)
 from netbox_sync.report import classify_error, record_probe_failure
 
 
 class RedfishSession:
     def __init__(self, host, credentials=None, timeout=30):
-        # iLOs in this environment listen on REDFISH_PORT (default 443), NOT
-        # necessarily 443 — honour the configured port when building the base
-        # URL. host may be a bare IP or already carry :port.
+        creds, port, _, _ = resolve_collector_profile(
+            "redfish", host, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
         if ":" in host:
             self.base = f"https://{host}"
         else:
-            self.base = f"https://{host}:{REDFISH_PORT}"
+            self.base = f"https://{host}:{port}"
         self.timeout = timeout
-        self.username, self.password = credentials or (REDFISH_USER, REDFISH_PASS)
+        self.username, self.password = credentials or creds
         self.s    = requests.Session()
+        mount_mss_adapter(self.s)
         self.s.headers.update({"OData-Version": "4.0"})
         self.token = None
         self.session_location = None
@@ -64,13 +66,17 @@ class RedfishSession:
 class Ilo4JsonSession:
     def __init__(self, host):
         self.base = f"https://{host}"
+        self.host_ip = str(host).split(":")[0]
         self.s = requests.Session()
         self.s.verify = False
+        mount_mss_adapter(self.s)
 
     def login(self):
+        creds, _, _, _ = resolve_collector_profile(
+            "redfish", self.host_ip, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
         r = self.s.post(f"{self.base}/json/login_session",
-                        json={"method": "login", "user_login": REDFISH_USER,
-                              "password": REDFISH_PASS},
+                        json={"method": "login", "user_login": creds[0],
+                              "password": creds[1]},
                         timeout=30)
         r.raise_for_status()
         return r.json().get("session_key")
@@ -192,14 +198,37 @@ def _manager_ilo_mac(rf):
     return ports[0]["mac"] if ports else None
 
 
-def probe_redfish(ip, retries=3, retry_delay=5):
-    for attempt in range(1, retries + 1):
-        if not is_port_open(ip, REDFISH_PORT):
-            if attempt < retries: time.sleep(retry_delay); continue
-            record_probe_failure("Server", ip, "unreachable",
-                                 f"port {REDFISH_PORT} closed or timed out")
+def _read_bmc_firmware(rf):
+    """Best-effort read of the BMC/iLO FirmwareVersion from /redfish/v1/Managers/."""
+    try:
+        col = rf.get("/redfish/v1/Managers/")
+        members = col.get("Members") or []
+        if not members:
             return None
-        host = f"{ip}:{REDFISH_PORT}"
+        mgr = rf.get(members[0]["@odata.id"])
+        fw_ver = str(mgr.get("FirmwareVersion") or "").strip()
+        if not fw_ver:
+            return None
+        oem = mgr.get("Oem") or {}
+        hp = oem.get("Hp") or oem.get("Hpe") or {}
+        mgr_type = str(hp.get("ManagerType") or mgr.get("Model") or "").strip()
+        if mgr_type and mgr_type.lower() not in fw_ver.lower():
+            ver_part = fw_ver if fw_ver.lower().startswith("v") else f"v{fw_ver}"
+            return f"{mgr_type} {ver_part}"
+        return fw_ver
+    except Exception:
+        return None
+
+
+def probe_redfish(ip, retries=2, retry_delay=2):
+    _, port, _, _ = resolve_collector_profile(
+        "redfish", ip, (REDFISH_USER, REDFISH_PASS), REDFISH_PORT)
+    for attempt in range(1, retries + 1):
+        if not is_port_open(ip, port, timeout=2.5, retries=1):
+            record_probe_failure("Server", ip, "unreachable",
+                                 f"port {port} closed or timed out")
+            return None
+        host = f"{ip}:{port}"
         try:
             rf = RedfishSession(host)
             rf.login()
@@ -705,12 +734,18 @@ def rf_collect_inventory(host):
                 log("INFO", f"  redfish power: {power_watts}W")
         except Exception as exc:
             log("DEBUG", f"  redfish power read failed on {host}: {exc}")
+        ilo_firmware = None
+        try:
+            ilo_firmware = _read_bmc_firmware(rf)
+        except Exception as exc:
+            log("DEBUG", f"  redfish iLO firmware read failed on {host}: {exc}")
         return {
             "summary": {
                 "model":          sys.get("Model"),
                 "serial":         sys.get("SerialNumber"),
                 "power_state":    sys.get("PowerState"),
                 "bios_version":   sys.get("BiosVersion"),
+                "ilo_firmware":   ilo_firmware,
                 "cpu_model":      cpu_model,
                 "cpu_sockets":    cpu_sockets,
                 "cpu_cores":      cpu_cores,

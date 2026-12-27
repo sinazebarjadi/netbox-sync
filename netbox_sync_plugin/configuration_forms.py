@@ -156,38 +156,75 @@ class ConnectionTestForm(forms.Form):
             except (UnsupportedCheck, TypeError, ValueError, KeyError):
                 self.add_error("address", "Select exactly one host from this connection's saved ranges.")
         elif addresses:
-            self.add_error("address", "This connection uses its saved API URL, not a device address.")
+            if target == "vcenter":
+                cleaned["selected_addresses"] = addresses[:1]
+            else:
+                self.add_error("address", "This connection uses its saved API URL, not a device address.")
+                return cleaned
         else:
             cleaned["selected_addresses"] = []
         cleaned["target"] = target
         return cleaned
 
 
+FRIENDLY_LABELS = {
+    "NETBOX_URL": "NetBox Base URL",
+    "NETBOX_VERIFY_TLS": "Verify NetBox TLS certificate",
+    "AE_URL": "AssetExplorer URL",
+    "include_assetexplorer": "Include AssetExplorer in full sync",
+    "SCAN_WORKERS": "Concurrent scan workers",
+    "OFFLINE_THRESHOLD": "Offline strike threshold",
+    "LOG_LEVEL": "Worker log verbosity",
+    "worker_timeout": "Worker timeout (seconds)",
+    "schedule_enabled": "Enable recurring schedule",
+    "interval_minutes": "Schedule interval (minutes)",
+    "retention_runs": "Retain sync runs (count)",
+    "CHAT_RETENTION_DAYS": "Retain AI chat history (days)",
+    "max_issues_per_run": "Max stored issues per run",
+    "issue_message_max_length": "Max issue message length",
+    "STORAGE_AUTH_HASH": "Default storage auth hash",
+    "SWITCH_STRICT_HOST_KEY": "Strict SSH host key verification",
+    "POWER_SYNC_ENABLED": "Enable rack power utilization sync",
+    "POWER_FEED_MAX_UTIL": "Power feed warning threshold (%)",
+    "POWER_DEFAULT_WATTS": "Fallback device power draw (Watts)",
+    "VCENTER_DC_SITE_MAP": "Global Datacenter to Site overrides",
+    "VCENTER_SYNC_ENABLED": "Enable vCenter synchronization",
+    "HOST_CABLING_ENABLED": "Sync ESXi host physical cabling",
+    "HOST_ETHERNET_ENABLED": "Sync ESXi host Ethernet ports",
+    "HOST_ILO_ENABLED": "Sync ESXi host iLO / BMC links",
+}
+
+
 class GeneralSettingsForm(ConfigurationForm):
     _public_names = (
-        "NETBOX_URL", "AE_URL", "schedule_enabled", "interval_minutes", "worker_timeout",
-        "retention_runs", "max_issues_per_run", "issue_message_max_length",
-        "include_assetexplorer", "STORAGE_AUTH_HASH", "SCAN_WORKERS", "OFFLINE_THRESHOLD",
-        "LOG_LEVEL", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED", "POWER_FEED_MAX_UTIL",
-        "POWER_DEFAULT_WATTS", "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED",
+        "NETBOX_URL", "NETBOX_VERIFY_TLS", "AE_URL", "schedule_enabled", "interval_minutes",
+        "worker_timeout", "retention_runs", "CHAT_RETENTION_DAYS", "max_issues_per_run",
+        "issue_message_max_length", "include_assetexplorer", "STORAGE_AUTH_HASH",
+        "SCAN_WORKERS", "OFFLINE_THRESHOLD", "LOG_LEVEL", "SWITCH_STRICT_HOST_KEY",
+        "POWER_SYNC_ENABLED", "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS",
+        "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED",
         "HOST_CABLING_ENABLED", "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED",
     )
     _secret_names = ()
     fieldsets = (
-        ("Connections", ("NETBOX_URL", "AE_URL", "include_assetexplorer")),
+        ("Connections", ("NETBOX_URL", "NETBOX_VERIFY_TLS", "AE_URL", "include_assetexplorer")),
         ("Execution", ("SCAN_WORKERS", "OFFLINE_THRESHOLD", "LOG_LEVEL", "worker_timeout")),
         ("Scheduling and history", ("schedule_enabled", "interval_minutes",
-                                    "retention_runs", "max_issues_per_run", "issue_message_max_length")),
+                                    "retention_runs", "CHAT_RETENTION_DAYS",
+                                    "max_issues_per_run", "issue_message_max_length")),
         ("Inventory and power", ("STORAGE_AUTH_HASH", "SWITCH_STRICT_HOST_KEY", "POWER_SYNC_ENABLED",
                                  "POWER_FEED_MAX_UTIL", "POWER_DEFAULT_WATTS")),
         ("Virtualization and host cabling", (
-            "VCENTERS", "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED", "HOST_CABLING_ENABLED",
+            "VCENTER_DC_SITE_MAP", "VCENTER_SYNC_ENABLED", "HOST_CABLING_ENABLED",
             "HOST_ETHERNET_ENABLED", "HOST_ILO_ENABLED")),
     )
 
     def __init__(self, *args, **kwargs):
         for name in self._public_names:
-            self.base_fields[name] = _public_field(PUBLIC_SPECS[name])
+            field = _public_field(PUBLIC_SPECS[name])
+            if name in FRIENDLY_LABELS:
+                field.label = FRIENDLY_LABELS[name]
+            self.base_fields[name] = field
         super().__init__(*args, **kwargs)
 
 

@@ -1,22 +1,221 @@
 {% extends "base/layout.html" %}
 {% load static %}
-{% block title %}{{ title }}{% endblock %}
-{% block head %}<link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">{% endblock %}
+
+{% block title %}NetBox Sync &mdash; {{ title }}{% endblock %}
+
+{% block head %}
+  <link rel="stylesheet" href="{% static 'netbox_sync_plugin/control-center.css' %}">
+{% endblock %}
+
 {% block content %}
-<main class="control-center" aria-labelledby="catalog-form-title">
-  <h1 id="catalog-form-title">{{ title }}</h1>
-  {% include "netbox_sync_plugin/catalog_navigation.html" %}
-  <p class="control-center-note">Save this object to create a pending configuration revision. Nothing runs automatically.</p>
-  <form method="post" class="control-center-form control-center-object-form">
-    {% csrf_token %}{{ form.non_field_errors }}
-    <div class="control-center-form-grid">{% for field in form %}{% include "netbox_sync_plugin/configuration_field.html" %}{% endfor %}</div>
-    {% if address_formset %}<fieldset class="control-center-fieldset"><legend>IPv4 addresses and ranges</legend>
-      {{ address_formset.management_form }}{{ address_formset.non_form_errors }}
-      <div class="control-center-addresses">{% for row in address_formset %}<div class="control-center-address-row">{{ row.as_div }}</div>{% endfor %}</div>
-      <button type="submit" class="btn btn-secondary" name="add_address" value="1" formnovalidate>+ Add address or range</button>
-    </fieldset>{% endif %}
-    <label class="control-center-confirm"><input type="checkbox" name="confirm" value="yes" required> I confirm this configuration change for future runs.</label>
-    <button type="submit" class="btn btn-primary">Save object</button>
-  </form>
+<main class="nbx-shell control-center" aria-labelledby="object-form-title">
+  {% include "netbox_sync_plugin/control_center_shell.html" %}
+
+  <section class="nbx-card nbx-card--flush">
+    <div class="nbx-card-header">
+      <div>
+        <h2 id="object-form-title">{{ title|capfirst }}</h2>
+        <p class="nbx-card-sub">
+          {% if rotating %}Secret values are write-only; enter replacement secrets below.
+          {% elif resource == "collector profile" %}Switch the Collector family to load family-specific fields, ports, and endpoint rules.
+          {% elif resource == "credential" %}Write-only encrypted storage. Existing secret values are never displayed.
+          {% else %}Changes apply after saving and worker activation.{% endif %}
+        </p>
+      </div>
+      {% if resource == "collector profile" %}
+        <a class="nbx-btn" href="{% url 'plugins:netbox_sync_plugin:collectors' %}">Back to Sources</a>
+      {% elif resource == "credential" or resource == "general API credentials" %}
+        <a class="nbx-btn" href="{% url 'plugins:netbox_sync_plugin:credentials' %}">Back to Credentials</a>
+      {% elif resource == "mapping" %}
+        <a class="nbx-btn" href="{% url 'plugins:netbox_sync_plugin:mappings' %}">Back to Mappings</a>
+      {% endif %}
+    </div>
+
+    <div style="padding: 1.15rem;">
+      {% if form.non_field_errors %}
+        <div class="nbx-alert nbx-alert--error" style="margin-bottom: 1rem;">{{ form.non_field_errors }}</div>
+      {% endif %}
+
+      <form {% if resource == "collector profile" %}id="collector-form" data-editing="{% if form.instance %}1{% else %}0{% endif %}"
+            {% elif resource == "credential" %}id="credential-form"{% endif %}
+            method="post" style="display: grid; gap: 1rem;">
+        {% csrf_token %}
+
+        {% if resource == "collector profile" %}
+          <div class="control-center-form-grid">
+            <div class="nbx-field{% if form.name.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.name.id_for_label }}">{{ form.name.label }}</label>
+              {{ form.name }}
+              {{ form.name.errors }}
+            </div>
+            <div class="nbx-field{% if form.family.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.family.id_for_label }}">{{ form.family.label }}</label>
+              {{ form.family }}
+              {{ form.family.errors }}
+            </div>
+            <div class="nbx-field{% if form.credential.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.credential.id_for_label }}">{{ form.credential.label }}</label>
+              {{ form.credential }}
+              {% if form.credential.help_text %}<small>{{ form.credential.help_text }}</small>{% endif %}
+              {{ form.credential.errors }}
+            </div>
+            <div class="nbx-field{% if form.primary_port.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.primary_port.id_for_label }}">{{ form.primary_port.label }}</label>
+              {{ form.primary_port }}
+              {% if form.primary_port.help_text %}<small>{{ form.primary_port.help_text }}</small>{% endif %}
+              {{ form.primary_port.errors }}
+            </div>
+          </div>
+
+          <!-- Dynamic Family-Specific Fields -->
+          <div class="nbx-card" style="background: var(--nbx-surface-alt); box-shadow: none;">
+            <div style="font-size: 0.78rem; font-weight: 600; color: var(--nbx-muted); margin-bottom: 0.65rem; text-transform: uppercase; letter-spacing: 0.04em;">
+              Family-Specific Options
+            </div>
+            <div class="nbx-form-grid">
+              <div class="nbx-field{% if form.dc_site_map.errors %} nbx-field-error{% endif %}" data-family-field="dc_site_map">
+                <label for="{{ form.dc_site_map.id_for_label }}">{{ form.dc_site_map.label }}</label>
+                {{ form.dc_site_map }}
+                {% if form.dc_site_map.help_text %}<small>{{ form.dc_site_map.help_text }}</small>{% endif %}
+                {{ form.dc_site_map.errors }}
+              </div>
+              <div class="nbx-field" data-family-field="cabling_enabled">
+                <label style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer;">
+                  {{ form.cabling_enabled }} {{ form.cabling_enabled.label }}
+                </label>
+              </div>
+              <div class="nbx-field" data-family-field="ethernet_enabled">
+                <label style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer;">
+                  {{ form.ethernet_enabled }} {{ form.ethernet_enabled.label }}
+                </label>
+              </div>
+              <div class="nbx-field" data-family-field="ilo_enabled">
+                <label style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer;">
+                  {{ form.ilo_enabled }} {{ form.ilo_enabled.label }}
+                </label>
+              </div>
+              <div class="nbx-field" data-family-field="strict_host_key">
+                <label style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer;">
+                  {{ form.strict_host_key }} {{ form.strict_host_key.label }}
+                </label>
+              </div>
+              <div class="nbx-field" data-family-field="auth_hash">
+                <label for="{{ form.auth_hash.id_for_label }}">{{ form.auth_hash.label }}</label>
+                {{ form.auth_hash }}
+              </div>
+              <div class="nbx-field" data-family-field="additional_FORTIGATE_SSH_PORT">
+                {% if form.additional_FORTIGATE_SSH_PORT %}
+                  <label for="{{ form.additional_FORTIGATE_SSH_PORT.id_for_label }}">{{ form.additional_FORTIGATE_SSH_PORT.label }}</label>
+                  {{ form.additional_FORTIGATE_SSH_PORT }}
+                {% else %}
+                  <label for="id_additional_FORTIGATE_SSH_PORT">SSH CLI port</label>
+                  <input id="id_additional_FORTIGATE_SSH_PORT" type="number" name="additional_FORTIGATE_SSH_PORT" min="1" max="65535" value="22">
+                {% endif %}
+                <small>FortiGate SSH port for CLI checks alongside HTTPS API.</small>
+              </div>
+            </div>
+          </div>
+
+          <div class="nbx-field">
+            <label style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer;">
+              {{ form.enabled }} Enable this source during sync
+            </label>
+          </div>
+
+          {% if address_formset %}
+            <fieldset id="address-chip-manager" class="nbx-card" style="background: var(--nbx-surface-alt); box-shadow: none; display: grid; gap: 0.75rem;">
+              <legend id="address-section-title" style="font-size: 0.88rem; font-weight: 600; padding: 0 0.35rem; margin: 0;">Targets</legend>
+              <small id="address-section-help" style="color: var(--nbx-muted);">Add endpoints or paste multiple comma/space-separated targets.</small>
+
+              <div id="address-chip-list" class="nbx-chip-list"></div>
+
+              <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+                <input id="chip-paste-input" type="text" placeholder="192.0.2.0/24 or host.example.com"
+                       class="nbx-mono" style="flex: 1 1 220px; padding: 0.42rem 0.65rem; border-radius: 6px; border: 1px solid var(--nbx-border); background: var(--nbx-surface); color: var(--nbx-text); font-size: 0.82rem;">
+                <button id="chip-paste-add" type="button" class="nbx-btn">Add Target</button>
+              </div>
+
+              {{ address_formset.management_form }}
+              <div id="address-formset-rows" class="nbx-form-grid">
+                {% for row in address_formset %}
+                  <div class="nbx-field{% if row.address.errors %} nbx-field-error{% endif %}" data-address-row>
+                    <label for="{{ row.address.id_for_label }}">{{ row.address.label }}</label>
+                    {{ row.address }}
+                    {{ row.address.errors }}
+                  </div>
+                {% endfor %}
+              </div>
+              <div>
+                <button type="submit" class="nbx-btn nbx-btn--sm" name="add_address" value="1" formnovalidate>+ Add row</button>
+              </div>
+            </fieldset>
+          {% endif %}
+
+        {% elif resource == "credential" %}
+          <div class="nbx-form-grid">
+            <div class="nbx-field{% if form.name.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.name.id_for_label }}">{{ form.name.label }}</label>
+              {{ form.name }}
+              {{ form.name.errors }}
+            </div>
+            <div class="nbx-field{% if form.kind.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.kind.id_for_label }}">{{ form.kind.label }}</label>
+              {{ form.kind }}
+              {{ form.kind.errors }}
+            </div>
+          </div>
+          <div class="nbx-form-grid" data-cred-group="pair">
+            <div class="nbx-field{% if form.username.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.username.id_for_label }}">{{ form.username.label }}</label>
+              {{ form.username }}
+              {% if form.username.help_text %}<small>{{ form.username.help_text }}</small>{% endif %}
+              {{ form.username.errors }}
+            </div>
+            <div class="nbx-field{% if form.password.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.password.id_for_label }}">{{ form.password.label }}</label>
+              {{ form.password }}
+              {% if form.password.help_text %}<small>{{ form.password.help_text }}</small>{% endif %}
+              {{ form.password.errors }}
+            </div>
+          </div>
+          <div class="nbx-form-grid" data-cred-group="single">
+            <div class="nbx-field{% if form.value.errors %} nbx-field-error{% endif %}">
+              <label for="{{ form.value.id_for_label }}">Write-only Token / API Key</label>
+              {{ form.value }}
+              {% if form.password.help_text %}<small>{{ form.password.help_text }}</small>{% endif %}
+              {{ form.value.errors }}
+            </div>
+          </div>
+
+        {% else %}
+          <div class="nbx-form-grid">
+            {% for field in form.visible_fields %}
+              <div class="nbx-field{% if field.errors %} nbx-field-error{% endif %}">
+                <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                {{ field }}
+                {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+                {{ field.errors }}
+              </div>
+            {% endfor %}
+          </div>
+          {% for field in form.hidden_fields %}{{ field }}{% endfor %}
+        {% endif %}
+
+        {% if base_revision %}<input type="hidden" name="base_revision_id" value="{{ base_revision.uuid }}">{% endif %}
+        <input type="hidden" name="confirm" value="yes">
+        <div class="control-center-actions">
+          <button type="submit" class="nbx-btn nbx-btn--primary">Save {{ resource }}</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  {% if family_schemas %}
+    {{ family_schemas|json_script:"family-schemas-data" }}
+  {% endif %}
 </main>
+{% endblock %}
+
+{% block javascript %}
+  <script src="{% static 'netbox_sync_plugin/control-center.js' %}" defer></script>
 {% endblock %}

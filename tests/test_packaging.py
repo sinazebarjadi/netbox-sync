@@ -60,6 +60,8 @@ def test_artifacts_include_all_runtime_packages_and_plugin_data(artifacts):
     assert required <= wheel
     assert required <= sdist
     for names in (wheel, sdist):
+        assert not any(name.startswith("netbox_sync_plugin-") and ".dist-info/" not in name
+                       for name in names)
         assert not any(
             name.startswith(("tests/", ".superpowers/", "netbox-mcp/"))
             or "/__pycache__/" in name

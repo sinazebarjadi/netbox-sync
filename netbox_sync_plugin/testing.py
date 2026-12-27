@@ -60,9 +60,11 @@ ConnectionProbe.registry = {
                     "/cgi-bin/magicBox.cgi?action=getSystemInfo"),
     "unv": _probe("unv", "UNV", "unv", "UnvSession", "get", "/LAPI/V1.0/System/DeviceInfo"),
     "fortiweb": _probe("fortiweb", "FORTIWEB", "fortiweb", "FortiWebSession", "get",
-                       "/api/v2.0/system/status"),
+                       "/api/v2.0/system/status.systemstatus"),
     "fmc": _probe("fmc", "FMC", "ftd", "FMCSession", "get", ""),
     "unifi": _probe("unifi", "UNIFI", "unifi", "UniFiSession", "get", "/api/self/sites"),
+    "mikrotik": _probe("mikrotik", "MIKROTIK", "mikrotik", "MikroTikSession", "run",
+                       "/system/resource/print"),
 }
 
 
@@ -138,16 +140,37 @@ def get_session_class(module_name, class_name):
     return getattr(import_module(f"netbox_sync.collectors.{module_name}"), class_name)
 
 
-def _api_check(target, environ, timeout):
+def _api_check(target, environ, timeout, selected_address=""):
     if target == "vcenter":
-        entries = [part.strip() for part in str(environ.get("VCENTERS") or "").split(",") if "=" in part]
+        import json as _json
+        port = 443
         user = environ.get("VCENTER_USER")
         password = environ.get("VCENTER_PASS")
-        if not entries or not user or not password:
-            raise UnsupportedCheck
-        _, host = entries[0].split("=", 1)
-        host = host.strip()
+        host = ""
+        raw_vc = environ.get("NETBOX_SYNC_VCENTERS_JSON")
+        if raw_vc:
+            try:
+                vc_list = _json.loads(raw_vc)
+                match = next(
+                    (item for item in vc_list if str(item.get("host", "")).lower() == str(selected_address or "").lower()),
+                    vc_list[0] if vc_list else None,
+                )
+                if match:
+                    host = str(match.get("host") or "").strip()
+                    port = int(match.get("port") or 443)
+                    user = match.get("username") or user
+                    password = match.get("password") or password
+            except Exception:
+                pass
         if not host:
+            entries = [part.strip() for part in str(environ.get("VCENTERS") or "").split(",") if "=" in part]
+            if selected_address:
+                matched = next((part for part in entries if part.split("=", 1)[1].strip().lower() == selected_address.lower()), "")
+                host = matched.split("=", 1)[1].strip() if matched else selected_address.strip()
+            elif entries:
+                _, host = entries[0].split("=", 1)
+                host = host.strip()
+        if not host or not user or not password:
             raise UnsupportedCheck
         import ssl
         from pyVim.connect import Disconnect, SmartConnect
@@ -155,7 +178,7 @@ def _api_check(target, environ, timeout):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         conn_timeout = int(max(1, round(timeout[0] if isinstance(timeout, tuple) else timeout)))
-        si = SmartConnect(host=host, user=user, pwd=password, sslContext=ctx, port=443,
+        si = SmartConnect(host=host, user=user, pwd=password, sslContext=ctx, port=port,
                           connectionPoolTimeout=conn_timeout)
         Disconnect(si)
         return
@@ -180,6 +203,23 @@ def _api_check(target, environ, timeout):
 def _session_check(probe, address, environ, timeout):
     credentials = (environ[probe.username_name], environ[probe.password_name])
     port = int(environ.get(probe.port_name) or 443)
+    raw_profiles = environ.get("NETBOX_SYNC_COLLECTOR_PROFILES_JSON")
+    if raw_profiles:
+        import json as _json
+        try:
+            target_ip = ip_address(address)
+            for item in _json.loads(raw_profiles):
+                if any(target_ip in ip_network(cidr, strict=False) for cidr in (item.get("addresses") or [])):
+                    if item.get("username") and item.get("password") and (
+                        getattr(probe, "range_name", "") == f"{item.get('family', '').upper()}_RANGES"
+                        or (item.get("family") == "redfish" and probe.range_name == "BMC_RANGES")
+                        or (item.get("family") == "san_switch" and probe.range_name == "SAN_RANGES")
+                    ):
+                        credentials = (item["username"], item["password"])
+                        port = int(item.get("primary_port") or port)
+                        break
+        except Exception:
+            pass
     options = {"credentials": credentials, "timeout": timeout}
     if probe.module_name == "redfish":
         session = get_session_class(probe.module_name, probe.class_name)(
@@ -217,8 +257,9 @@ def run_connection_check(target: str, addresses: Sequence[str], environ: Mapping
     timeout = (bounded_timeout, bounded_timeout)
     try:
         if not probe.range_name:
-            _api_check(target, environ, timeout)
-            return TestOutcome("succeeded", "Connection check succeeded.")
+            selected = str(addresses[0]).strip() if addresses else ""
+            _api_check(target, environ, timeout, selected_address=selected)
+            return TestOutcome("succeeded", "Connection check succeeded.", selected)
         address = _selected_address(probe, addresses, environ)
         _session_check(probe, address, environ, bounded_timeout)
         return TestOutcome("succeeded", "Connection check succeeded.", address)

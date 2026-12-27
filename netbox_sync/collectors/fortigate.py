@@ -8,10 +8,10 @@ from netmiko import ConnectHandler
 
 from netbox_sync import netbox
 from netbox_sync.config import (FORTIGATE_USER, FORTIGATE_PASS, FORTIGATE_PORT,
-                                FORTIGATE_SSH_PORT, log)
+                                FORTIGATE_SSH_PORT, resolve_collector_profile, log)
 from netbox_sync.models import FORTIGATE_MODEL_MAP
 from netbox_sync.utils import (normalize_model, _invalid_serial,
-                                _make_add_item, is_port_open)
+                                _make_add_item, is_port_open, mount_mss_adapter)
 from netbox_sync.report import classify_error, record_probe_failure
 
 class FortiGateAuthError(RuntimeError):
@@ -25,11 +25,15 @@ class FortiGateSession:
     alternative to api-user tokens). Re-logs in on 401 (expired session)."""
 
     def __init__(self, ip, port, timeout=30, credentials=None):
-        self.base = f"https://{ip}:{port}"
+        creds, resolved_port, _, _ = resolve_collector_profile(
+            "fortigate", ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
+        effective_port = resolved_port if port in (None, FORTIGATE_PORT) else port
+        self.base = f"https://{ip}:{effective_port}"
         self.s = requests.Session()
         self.s.verify = False
+        mount_mss_adapter(self.s)
         self.timeout = timeout
-        self.username, self.password = credentials or (FORTIGATE_USER, FORTIGATE_PASS)
+        self.username, self.password = credentials or creds
         try:
             self._login()
         except Exception:
@@ -56,6 +60,14 @@ class FortiGateSession:
                     "FortiGate auth rejected — check FORTIGATE_USER/FORTIGATE_PASS")
         r.raise_for_status()
         return r.json()
+
+    def get_text(self, path):
+        r = self.s.get(f"{self.base}{path}", timeout=self.timeout)
+        if r.status_code == 401:
+            self._login()
+            r = self.s.get(f"{self.base}{path}", timeout=self.timeout)
+        r.raise_for_status()
+        return r.text
 
     def close(self):
         self.s.close()
@@ -98,6 +110,8 @@ def _fg_interfaces(monitor_data, cmdb_data):
             "name": name,
             "link": bool(m.get("link")),
             "speed_mbps": _fg_speed(m),
+            "mac": (m.get("mac") or m.get("macaddr") or m.get("hwaddr")
+                    or c.get("macaddr") or "").strip(),
             "type": c.get("type") or "",
             "ip": c.get("ip") or "",
             "vlanid": c.get("vlanid"),
@@ -181,6 +195,138 @@ def _fg_firewall_ippools(data):
             for p in (data.get("results") or [])]
 
 
+def _pick_fg_proposal(proposal_str):
+    """Pick first NetBox-supported (enc, auth) tuple from a FortiGate proposal string."""
+    from netbox_sync.vpn_sync import parse_proposal_token
+    for tok in re.split(r"[\s,;]+", str(proposal_str or "").strip()):
+        if not tok:
+            continue
+        enc, auth = parse_proposal_token(tok)
+        if enc and (auth or enc.endswith("-gcm")):
+            return enc, auth
+    return None, None
+
+
+def _fg_ipsec_tunnels(phase1_data, phase2_data, monitor_data, *, ports=None, cmdb_iface_data=None):
+    """Normalize FortiOS IPsec phase1/phase2/monitor results into vpn_sync tunnel dicts."""
+    from netbox_sync.vpn_sync import norm_dh
+
+    p2_by_p1 = {}
+    for p2 in ((phase2_data or {}).get("results") or []):
+        if isinstance(p2, dict) and p2.get("phase1name"):
+            p2_by_p1.setdefault(p2["phase1name"], []).append(p2)
+
+    mon_by_name = {}
+    for m in ((monitor_data or {}).get("results") or []):
+        if isinstance(m, dict) and m.get("name"):
+            mon_by_name[m["name"]] = m
+
+    iface_status = {}
+    for c in ((cmdb_iface_data or {}).get("results") or []):
+        if isinstance(c, dict) and c.get("name"):
+            iface_status[c["name"]] = str(c.get("status") or "").strip().lower()
+
+    port_ips = {}
+    for p in (ports or ()):
+        ip_raw = str(p.get("ip") or "").split(" ", 1)[0].strip()
+        if ip_raw and ip_raw != "0.0.0.0" and p.get("name"):
+            port_ips[p["name"]] = ip_raw
+
+    tunnels = []
+    for p1 in ((phase1_data or {}).get("results") or []):
+        if not isinstance(p1, dict):
+            continue
+        name = (p1.get("name") or "").strip()
+        if not name:
+            continue
+        p1_type = str(p1.get("type") or "static").strip().lower()
+        remote_gw = str(p1.get("remote-gw") or "").strip()
+        remote_fqdn = str(p1.get("remotegw-fqdn") or "").strip()
+        if p1_type == "dynamic" and (not remote_gw or remote_gw == "0.0.0.0") and not remote_fqdn:
+            continue
+
+        local_iface = (p1.get("interface") or "").strip()
+        local_gw = str(p1.get("local-gw") or "").strip()
+        if not local_gw or local_gw == "0.0.0.0":
+            local_gw = port_ips.get(local_iface, "")
+
+        ike_enc, ike_auth = _pick_fg_proposal(p1.get("proposal"))
+        ike_dh = norm_dh(p1.get("dhgrp"))
+        ike_ver = 2 if str(p1.get("ike-version") or "1").strip() == "2" else 1
+        ike_mode = str(p1.get("mode") or "main").strip().lower()
+        auth_raw = str(p1.get("authmethod") or p1.get("peertype") or "").lower()
+        auth_method = "certificates" if "signature" in auth_raw else "preshared-keys"
+
+        ike = None
+        if ike_enc and ike_dh:
+            ike = {
+                "version": ike_ver,
+                "mode": ike_mode,
+                "auth_method": auth_method,
+                "encryption": ike_enc,
+                "authentication": ike_auth,
+                "dh_group": ike_dh,
+                "lifetime": p1.get("keylife"),
+            }
+
+        p2_list = p2_by_p1.get(name, [])
+        ipsec = None
+        selectors = []
+        for p2 in p2_list:
+            src_sub = str(p2.get("src-subnet") or "").strip()
+            dst_sub = str(p2.get("dst-subnet") or "").strip()
+            if src_sub or dst_sub:
+                selectors.append(f"{src_sub or 'any'} -> {dst_sub or 'any'}")
+            if ipsec is None:
+                p2_enc, p2_auth = _pick_fg_proposal(p2.get("proposal"))
+                if p2_enc:
+                    pfs_enabled = str(p2.get("pfs") or "enable").strip().lower() != "disable"
+                    ipsec = {
+                        "mode": "esp",
+                        "encryption": p2_enc,
+                        "authentication": p2_auth,
+                        "pfs_group": norm_dh(p2.get("dhgrp")) if pfs_enabled else None,
+                        "lifetime_seconds": p2.get("keylifeseconds"),
+                    }
+
+        mon = mon_by_name.get(name) or {}
+        proxies = mon.get("proxyid") or []
+        sa_up = any(str(pr.get("status") or "").lower() == "up" for pr in proxies if isinstance(pr, dict))
+        sa_state = "up" if sa_up else ("down" if mon or proxies else "idle")
+        admin_down = iface_status.get(name) == "down"
+
+        terms = [{
+            "is_local": True,
+            "interface": local_iface,
+            "virtual_interface": name,
+            "enabled": not admin_down,
+            "outside_ip": local_gw,
+            "role": "peer",
+        }]
+        if remote_gw and remote_gw != "0.0.0.0":
+            terms.append({"outside_ip": remote_gw, "role": "peer"})
+
+        peer_label = remote_gw or remote_fqdn or p1_type
+        comment_lines = [f"SA state: {sa_state}"]
+        if p1.get("comments"):
+            comment_lines.append(f"Comments: {p1['comments']}")
+        if selectors:
+            comment_lines.append("Phase2 selectors: " + "; ".join(selectors[:10]))
+
+        tunnels.append({
+            "name": name,
+            "group": "FortiGate IPsec",
+            "encapsulation": "ipsec-tunnel",
+            "status": "disabled" if admin_down else "active",
+            "description": f"peer={peer_label} iface={local_iface or '-'} sa={sa_state}",
+            "comments": "\n".join(comment_lines),
+            "ike": ike,
+            "ipsec": ipsec,
+            "terminations": terms,
+        })
+    return tunnels
+
+
 def _fg_ha(stats_data, checksums_data, ha_cfg_data):
     """Build the HA picture from /monitor/system/ha-statistics (units),
     /monitor/system/ha-checksums (roles) and /cmdb/system/ha (group/mode)."""
@@ -203,11 +349,82 @@ def _fg_ha(stats_data, checksums_data, ha_cfg_data):
     return {
         "clustered": len(units) > 1,
         "group_name": cfg.get("group-name") or "",
+        "group_id": cfg.get("group-id"),
         "mode": cfg.get("mode") or "",
         "primary_serial": primary_serial,
         "primary_hostname": primary_hostname or (units[0]["hostname"] if units else None),
         "units": units,
     }
+
+
+def _fg_fhrp_groups(ha, cmdb_iface_data, ports, mgmt_ip, *, hostname=None):
+    """Build FHRPGroup payloads for FortiGate FGCP HA clusters and interface VRRP."""
+    groups = []
+    if ha and ha.get("clustered") and len(ha.get("units") or []) >= 2:
+        carrier = None
+        for p in (ports or ()):
+            if (p.get("ip") or "").split(" ", 1)[0] == mgmt_ip:
+                carrier = p.get("name")
+                break
+        cluster_label = (ha.get("group_name") or ha.get("primary_hostname") or hostname or mgmt_ip or "").strip()
+        try:
+            gid = max(0, min(65535, int(ha.get("group_id") or 0)))
+        except (TypeError, ValueError):
+            gid = 0
+        assignments = []
+        for idx, u in enumerate(ha["units"]):
+            is_pri = bool(u.get("is_primary"))
+            assignments.append({
+                "device_name": u.get("hostname"),
+                "serial": u.get("serial"),
+                "interface": carrier if is_pri else "mgmt",
+                "priority": 200 if is_pri else max(10, 100 - idx * 10),
+            })
+        groups.append({
+            "name": f"HA: {cluster_label}",
+            "protocol": "other",
+            "group_id": gid,
+            "description": f"FortiGate FGCP HA ({ha.get('mode') or 'a-p'}) VIP {mgmt_ip}",
+            "vips": [mgmt_ip] if mgmt_ip else [],
+            "assignments": assignments,
+            "prune_missing": True,
+        })
+
+    for c in ((cmdb_iface_data or {}).get("results") or []):
+        if not isinstance(c, dict):
+            continue
+        iface_name = (c.get("name") or "").strip()
+        if not iface_name:
+            continue
+        for vr in (c.get("vrrp") or []):
+            if not isinstance(vr, dict):
+                continue
+            if str(vr.get("status") or "enable").strip().lower() == "disable":
+                continue
+            vrip = str(vr.get("vrip") or "").split("/", 1)[0].strip()
+            if not vrip or vrip == "0.0.0.0":
+                continue
+            try:
+                vrid = int(vr.get("vrid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not (1 <= vrid <= 255):
+                continue
+            ver = "vrrp3" if str(vr.get("version") or "2").strip() == "3" else "vrrp2"
+            prio = vr.get("priority")
+            groups.append({
+                "name": f"VRRP grp-{vrid} ({vrip})",
+                "protocol": ver,
+                "group_id": vrid,
+                "description": f"FortiGate VRRP {vrip} on {iface_name}",
+                "vips": [vrip],
+                "assignments": [{
+                    "device_name": hostname or (ha or {}).get("primary_hostname"),
+                    "interface": iface_name,
+                    "priority": prio if prio is not None else 100,
+                }],
+            })
+    return groups
 
 # ── SSH extras (LLDP + transceivers) ─────────────────────────────────────────
 
@@ -236,9 +453,11 @@ class FortiGateSSHSession:
         self.conn = None
 
     def login(self):
+        creds, _, ssh_port, _ = resolve_collector_profile(
+            "fortigate", self.ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
         self.conn = ConnectHandler(
-            device_type="fortinet", host=self.ip, port=FORTIGATE_SSH_PORT,
-            username=FORTIGATE_USER, password=FORTIGATE_PASS,
+            device_type="fortinet", host=self.ip, port=ssh_port or FORTIGATE_SSH_PORT,
+            username=creds[0], password=creds[1],
             conn_timeout=self.timeout, auth_timeout=self.timeout,
             banner_timeout=self.timeout)
 
@@ -300,8 +519,9 @@ def _parse_transceivers(text):
 # ── probe + collect ──────────────────────────────────────────────────────────
 
 def probe_fortigate(ip, retries=2, retry_delay=3):
-    port = FORTIGATE_PORT
-    if not (FORTIGATE_USER and FORTIGATE_PASS):
+    creds, port, _, _ = resolve_collector_profile(
+        "fortigate", ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
+    if not (creds[0] and creds[1]):
         log("DEBUG", f"  no FortiGate basic-auth creds configured — skipping {ip}")
         return None
     for attempt in range(1, retries + 1):
@@ -337,10 +557,11 @@ def probe_fortigate(ip, retries=2, retry_delay=3):
     return None
 
 def fortigate_collect(ip):
-    if not (FORTIGATE_USER and FORTIGATE_PASS):
+    creds, port, _, _ = resolve_collector_profile(
+        "fortigate", ip, (FORTIGATE_USER, FORTIGATE_PASS), FORTIGATE_PORT, FORTIGATE_SSH_PORT)
+    if not (creds[0] and creds[1]):
         raise RuntimeError(f"no FortiGate basic-auth creds configured")
-    port = FORTIGATE_PORT
-    fg = FortiGateSession(ip, port)
+    fg = FortiGateSession(ip, port, credentials=creds)
     status = _fg_status(fg.get("/api/v2/monitor/system/status"))
     mon = fg.get("/api/v2/monitor/system/interface")
     cmdb = fg.get("/api/v2/cmdb/system/interface?vdom=root")
@@ -370,6 +591,24 @@ def fortigate_collect(ip):
             log("WARN", f"  firewall {key} collection failed: {exc}")
     log("INFO", f"  firewall: {len(firewall['vips'])} vips, "
                 f"{len(firewall['ippools'])} pools")
+
+    tunnels = []
+    try:
+        p1 = fg.get("/api/v2/cmdb/vpn.ipsec/phase1-interface?vdom=root")
+        p2 = fg.get("/api/v2/cmdb/vpn.ipsec/phase2-interface?vdom=root")
+        mon = fg.get("/api/v2/monitor/vpn/ipsec?vdom=root")
+        tunnels = _fg_ipsec_tunnels(p1, p2, mon, ports=ports, cmdb_iface_data=cmdb)
+        log("INFO", f"  vpn tunnels: {len(tunnels)} site-to-site IPsec tunnels")
+    except Exception as exc:
+        log("WARN", f"  vpn tunnel collection failed: {exc}")
+
+    config_text = None
+    try:
+        raw_cfg = fg.get_text("/api/v2/monitor/system/config/backup?scope=global")
+        if raw_cfg and ("#config-version=" in raw_cfg[:200] or "config system " in raw_cfg):
+            config_text = raw_cfg
+    except Exception as exc:
+        log("DEBUG", f"  fortigate config backup skipped (using API state hash): {exc}")
 
     neighbors = []
     inventory = {}
@@ -406,9 +645,19 @@ def fortigate_collect(ip):
         "hostname": (status.get("hostname") or "").strip(),
         "port_count": len(ports),
     }
+    fhrp_groups = _fg_fhrp_groups(
+        ha, cmdb, ports, ip, hostname=summary["hostname"] or (ha or {}).get("primary_hostname"))
+    config_payload = config_text if config_text is not None else {
+        "prefix_inventory_complete": bool(cmdb.get("results") and mon.get("results"))
+            and all(not response.get("limit_reached") and response.get("status", "success") == "success"
+                    for response in (cmdb, mon)),
+        "ports": ports, "vlans": vlans, "firewall": firewall,
+        "tunnels": tunnels, "fhrp": fhrp_groups,
+    }
     return {"summary": summary, "ports": ports, "vlans": vlans,
             "neighbors": neighbors, "inventory": inventory, "ha": ha,
-            "firewall": firewall}
+            "firewall": firewall, "tunnels": tunnels,
+            "fhrp_groups": fhrp_groups, "config_payload": config_payload}
 
 def _fortigate_iface_mac(ip, iface_name):
     """Fetch ONE interface's MAC via fnsysctl ifconfig "<name>".
@@ -451,9 +700,56 @@ def resolve_fortigate_vlans(site_vlan_index, vlans, get_mac, mac_lookup):
                 missing.append(v)
     return vid_map, missing
 
+
+def resolve_fortigate_port_vlans(site_vlan_index, vlans, get_mac, mac_lookup,
+                                 *, preferred_group_ids=None,
+                                 secondary_group_ids=None):
+    """Resolve each FortiGate VLAN subinterface by interface name so subinterfaces
+    reusing the same 802.1Q VID on different physical parent trunks never collapse
+    into one NetBox VLAN.
+
+    `preferred_group_ids` restricts multi-group matches to active switch groups at
+    the site when present; if no active switch group carries that VID,
+    `secondary_group_ids` prefers offline switch groups over WLC/stale fallback
+    groups. `get_mac` accepts the subinterface name (e.g. 'FingerPrint').
+    """
+    from collections import Counter
+    vid_counts = Counter(v["vid"] for v in vlans)
+    iface_vid_map = {}
+    missing = []
+    for v in vlans:
+        vid = v["vid"]
+        iface_name = v.get("name") or f"VLAN{vid:04d}"
+        matches = list(site_vlan_index.get(vid, []))
+        if preferred_group_ids:
+            pref = [m for m in matches if m[0] in preferred_group_ids]
+            if pref:
+                matches = pref
+            elif secondary_group_ids:
+                sec = [m for m in matches if m[0] in secondary_group_ids]
+                if sec:
+                    matches = sec
+        elif secondary_group_ids:
+            sec = [m for m in matches if m[0] in secondary_group_ids]
+            if sec:
+                matches = sec
+        if vid_counts[vid] == 1 and len(matches) == 1:
+            iface_vid_map[iface_name] = matches[0][1]
+        elif not matches:
+            missing.append(v)
+        else:
+            mac = get_mac(iface_name) if get_mac else None
+            gid = mac_lookup(vid, mac) if mac else None
+            if gid and any(g == gid for g, _ in matches):
+                iface_vid_map[iface_name] = next(vlan_id for g, vlan_id in matches if g == gid)
+            else:
+                missing.append(v)
+    return iface_vid_map, missing
+
+
 # ── interfaces ───────────────────────────────────────────────────────────────
 
-def sync_fortigate_interfaces(dev_id, ports, vid_map):
+def sync_fortigate_interfaces(dev_id, ports, vid_map, *, port_vid_map=None):
     """Two-pass bulk sync: LAG interfaces first (children must exist before
     they are referenced), then physical ports (with `lag` links) and VLAN
     subinterfaces (with `parent` links)."""
@@ -512,9 +808,10 @@ def sync_fortigate_interfaces(dev_id, ports, vid_map):
             parent_id = name_to_id.get(p.get("parent") or "")
             if parent_id:
                 payload["parent"] = parent_id
-            if p["vlanid"] in vid_map:
+            resolved_vid = (port_vid_map or {}).get(name) or vid_map.get(p["vlanid"])
+            if resolved_vid:
                 payload["mode"] = "tagged"
-                payload["untagged_vlan"] = vid_map[p["vlanid"]]
+                payload["untagged_vlan"] = resolved_vid
         else:
             payload = {"device": dev_id, "name": name,
                        "type": _fg_interface_type(p.get("speed_mbps")),
@@ -534,12 +831,26 @@ def sync_fortigate_interfaces(dev_id, ports, vid_map):
         api.dcim.interfaces.update(updates)
     if creates:
         try:
-            api.dcim.interfaces.create(creates)
+            recs = api.dcim.interfaces.create(creates)
+            if hasattr(recs, "id"):
+                recs = [recs]
+            for r in (recs or ()):
+                name_to_id[str(r.name)] = r.id
+                existing[str(r.name)] = r
         except Exception as e:
             log("WARN", f"  Could not create interfaces: {e}")
+    for p in ports:
+        if p.get("mac") and name_to_id.get(p["name"]):
+            try:
+                netbox.ensure_interface_mac(
+                    "dcim.interface", name_to_id[p["name"]], p["mac"],
+                    description=f"netbox-sync: FortiGate {p['name']}",
+                    iface_obj=existing.get(p["name"]), api=api)
+            except Exception as exc:
+                log("DEBUG", f"  FortiGate MAC sync skipped for {p['name']}: {exc}")
     for name, iface in existing.items():
         if name not in seen:
-            if getattr(iface, "mgmt_only", False):
-                continue   # never delete management interfaces
+            if getattr(iface, "mgmt_only", False) or str(getattr(iface, "description", "") or "").startswith("netbox-sync: vpn"):
+                continue   # never delete management or VPN virtual interfaces
             try: iface.delete()
             except Exception: pass

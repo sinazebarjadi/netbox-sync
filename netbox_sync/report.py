@@ -184,6 +184,7 @@ class RunReporter:
                                     "status": value["status"],
                                     "counters": dict(value["counters"])}
                               for key, value in self._families.items()},
+                "processing_failures": sum(self._processing_attempts.values()),
                 "failures": list(self._failures),
                 "issues": issues[: self.max_issues],
             }

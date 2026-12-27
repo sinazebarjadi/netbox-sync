@@ -17,7 +17,10 @@ from netbox_sync.config import log
 from netbox_sync.netbox import (get_netbox, get_or_create_device_type,
                                 get_or_create_manufacturer, get_or_create_role,
                                 get_or_create_site, ensure_custom_fields,
-                                get_or_create_inventory_role)
+                                get_or_create_inventory_role,
+                                get_or_create_platform, infer_device_platform,
+                                get_or_create_tenant, get_or_create_location,
+                                ensure_device_contact, reset_tenancy_caches)
 from netbox_sync.utils import _invalid_serial
 
 _SERIAL_SUFFIX_LEN = 9   # Hikvision hardware serial = trailing 9 chars of the
@@ -32,6 +35,25 @@ _VENTURE_VALUE = "Central"
 
 
 
+def _ae_platform_id(api, role, manufacturer, model, custom_fields=None):
+    """Resolve/create a NetBox Platform when the endpoint is available."""
+    if getattr(getattr(api, "dcim", None), "platforms", None) is None:
+        return None
+    pname = infer_device_platform(
+        role=role,
+        manufacturer=manufacturer,
+        model=model,
+        custom_fields=custom_fields,
+    )
+    if not pname:
+        return None
+    mfr_name = str(manufacturer or "").strip()
+    mfr_id = None
+    if mfr_name and mfr_name not in ("-", "Unknown"):
+        mfr_id = get_or_create_manufacturer(mfr_name)
+    return get_or_create_platform(pname, manufacturer_id=mfr_id)
+
+
 def _serial_suffix(s):
     """Trailing 9 alphanumeric chars, upper-cased — the physical hardware
     serial printed on the device / stored in ManageEngine."""
@@ -43,10 +65,13 @@ def sync_assetexplorer():
     log("INFO", "=" * 60)
     log("INFO", "AssetExplorer sync started (asset-tag sync + missing devices)")
     log("INFO", "=" * 60)
+    reset_tenancy_caches()
 
+    failures = updated = backfilled = 0
     try:
         ensure_custom_fields()
     except Exception as e:
+        failures += 1
         log("ERROR", f"  custom-field bootstrap failed: {e}")
 
     api = get_netbox()
@@ -75,7 +100,8 @@ def sync_assetexplorer():
             or cf.get("nvr_ip") or cf.get("cam_ip")
         )
 
-    for d in api.dcim.devices.filter():
+    all_devices = list(api.dcim.devices.filter())
+    for d in all_devices:
         s = (d.serial or "").strip().lower()
         if s:
             # Prefer the automation-owned record over an ME-created bare
@@ -148,7 +174,7 @@ def sync_assetexplorer():
             names = ", ".join(f"{r['name']!r}(id={r['ae_id']})" for r in recs)
             log("WARN", f"  duplicate asset tag in ME: {t} -> {names}")
 
-    created = tags_synced = matched_skipped = name_matched = failures = 0
+    created = tags_synced = matched_skipped = name_matched = 0
     suffix_matched = skipped_bad_serial = skipped_me_dup = 0
     inv_items_created = inv_items_updated = inv_items_skipped = 0
     failure_lines = []
@@ -351,6 +377,67 @@ def sync_assetexplorer():
                 update_payload["custom_fields"] = cf
                 changed = True
 
+            # Native Tenant (from Department) + Location (from ae_location) if empty
+            ae_loc = (rec.get("location") or "").strip()
+            nb_loc_cf = str((cur.custom_fields or {}).get("ae_location") or "").strip()
+            eff_dept = ae_dept or nb_dept
+            eff_venture = ae_venture or nb_venture or None
+            if not getattr(cur, "tenant", None) and eff_dept:
+                try:
+                    tid = get_or_create_tenant(eff_dept, group_name=eff_venture, api=api)
+                    if tid:
+                        update_payload["tenant"] = tid
+                        changed = True
+                except Exception as e:
+                    failures += 1
+                    log("WARN", f"  tenant lookup failed for {cur.name}: {e}")
+
+            eff_loc = ae_loc or nb_loc_cf
+            cur_site_id = getattr(getattr(cur, "site", None), "id", None) or (
+                getattr(cur, "site", None) if isinstance(getattr(cur, "site", None), int) else None
+            )
+            if not getattr(cur, "location", None) and eff_loc and cur_site_id:
+                try:
+                    cur_tid = update_payload.get("tenant") or (
+                        getattr(getattr(cur, "tenant", None), "id", None)
+                        or (getattr(cur, "tenant", None) if isinstance(getattr(cur, "tenant", None), int) else None)
+                    )
+                    lid = get_or_create_location(cur_site_id, eff_loc, tenant_id=cur_tid, api=api)
+                    if lid:
+                        update_payload["location"] = lid
+                        changed = True
+                except Exception as e:
+                    failures += 1
+                    log("WARN", f"  location lookup failed for {cur.name}: {e}")
+
+            if rec.get("user"):
+                try:
+                    ensure_device_contact(
+                        cur.id, rec["user"],
+                        email=rec.get("user_email"),
+                        phone=rec.get("user_phone"),
+                        api=api,
+                    )
+                except Exception as e:
+                    failures += 1
+                    log("WARN", f"  contact sync failed for {cur.name}: {e}")
+
+            if not getattr(cur, "platform", None):
+                try:
+                    cur_role = getattr(getattr(cur, "role", None), "name", None) or rec.get("role")
+                    cur_dt = getattr(cur, "device_type", None)
+                    cur_mfr = getattr(getattr(cur_dt, "manufacturer", None), "name", None) or rec.get("manufacturer")
+                    cur_mod = getattr(cur_dt, "model", None) or rec.get("part_number") or rec.get("model")
+                    pid = _ae_platform_id(
+                        api, cur_role, cur_mfr, cur_mod,
+                        custom_fields=getattr(cur, "custom_fields", None),
+                    )
+                    if pid:
+                        update_payload["platform"] = pid
+                        changed = True
+                except Exception as e:
+                    log("WARN", f"  platform sync failed for {cur.name}: {e}")
+
             # Serial fallback: fill NetBox serial from ME ONLY when empty.
             # The discovery automation (Redfish/iLO) is the primary source —
             # if it later provides a serial, it will overwrite this value
@@ -364,6 +451,7 @@ def sync_assetexplorer():
             if changed:
                 try:
                     api.dcim.devices.update([update_payload])
+                    updated += 1
                     if "asset_tag" in update_payload:
                         tags_synced += 1
                         log("INFO", f"  asset-tag populated: {rec.get('serial')} "
@@ -426,6 +514,71 @@ def sync_assetexplorer():
             failure_lines.append(f"{serial}: create failed: {e}")
             log("ERROR", f"  AE create failed for {serial} ({rec['name']}): {e}")
 
+    # Backfill native Tenant/Location/Platform on existing devices when empty.
+    has_tenancy = getattr(getattr(api, "tenancy", None), "tenants", None) is not None
+    has_locations = getattr(getattr(api, "dcim", None), "locations", None) is not None
+    has_platforms = getattr(getattr(api, "dcim", None), "platforms", None) is not None
+    if has_tenancy or has_locations or has_platforms:
+        batch = []
+        for d in all_devices:
+            cf = getattr(d, "custom_fields", None) or {}
+            upd = {"id": d.id}
+            need = False
+            dept = str(cf.get("ae_department") or "").strip()
+            venture = str(cf.get("venture") or "").strip() or None
+            if has_tenancy and not getattr(d, "tenant", None) and dept:
+                try:
+                    tid = get_or_create_tenant(dept, group_name=venture, api=api)
+                    if tid:
+                        upd["tenant"] = tid
+                        need = True
+                except Exception:
+                    failures += 1
+            loc_name = str(cf.get("ae_location") or "").strip()
+            site_id = getattr(getattr(d, "site", None), "id", None) or (
+                getattr(d, "site", None) if isinstance(getattr(d, "site", None), int) else None
+            )
+            if has_locations and not getattr(d, "location", None) and loc_name and site_id:
+                try:
+                    tid = upd.get("tenant") or getattr(getattr(d, "tenant", None), "id", None) or (
+                        getattr(d, "tenant", None) if isinstance(getattr(d, "tenant", None), int) else None
+                    )
+                    lid = get_or_create_location(site_id, loc_name, tenant_id=tid, api=api)
+                    if lid:
+                        upd["location"] = lid
+                        need = True
+                except Exception:
+                    failures += 1
+            if has_platforms and not getattr(d, "platform", None):
+                try:
+                    d_role = getattr(getattr(d, "role", None), "name", None)
+                    d_dt = getattr(d, "device_type", None)
+                    d_mfr = getattr(getattr(d_dt, "manufacturer", None), "name", None)
+                    d_mod = getattr(d_dt, "model", None)
+                    pid = _ae_platform_id(api, d_role, d_mfr, d_mod, custom_fields=cf)
+                    if pid:
+                        upd["platform"] = pid
+                        need = True
+                except Exception:
+                    failures += 1
+            if need:
+                batch.append(upd)
+        for i in range(0, len(batch), 50):
+            chunk = batch[i:i + 50]
+            try:
+                api.dcim.devices.update(chunk)
+                backfilled += len(chunk)
+            except Exception:
+                for item in chunk:
+                    try:
+                        api.dcim.devices.update([item])
+                        backfilled += 1
+                    except Exception as exc:
+                        failures += 1
+                        log("DEBUG", f"  backfill tenant/location failed for device {item['id']}: {exc}")
+        if backfilled:
+            log("INFO", f"  backfilled native Tenant/Location on {backfilled} existing device(s)")
+
     log("INFO", "=" * 60)
     log("INFO", "AE SYNC SUMMARY")
     log("INFO", f"  ME assets processed:            {stats['fetched']}")
@@ -445,6 +598,10 @@ def sync_assetexplorer():
     for line in failure_lines:
         log("WARN", f"    failed: {line}")
     log("INFO", "AssetExplorer sync complete")
+    return {"failed": failures, "completed": (
+        created + updated + backfilled + matched_skipped + inv_items_created +
+        inv_items_updated + inv_items_skipped
+    )}
 
 
 def _ensure_inventory_item(api, rec, existing_devices, by_name):
@@ -596,7 +753,21 @@ def _payload(rec):
     # Use Part Number (P/N) for device_type when available (more specific than
     # product.name, e.g. "C9200L-48P-4X-E V02" vs "C9200L").
     device_type_model = rec.get("part_number") or rec.get("model")
-    return {
+    site_id = get_or_create_site(rec["site"]) if rec.get("site") else None
+    tenant_id = None
+    if rec.get("department"):
+        try:
+            tenant_id = get_or_create_tenant(rec["department"], group_name=rec.get("venture"))
+        except Exception:
+            tenant_id = None
+    location_id = None
+    if site_id and rec.get("location"):
+        try:
+            location_id = get_or_create_location(site_id, rec["location"], tenant_id=tenant_id)
+        except Exception:
+            location_id = None
+    plat_id = _ae_platform_id(get_netbox(), rec["role"], rec.get("manufacturer"), device_type_model)
+    out = {
         "name": rec["name"][:64],
         "serial": rec["serial"],
         "status": rec["status"],
@@ -605,9 +776,16 @@ def _payload(rec):
         "device_type": get_or_create_device_type(device_type_model, _mfr_id(rec),
                                                  _model_map(rec)),
         "role": get_or_create_role(rec["role"]),
-        "site": get_or_create_site(rec["site"]) if rec.get("site") else None,
+        "site": site_id,
         "custom_fields": cf,
     }
+    if plat_id:
+        out["platform"] = plat_id
+    if tenant_id:
+        out["tenant"] = tenant_id
+    if location_id:
+        out["location"] = location_id
+    return out
 
 
 def _mfr_id(rec):
@@ -646,6 +824,16 @@ def _create_device(api, rec):
             raise
     log("INFO", f"  AE device created: {rec['name']} "
                 f"(serial={rec['serial']}, role={rec['role']}, id={dev.id})")
+    if rec.get("user"):
+        try:
+            ensure_device_contact(
+                dev.id, rec["user"],
+                email=rec.get("user_email"),
+                phone=rec.get("user_phone"),
+                api=api,
+            )
+        except Exception as e:
+            log("WARN", f"  contact sync failed for new device {rec['name']}: {e}")
     return dev
 
 

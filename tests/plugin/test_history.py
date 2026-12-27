@@ -4,9 +4,11 @@ from django.db import connection
 
 from netbox_sync.worker import WorkerResult
 from netbox_sync_plugin.models import (
-    SyncConfigurationActivation, SyncConfigurationRevision, SyncConfigurationState,
-    SyncConnectionTest, SyncFamilyResult, SyncIssue, SyncRun, SyncState,
-    SyncCollectorProfile, SyncCredential, SyncCredentialVersion, SyncMapping,
+    DeviceVulnerability, SyncConfigurationActivation, SyncConfigurationRevision,
+    SyncConfigurationState, SyncConnectionTest, SyncFamilyResult, SyncIssue,
+    SyncRun, SyncState, SyncCollectorProfile, SyncCredential,
+    SyncCredentialVersion, SyncMapping, VulnerabilityAdvisory,
+    VulnerabilityScanRun, VulnerabilitySource, VulnerabilityState,
 )
 from netbox_sync_plugin.services import SyncService
 
@@ -15,17 +17,21 @@ from netbox_sync_plugin.services import SyncService
 def plugin_tables():
     from django.contrib.auth import get_user_model
     from core.models import Job
+    vuln_models = (
+        VulnerabilityState, VulnerabilitySource, VulnerabilityAdvisory,
+        VulnerabilityScanRun, DeviceVulnerability,
+    )
     with connection.schema_editor() as editor:
         editor.create_model(get_user_model())
         editor.create_model(Job)
         for model in (SyncCredential, SyncCredentialVersion, SyncCollectorProfile, SyncMapping,
                       SyncState, SyncConfigurationRevision, SyncConfigurationState,
                       SyncRun, SyncFamilyResult, SyncIssue, SyncConfigurationActivation,
-                      SyncConnectionTest):
+                      SyncConnectionTest, *vuln_models):
             editor.create_model(model)
     yield
     with connection.schema_editor() as editor:
-        for model in (SyncConnectionTest, SyncConfigurationActivation, SyncIssue,
+        for model in (*reversed(vuln_models), SyncConnectionTest, SyncConfigurationActivation, SyncIssue,
                       SyncFamilyResult, SyncRun, SyncConfigurationState,
                       SyncConfigurationRevision, SyncMapping, SyncCollectorProfile,
                       SyncCredentialVersion, SyncCredential, SyncState, Job, get_user_model()):

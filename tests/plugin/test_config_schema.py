@@ -37,7 +37,8 @@ def public_values():
 
 def test_registry_covers_runtime_variables():
     expected = (environment_names() - {"SYNC_LOCK_BACKEND", "NETBOX_SYNC_LOCK_FILE",
-                                       "NETBOX_SYNC_ACCEPTANCE_FIXTURES"}) | {
+                                       "NETBOX_SYNC_ACCEPTANCE_FIXTURES",
+                                       "NETBOX_SYNC_COLLECTOR_PROFILES_JSON"}) | {
         "SWITCH_STRICT_HOST_KEY", "schedule_enabled", "interval_minutes",
         "retention_runs", "max_issues_per_run", "issue_message_max_length",
         "worker_timeout", "include_assetexplorer",
