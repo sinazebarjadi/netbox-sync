@@ -75,6 +75,8 @@ def test_oxidized_auth_allows_readonly_user_gets(uri):
     ("GET", "/oxidized/node/%6eext/sw-01"),
     ("GET", "/oxidized/node/next/HQ/sw-01?force=1"),
     ("GET", "/oxidized/node/delete/sw-01"),
+    ("GET", "/oxidized/admin"),
+    ("GET", "/oxidized/admin/"),
     ("POST", "/oxidized/nodes"),
     ("PUT", "/oxidized/node/sw-01"),
     ("DELETE", "/oxidized/node/sw-01"),

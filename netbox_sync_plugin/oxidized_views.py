@@ -12,6 +12,7 @@ _READONLY_BLOCKED_SEGMENTS = (
     "/reload",
     "/node/delete",
     "/migration",
+    "/admin",
 )
 
 
