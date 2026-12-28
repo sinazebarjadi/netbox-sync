@@ -21,8 +21,13 @@ def _configuration_item(name, text):
                           link_text=text, staff_only=True)
 
 
+_OXIDIZED = PluginMenuItem(
+    link="plugins:netbox_sync_plugin:oxidized_redirect", link_text="Config Backups")
+
+
 menu_items = (
     _OPERATIONS,
+    _OXIDIZED,
     _configuration_item("general_settings", "Settings"),
     _configuration_item("collectors", "Sources"),
     _configuration_item("mappings", "Mappings"),

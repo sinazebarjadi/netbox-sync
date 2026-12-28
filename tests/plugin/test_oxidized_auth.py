@@ -86,3 +86,14 @@ def test_oxidized_auth_blocks_readonly_user_mutations_and_triggers(method, uri):
     c.force_login(_make_user("ox_reader", is_superuser=False))
     resp = c.get(_auth_url(), HTTP_X_ORIGINAL_METHOD=method, HTTP_X_ORIGINAL_URI=uri)
     assert resp.status_code == 403
+
+
+def test_oxidized_redirect_requires_login_and_redirects():
+    target = reverse("plugins:netbox_sync_plugin:oxidized_redirect")
+    anon = Client()
+    assert anon.get(target).status_code == 302
+    auth = Client()
+    auth.force_login(_make_user("ox_reader", is_superuser=False))
+    resp = auth.get(target)
+    assert resp.status_code == 302
+    assert resp["Location"] == "/oxidized/"

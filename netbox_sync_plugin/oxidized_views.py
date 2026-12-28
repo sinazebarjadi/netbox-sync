@@ -1,7 +1,8 @@
 """Lightweight nginx auth_request endpoint mapping NetBox roles to Oxidized access."""
 from urllib.parse import unquote, urlsplit
 
-from django.http import HttpResponse
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.http import HttpResponse, HttpResponseRedirect
 from django.views import View
 
 
@@ -43,3 +44,10 @@ class OxidizedAuthView(View):
         resp["X-Oxidized-Role"] = "readonly"
         resp["X-Oxidized-User"] = user.get_username()
         return resp
+
+
+class OxidizedRedirectView(LoginRequiredMixin, View):
+    http_method_names = ("get", "head")
+
+    def get(self, request):
+        return HttpResponseRedirect("/oxidized/")

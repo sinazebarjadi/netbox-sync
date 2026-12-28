@@ -47,5 +47,6 @@ urlpatterns = [
     path("vulnerabilities/feeds/<uuid:object_uuid>/edit/", vuln_views.VulnerabilityFeedFormView.as_view(), name="vulnerability_feed_edit"),
     path("vulnerabilities/feeds/<uuid:object_uuid>/probe/", vuln_views.VulnerabilityFeedProbeView.as_view(), name="vulnerability_feed_probe"),
     path("vulnerabilities/feeds/<uuid:object_uuid>/toggle/", vuln_views.VulnerabilityFeedToggleView.as_view(), name="vulnerability_feed_toggle"),
+    path("oxidized/", oxidized_views.OxidizedRedirectView.as_view(), name="oxidized_redirect"),
     path("oxidized/auth/", oxidized_views.OxidizedAuthView.as_view(), name="oxidized_auth"),
 ]
