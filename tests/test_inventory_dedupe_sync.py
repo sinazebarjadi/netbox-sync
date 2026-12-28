@@ -235,9 +235,12 @@ def test_stale_inventory_move_to_warehouse_is_recorded(monkeypatch):
         cl._WRITER = None
     assert len(rows) == 1
     row = rows[0]
-    assert row["category"] == "inventory" and row["action"] == "removed"
+    # An item leaving a device for the warehouse is a MOVE, not a removal.
+    assert row["category"] == "inventory" and row["action"] == "moved"
     assert row["after"] == "Warehouse-Stock-HQ"
+    assert row["peer_device"] == "Warehouse-Stock-HQ"
     assert row["device"] == "host-7"
+    assert row["details"].get("to_warehouse") is True
 
 
 def test_unchanged_inventory_records_nothing(monkeypatch):

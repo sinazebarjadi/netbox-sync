@@ -2792,11 +2792,14 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
             copies = [r for r in records_by_serial.get(s, [])
                       if not getattr(r, "deleted", False)
                       and getattr(r, "id", None) != getattr(it, "id", None)]
-            if any(_rec_device_id(r) == warehouse_id for r in copies):
-                # warehouse already holds this serial: delete the stale copy
-                drop_dupes.append((s, it))
-                by_serial[s] = []
-                continue
+            # A stale copy of the serial already in the warehouse must not block
+            # the move: the item physically exists in hand, so it has to end up
+            # in the warehouse with the device's current data. Drop the stale
+            # copy first (same serial on two devices is what breaks the ledger),
+            # then fall through to the normal move below.
+            for r in copies:
+                if _rec_device_id(r) == warehouse_id:
+                    drop_dupes.append((s, r))
             label = getattr(it, "name", None) or "Item"
             move_payload[it.id] = {
                 "device": warehouse_id,
@@ -2809,12 +2812,22 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
                    if getattr(getattr(it, "role", None), "id", None) else {}),
             }
             move_meta[it.id] = (s, label)
+        # Delete stale warehouse copies FIRST so the move below is the only
+        # record left for this serial (one serial = one item, on one device).
+        for s, it in drop_dupes:
+            try:
+                it.delete()
+                log("INFO", f"  inventory serial {s}: stale warehouse copy "
+                            f"id={it.id} removed before moving the live one")
+            except Exception as e:
+                log("WARN", f"  inventory duplicate delete failed for id={it.id}: {e}")
         if move_payload and _move_inventory_items(api, list(move_payload), move_payload):
             moved_ids = set(move_payload)
             for iid in moved_ids:
                 serial, label = move_meta[iid]
                 change_log.record(
-                    "inventory", "removed", dev_name, device_id=dev_id,
+                    "inventory", "moved", dev_name, device_id=dev_id,
+                    peer_device="Warehouse-Stock-HQ",
                     object_desc=f"{label} serial={serial}",
                     before=dev_name, after="Warehouse-Stock-HQ",
                     details={"item_id": iid, "to_warehouse": True})
@@ -2824,13 +2837,6 @@ def sync_inventory(dev_id, new_inventory, live_device_ids=None):
                     log("INFO", f"  inventory item {s} moved from device id={dev_id} "
                                 f"to Warehouse-Stock-HQ")
                     by_serial[s] = []
-        for s, it in drop_dupes:
-            try:
-                it.delete()
-                log("INFO", f"  inventory duplicate serial {s} removed from "
-                            f"device id={dev_id} (already in Warehouse-Stock-HQ)")
-            except Exception as e:
-                log("WARN", f"  inventory duplicate delete failed for id={it.id}: {e}")
 
     # What remains are live single items whose serial is still reported
     live = {s: items[0] for s, items in by_serial.items() if items}
