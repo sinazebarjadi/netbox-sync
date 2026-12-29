@@ -217,7 +217,7 @@ class CatalogFormView(SuperuserRequiredMixin, FormView):
         return ConfigurationService().current()
 
     def reject_unknown_fields(self):
-        allowed = set(self.get_form().fields) | {"csrfmiddlewaretoken", "confirm"}
+        allowed = set(self.get_form().fields) | {"csrfmiddlewaretoken", "confirm", "base_revision_id"}
         if isinstance(self, CollectorObjectView):
             allowed.add("add_address")
             allowed |= {name for name in self.request.POST if re.fullmatch(

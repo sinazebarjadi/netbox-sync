@@ -392,3 +392,23 @@ def test_non_superuser_cannot_view_or_write_objects(db, django_user_model):
     client.force_login(user)
     assert client.get(url("collectors")).status_code in (302, 403)
     assert client.post(url("collector_add"), {"name": "bad"}).status_code in (302, 403)
+
+
+def test_storage_collector_edit_accepts_base_revision_id(configured_client):
+    credential = CredentialStore().replace_parts(
+        "Imported Storage", "username_password", {"username": "storage-user", "password": "storage-pass"},
+        configured_client.user)
+    profile = SyncCollectorProfile.objects.create(
+        name="Imported Storage", family="storage", credential=credential,
+        addresses=["192.0.2.50/32"], primary_port=443, options={"auth_hash": "sha256"})
+    base = SyncConfigurationRevision.objects.latest("number")
+    response = post(configured_client, url("collector_edit", profile.uuid), {
+        "name": "Imported Storage", "family": "storage", "enabled": "on",
+        "credential": str(credential.uuid), "primary_port": "443", "auth_hash": "sha256",
+        "addresses-TOTAL_FORMS": "1", "addresses-INITIAL_FORMS": "1",
+        "addresses-MIN_NUM_FORMS": "1", "addresses-MAX_NUM_FORMS": "1000",
+        "addresses-0-address": "192.0.2.50/32",
+        "base_revision_id": str(base.uuid), "confirm": "yes"})
+    assert response.status_code == 302, getattr(response, "context_data", {}).get("form", {}).errors
+    profile.refresh_from_db()
+    assert profile.options == {"auth_hash": "sha256"}

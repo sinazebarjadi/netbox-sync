@@ -176,8 +176,10 @@ class RunReporter:
                 grouped[key] += self._processing_attempts.get(key, 1)
             issues = [{
                 "family": family, "source": source, "category": category,
-                "severity": "error", "message": message, "occurrences": occurrences,
+                "severity": "warning" if category == "unreachable" else "error",
+                "message": message, "occurrences": occurrences,
             } for (family, source, category, message), occurrences in grouped.items()]
+            issues.sort(key=lambda item: (1 if item["category"] == "unreachable" else 0))
             return {
                 "counters": dict(self._counters),
                 "families": {key: {"display_label": value["display_label"],

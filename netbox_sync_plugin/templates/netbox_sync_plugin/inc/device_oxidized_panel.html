@@ -1,0 +1,17 @@
+<div class="card">
+  <h2 class="card-header d-flex justify-content-between align-items-center">
+    <span>Config Backup (Oxidized)</span>
+    <span class="badge text-bg-secondary">Git</span>
+  </h2>
+  <div class="card-body d-flex flex-wrap gap-2">
+    <a href="/oxidized/node/fetch/{{ oxidized_group|urlencode }}/{{ oxidized_name|urlencode }}" class="btn btn-sm btn-outline-primary" target="_blank" rel="noopener noreferrer">
+      View Latest Config
+    </a>
+    <a href="/oxidized/node/version?node_full={{ oxidized_node_full|urlencode }}" class="btn btn-sm btn-outline-secondary" target="_blank" rel="noopener noreferrer">
+      Version History
+    </a>
+    <a href="/oxidized/nodes" class="btn btn-sm btn-outline-secondary" target="_blank" rel="noopener noreferrer">
+      All Backups
+    </a>
+  </div>
+</div>
